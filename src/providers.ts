@@ -379,10 +379,12 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
     const id = getString(item.model_id) ?? getString(item.id);
     if (!id) continue;
     const displayName = getString(item.name) ?? id;
-    const task = (getString(item.modality) ?? getString(item.task) ?? "").toLowerCase();
-    const isImage = /image|text-to-image|image-generation/.test(task) ||
-      /flux|stable-diffusion|image-generation/i.test(id);
-    const isText = /text-generation|text generation|chat/.test(task);
+    const modality = getString(item.modality) ?? "";
+    const task = getString(item.task) ?? "";
+    const tags = getTextArray(item.tags);
+    const classification = [modality, task, id, displayName, ...tags].join(" ").toLowerCase();
+    const isImage = /image|text[ -]to[ -]image|image[ -]generation|flux|stable[ -]diffusion/.test(classification);
+    const isText = /text[ -]generation|chat|conversational/.test(classification) && !isImage;
     const inputModalities = ["text"];
     const outputModalities = isImage ? ["image"] : isText ? ["text"] : [];
     const useCases = isImage ? ["image-generation"] : isText
@@ -396,7 +398,7 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
         useCases,
         features: [],
         supportedParameters: [],
-        canChat: isText && !isImage,
+        canChat: isText,
         confidence: "provider",
         description: getString(item.description),
         owner: getString(item.author),
@@ -411,39 +413,43 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
   return models;
 }
 
-/** Verifies a Cloudflare Workers AI token and discovers models from its account catalog. */
+/** Verifies a Cloudflare Workers AI token and discovers models from the paginated account catalog. */
 export async function checkCloudflareProviderAndDiscoverModels(
   accountBaseUrl: string,
   apiKey: string
 ): Promise<ProviderCheckResult> {
   const match = /^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/([a-f0-9]{32})$/i.exec(accountBaseUrl);
   if (!match) return { ok: false, issue: "provider_error" };
-  const url = accountBaseUrl + "/ai/models/search?per_page=100";
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method: "GET",
-      headers: { accept: "application/json", authorization: "Bearer " + apiKey },
-      redirect: "manual",
-      signal: AbortSignal.timeout(12000)
-    });
-  } catch {
-    return { ok: false, issue: "provider_error" };
+  const catalog: unknown[] = [];
+  for (let page = 1; page <= 5; page++) {
+    let response: Response;
+    try {
+      response = await fetch(accountBaseUrl + "/ai/models/search?per_page=100&page=" + page, {
+        method: "GET",
+        headers: { accept: "application/json", authorization: "Bearer " + apiKey },
+        redirect: "manual",
+        signal: AbortSignal.timeout(12000)
+      });
+    } catch {
+      return { ok: false, issue: "provider_error" };
+    }
+    if (response.status === 401 || response.status === 403) {
+      return { ok: false, issue: "invalid_key", httpStatus: response.status };
+    }
+    if (response.status === 429) return { ok: false, issue: "rate_limited", httpStatus: response.status };
+    if (!response.ok) return { ok: false, issue: "provider_error", httpStatus: response.status };
+    let payload: unknown;
+    try { payload = await response.json(); } catch {
+      return { ok: false, issue: "invalid_response", httpStatus: response.status };
+    }
+    const root = getObject(payload);
+    if (root?.success !== true || !Array.isArray(root.result)) {
+      return { ok: false, issue: "invalid_response", httpStatus: response.status };
+    }
+    catalog.push(...root.result);
+    if (root.result.length < 100) break;
   }
-  if (response.status === 401 || response.status === 403) {
-    return { ok: false, issue: "invalid_key", httpStatus: response.status };
-  }
-  if (response.status === 429) return { ok: false, issue: "rate_limited", httpStatus: response.status };
-  if (!response.ok) return { ok: false, issue: "provider_error", httpStatus: response.status };
-  let payload: unknown;
-  try { payload = await response.json(); } catch {
-    return { ok: false, issue: "invalid_response", httpStatus: response.status };
-  }
-  const root = getObject(payload);
-  if (root?.success !== true || !Array.isArray(root.result)) {
-    return { ok: false, issue: "invalid_response", httpStatus: response.status };
-  }
-  return { ok: true, models: normalizeCloudflareModels(payload) };
+  return { ok: true, models: normalizeCloudflareModels({ result: catalog }) };
 }
 
 /** Runs a Workers AI image model and returns the generated image bytes. */
