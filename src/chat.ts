@@ -77,14 +77,22 @@ export async function generateTextReply(
   let body: Record<string, unknown>;
 
   if (provider === "cloudflare") {
-    const normalizedAccount = baseUrl.replace(/\\/+$/, "");
-    if (!/^https:\\/\\/api\\.cloudflare\\.com\\/client\\/v4\\/accounts\\/[a-f0-9]{32}$/i.test(normalizedAccount)) {
+    const normalizedAccount = baseUrl.trim();
+    const accountPrefix = "https://api.cloudflare.com/client/v4/accounts/";
+    const accountId = normalizedAccount.startsWith(accountPrefix)
+      ? normalizedAccount.slice(accountPrefix.length)
+      : "";
+    const modelPath = modelId.startsWith("@") ? modelId.slice(1) : modelId;
+    const modelParts = modelPath.split("/");
+    if (!/^[a-f0-9]{32}$/i.test(accountId)) {
       throw new Error("The configured Cloudflare account URL is invalid.");
     }
-    if (!/^@?cf\\/[a-z0-9-]+\\/[a-z0-9._-]+$/i.test(modelId)) {
+    if (modelParts.length !== 3 || modelParts[0] !== "cf" ||
+        !/^[a-z0-9-]+$/i.test(modelParts[1] ?? "") ||
+        !/^[a-z0-9._-]+$/i.test(modelParts[2] ?? "")) {
       throw new Error("The selected Cloudflare model ID is invalid.");
     }
-    url = normalizedAccount + "/ai/run/" + (modelId.startsWith("@") ? modelId : "@" + modelId);
+    url = normalizedAccount + "/ai/run/@" + modelPath;
     headers = {
       "content-type": "application/json",
       authorization: "Bearer " + apiKey
