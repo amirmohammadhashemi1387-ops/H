@@ -458,7 +458,7 @@ async function testDiscoveredModels(
       active.length
         ? (fa ? `مدل‌های در حال آزمایش: ${active.join(", ")}` : `Currently testing: ${active.join(", ")}`)
         : (fa ? "در حال آماده‌سازی مدل‌های بعدی..." : "Preparing next models...")
-    ].join("\\n");
+    ].join("\n");
     progressQueue = progressQueue.then(() => onProgress(detail)).catch((error) => {
       console.error("Model discovery progress update failed:", error instanceof Error ? error.message : "unknown error");
     });
