@@ -83,6 +83,7 @@ interface StoredModelRow {
   model_id: string;
   display_name: string | null;
   status: string;
+  key_status?: string;
   capabilities_json: string | null;
   confidence: string | null;
 }
@@ -156,12 +157,14 @@ function getModelKeyboard(rows: StoredModelRow[], fa: boolean) {
   const inlineKeyboard = rows.map((row) => {
     const caps = readCapabilities(row.capabilities_json);
     const modelName = (row.display_name || row.model_id).slice(0, 42);
+    const canStartChat = caps.canChat && row.status === "available" &&
+      (!row.key_status || row.key_status === "saved");
     return [{
-      text: caps.canChat
+      text: canStartChat
         ? (fa ? "💬 شروع چت · " : "💬 Chat · ") + modelName
         : (fa ? "ℹ️ کاربرد · " : "ℹ️ Details · ") + modelName,
-      callback_data: (caps.canChat ? "model:chat:" : "model:info:") + String(row.id),
-      style: caps.canChat ? "primary" : "success"
+      callback_data: (canStartChat ? "model:chat:" : "model:info:") + String(row.id),
+      style: canStartChat ? "primary" : "success"
     }];
   });
   return { inline_keyboard: inlineKeyboard };
@@ -210,10 +213,10 @@ function buildModelCatalogMessage(
   }
 
   const blocks: Record<string, unknown>[] = [
-    { type: "heading", size: 2, text: fa ? "فهرست کامل مدل‌های قابل دسترس" : "Available model catalogue" },
+    { type: "heading", size: 2, text: fa ? "مدل‌های شناسایی‌شده" : "Discovered models" },
     {
       type: "paragraph",
-      text: (fa ? "تعداد مدل‌های فهرست‌شده: " : "Models listed: ") + String(rows.length)
+      text: (fa ? "تعداد مدل‌های شناسایی‌شده: " : "Models discovered: ") + String(rows.length)
     },
     {
       type: "paragraph",
@@ -221,6 +224,12 @@ function buildModelCatalogMessage(
         ? "قابلیت‌ها از متادیتای ارائه‌دهنده خوانده شده‌اند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
         : "Capabilities are read from provider metadata; estimated details are marked as inferred."
     },
+    ...(rows.length >= 150 ? [{
+      type: "paragraph",
+      text: fa
+        ? "این فهرست به سقف فعلی ۱۵۰ مدل رسیده است؛ ممکن است مدل‌های بیشتری در کاتالوگ ارائه‌دهنده وجود داشته باشند."
+        : "The current display limit of 150 models was reached; the provider may have additional models."
+    }] : []),
     {
       type: "table",
       caption: fa ? "مدل‌ها، نوع ورودی/خروجی و کاربردها" : "Models, modalities and use cases",
@@ -410,11 +419,17 @@ async function verifyKeyAndReport(
         )];
       });
       if (capabilityStatements.length) await env.DB.batch(capabilityStatements);
+    } else {
+      await env.DB.prepare(
+        "DELETE FROM models WHERE provider_key_id=?"
+      ).bind(keyId).run();
     }
 
     const modelRows = await env.DB.prepare(
-      "SELECT m.id, m.model_id, m.display_name, m.status, c.capabilities_json, c.confidence " +
-      "FROM models m LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+      "SELECT m.id, m.model_id, m.display_name, m.status, k.status AS key_status, " +
+      "c.capabilities_json, c.confidence FROM models m " +
+      "INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
       "WHERE m.provider_key_id=? ORDER BY m.model_id"
     ).bind(keyId).all<StoredModelRow>();
 
@@ -790,14 +805,15 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       return;
     }
     const model = await env.DB.prepare(
-      "SELECT m.model_id, m.display_name, k.provider_name, c.capabilities_json " +
-      "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "SELECT m.model_id, m.display_name, k.provider_name, k.status AS key_status, " +
+      "c.capabilities_json FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
       "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
       "WHERE m.id=? AND k.user_id=?"
     ).bind(modelRowId, user.id).first<{
       model_id: string;
       display_name: string | null;
       provider_name: string;
+      key_status: string;
       capabilities_json: string | null;
     }>();
     if (!model) {
@@ -813,7 +829,8 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       (fa ? "خروجی: " : "Output: ") + joinLabels(caps.outputModalities, fa) + "\n" +
       (fa ? "کاربردها: " : "Use cases: ") +
       (caps.useCases.length ? caps.useCases.map((item) => useCaseLabel(item, fa)).join("، ") : (fa ? "نامشخص" : "Unknown")) + "\n" +
-      (fa ? "اطمینان اطلاعات: " : "Metadata confidence: ") + caps.confidence);
+      (fa ? "اطمینان اطلاعات: " : "Metadata confidence: ") + caps.confidence + "\n" +
+      (fa ? "وضعیت کلید: " : "API key status: ") + model.key_status);
   } else if (data === "chat:stop" && user) {
     await env.DB.prepare(
       "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
@@ -822,7 +839,8 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
     await tg.sendMessage(chatId, fa ? "گفتگو پایان یافت." : "Chat ended.");
   } else if ((data === "models:list" || data === "chat:start") && user) {
     const result = await env.DB.prepare(
-      "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, c.capabilities_json, c.confidence " +
+      "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
+      "k.status AS key_status, c.capabilities_json, c.confidence " +
       "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
       "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
       "WHERE k.user_id=? ORDER BY k.created_at DESC, m.model_id"
