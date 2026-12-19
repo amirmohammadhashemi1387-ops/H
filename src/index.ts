@@ -1,7 +1,8 @@
 import type { Env, TelegramUpdate, TelegramUser } from "./types";
 import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
-import { checkProviderAndDiscoverModels } from "./providers";
+import { checkProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
+import { generateTextReply, type ChatTurn } from "./chat";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -74,6 +75,185 @@ function buildLiveReport(
     });
   }
   return { blocks, is_rtl: fa };
+}
+
+interface StoredModelRow {
+  id: number;
+  provider_name?: string;
+  model_id: string;
+  display_name: string | null;
+  status: string;
+  capabilities_json: string | null;
+  confidence: string | null;
+}
+
+function readCapabilities(json: string | null): ModelCapabilities {
+  if (json) {
+    try {
+      const parsed = JSON.parse(json) as Partial<ModelCapabilities>;
+      if (Array.isArray(parsed.inputModalities) && Array.isArray(parsed.outputModalities)) {
+        return {
+          inputModalities: parsed.inputModalities,
+          outputModalities: parsed.outputModalities,
+          useCases: Array.isArray(parsed.useCases) ? parsed.useCases : [],
+          canChat: parsed.canChat === true,
+          confidence: parsed.confidence === "provider" || parsed.confidence === "inferred"
+            ? parsed.confidence
+            : "unknown",
+          contextWindow: parsed.contextWindow,
+          maxOutputTokens: parsed.maxOutputTokens
+        };
+      }
+    } catch { /* Older model rows may not have capability metadata yet. */ }
+  }
+  return {
+    inputModalities: [],
+    outputModalities: [],
+    useCases: [],
+    canChat: false,
+    confidence: "unknown"
+  };
+}
+
+function modalityLabel(value: string, fa: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    text: ["متن", "Text"],
+    image: ["تصویر", "Image"],
+    audio: ["صوت", "Audio"],
+    video: ["ویدئو", "Video"],
+    embeddings: ["بردارسازی", "Embeddings"],
+    rerank: ["رتبه‌بندی", "Reranking"]
+  };
+  return labels[value]?.[fa ? 0 : 1] ?? value;
+}
+
+function useCaseLabel(value: string, fa: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    chat: ["گفتگو", "Chat"],
+    writing: ["تولید متن", "Writing"],
+    summarization: ["خلاصه‌سازی", "Summarization"],
+    analysis: ["تحلیل و استدلال", "Analysis"],
+    coding: ["برنامه‌نویسی", "Coding"],
+    "image-understanding": ["تحلیل تصویر", "Image understanding"],
+    "audio-understanding": ["درک صوت", "Audio understanding"],
+    transcription: ["تبدیل گفتار به متن", "Transcription"],
+    "video-understanding": ["درک ویدئو", "Video understanding"],
+    "image-generation": ["ساخت تصویر", "Image generation"],
+    "speech-generation": ["تولید صدا", "Speech generation"],
+    "video-generation": ["ساخت ویدئو", "Video generation"],
+    "semantic-search": ["جست‌وجوی معنایی", "Semantic search"],
+    reranking: ["مرتب‌سازی نتایج", "Reranking"],
+    "content-moderation": ["بررسی محتوا", "Content moderation"]
+  };
+  return labels[value]?.[fa ? 0 : 1] ?? value;
+}
+
+function joinLabels(values: string[], fa: boolean): string {
+  return values.length ? values.map((value) => modalityLabel(value, fa)).join("، ") : (fa ? "نامشخص" : "Unknown");
+}
+
+function getModelKeyboard(rows: StoredModelRow[], fa: boolean) {
+  const inlineKeyboard = rows.map((row) => {
+    const caps = readCapabilities(row.capabilities_json);
+    const modelName = (row.display_name || row.model_id).slice(0, 42);
+    return [{
+      text: caps.canChat
+        ? (fa ? "💬 شروع چت · " : "💬 Chat · ") + modelName
+        : (fa ? "ℹ️ کاربرد · " : "ℹ️ Details · ") + modelName,
+      callback_data: (caps.canChat ? "model:chat:" : "model:info:") + String(row.id),
+      style: caps.canChat ? "primary" : "success"
+    }];
+  });
+  return { inline_keyboard: inlineKeyboard };
+}
+
+function buildModelCatalogMessage(
+  rows: StoredModelRow[],
+  language: "fa" | "en",
+  includeProgress = false
+): Record<string, unknown> {
+  const fa = language === "fa";
+  const cells: Record<string, unknown>[][] = [[
+    { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "ورودی" : "Input", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "خروجی" : "Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "کاربرد" : "Use cases", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "منبع" : "Source", is_header: true, align: "center", valign: "middle" }
+  ]];
+
+  for (const row of rows) {
+    const caps = readCapabilities(row.capabilities_json);
+    const uses = caps.useCases.slice(0, 5).map((value) => useCaseLabel(value, fa));
+    const confidence = caps.confidence === "provider"
+      ? (fa ? "رسمی" : "Provider")
+      : caps.confidence === "inferred"
+        ? (fa ? "تخمینی" : "Inferred")
+        : (fa ? "نامشخص" : "Unknown");
+    cells.push([
+      { text: (row.display_name || row.model_id).slice(0, 80) + "\n" + row.model_id.slice(0, 90), align: fa ? "right" : "left", valign: "middle" },
+      { text: joinLabels(caps.inputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
+      { text: joinLabels(caps.outputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
+      { text: uses.length ? uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"), align: fa ? "right" : "left", valign: "middle" },
+      { text: confidence, align: "center", valign: "middle" }
+    ]);
+  }
+
+  const blocks: Record<string, unknown>[] = [
+    { type: "heading", size: 2, text: fa ? "فهرست کامل مدل‌های قابل دسترس" : "Available model catalogue" },
+    {
+      type: "paragraph",
+      text: fa
+        ? "قابلیت‌ها از متادیتای ارائه‌دهنده خوانده شده‌اند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
+        : "Capabilities are read from provider metadata; estimated details are marked as inferred."
+    },
+    {
+      type: "table",
+      caption: fa ? "مدل‌ها، نوع ورودی/خروجی و کاربردها" : "Models, modalities and use cases",
+      is_bordered: true,
+      is_striped: true,
+      is_compact: true,
+      cells
+    },
+    {
+      type: "paragraph",
+      text: fa
+        ? "در این نسخه، رابط چت ربات ورودی متنی را پردازش می‌کند. پشتیبانی مدل از تصویر/صوت/ویدئو لزوماً به معنی فعال بودن ارسال همان رسانه در چت ربات نیست."
+        : "The bot chat interface currently accepts text input. A model's image/audio/video capability does not mean those media inputs are already enabled in this bot."
+    }
+  ];
+  if (includeProgress) {
+    blocks.unshift({
+      type: "heading",
+      size: 3,
+      text: fa ? "گزارش زنده اتصال API" : "Live API connection report"
+    });
+    blocks.splice(1, 0, {
+      type: "table",
+      caption: fa ? "وضعیت مراحل بررسی" : "Verification progress",
+      is_bordered: true,
+      is_striped: true,
+      is_compact: true,
+      cells: [
+        [
+          { text: fa ? "مرحله" : "Step", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+          { text: fa ? "وضعیت" : "Status", is_header: true, align: "center", valign: "middle" }
+        ],
+        [
+          { text: fa ? "ذخیره امن کلید" : "Secure key save", align: fa ? "right" : "left", valign: "middle" },
+          { text: fa ? "✅ انجام شد" : "✅ Done", align: "center", valign: "middle" }
+        ],
+        [
+          { text: fa ? "بررسی ارائه‌دهنده" : "Provider check", align: fa ? "right" : "left", valign: "middle" },
+          { text: fa ? "✅ انجام شد" : "✅ Done", align: "center", valign: "middle" }
+        ],
+        [
+          { text: fa ? "شناسایی مدل‌ها" : "Model discovery", align: fa ? "right" : "left", valign: "middle" },
+          { text: fa ? "✅ انجام شد" : "✅ Done", align: "center", valign: "middle" }
+        ]
+      ]
+    });
+  }
+  return { is_rtl: fa, blocks };
 }
 
 async function updateLiveReport(
