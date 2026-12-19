@@ -427,6 +427,210 @@ async function verifyKeyAndReport(
   }
 }
 
+interface ChatModelRecord {
+  id: number;
+  model_id: string;
+  display_name: string | null;
+  provider_key_id: string;
+  provider_name: string;
+  base_url: string;
+  key_status: string;
+  capabilities_json: string | null;
+}
+
+async function startModelChat(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  userId: number,
+  modelRowId: number,
+  language: "fa" | "en"
+): Promise<void> {
+  const fa = language === "fa";
+  const model = await env.DB.prepare(
+    "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
+    "k.base_url, k.status AS key_status, c.capabilities_json " +
+    "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+    "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+    "WHERE m.id=? AND k.user_id=?"
+  ).bind(modelRowId, userId).first<ChatModelRecord>();
+
+  if (!model) {
+    await tg.sendMessage(chatId, fa ? "این مدل برای حساب تو پیدا نشد." : "This model was not found for your account.");
+    return;
+  }
+  if (model.key_status !== "saved") {
+    await tg.sendMessage(chatId, fa
+      ? "کلید این ارائه‌دهنده معتبر نیست یا نیاز به بررسی مجدد دارد. ابتدا API را دوباره تست کن."
+      : "This provider key is not currently verified. Test the API again first.");
+    return;
+  }
+
+  const capabilities = readCapabilities(model.capabilities_json);
+  if (!capabilities.canChat) {
+    const input = joinLabels(capabilities.inputModalities, fa);
+    const output = joinLabels(capabilities.outputModalities, fa);
+    await tg.sendMessage(chatId, fa
+      ? "این مدل برای گفتگوی متنی مناسب نیست.\nورودی: " + input + "\nخروجی: " + output
+      : "This model is not suitable for text chat.\nInput: " + input + "\nOutput: " + output);
+    return;
+  }
+  if (!["openai", "gemini", "anthropic", "deepseek", "openrouter", "groq"].includes(model.provider_name)) {
+    await tg.sendMessage(chatId, fa
+      ? "گفتگو با این ارائه‌دهنده هنوز فعال نشده است."
+      : "Chat is not enabled for this provider yet.");
+    return;
+  }
+
+  await env.DB.prepare(
+    "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
+    "WHERE user_id=? AND status='active'"
+  ).bind(userId).run();
+
+  const conversationId = crypto.randomUUID();
+  await env.DB.prepare(
+    "INSERT INTO conversations (id, user_id, provider_key_id, provider_name, model_id, title, status) " +
+    "VALUES (?, ?, ?, ?, ?, ?, 'active')"
+  ).bind(
+    conversationId,
+    userId,
+    model.provider_key_id,
+    model.provider_name,
+    model.model_id,
+    model.display_name || model.model_id
+  ).run();
+
+  await tg.sendMessage(
+    chatId,
+    (fa ? "💬 گفتگو با مدل فعال شد: " : "💬 Chat started with: ") +
+      (model.display_name || model.model_id) +
+      (fa ? "\nپیامت را بفرست. برای پایان گفتگو /exit را ارسال کن." : "\nSend a message. Send /exit to end this chat."),
+    {
+      inline_keyboard: [[
+        { text: fa ? "⏹ پایان گفتگو" : "⏹ End chat", callback_data: "chat:stop" },
+        { text: fa ? "🧠 انتخاب مدل دیگر" : "🧠 Choose another model", callback_data: "models:list" }
+      ]]
+    }
+  );
+}
+
+function splitTelegramText(value: string, limit = 3800): string[] {
+  const chunks: string[] = [];
+  let remaining = value.trim();
+  while (remaining.length > limit) {
+    let splitAt = remaining.lastIndexOf("\n", limit);
+    if (splitAt < Math.floor(limit * 0.55)) splitAt = limit;
+    chunks.push(remaining.slice(0, splitAt));
+    remaining = remaining.slice(splitAt).trimStart();
+  }
+  if (remaining) chunks.push(remaining);
+  return chunks.length ? chunks : [" "];
+}
+
+async function handleActiveChatMessage(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  userId: number,
+  textValue: string,
+  language: "fa" | "en"
+): Promise<boolean> {
+  const conversation = await env.DB.prepare(
+    "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, k.base_url, " +
+    "k.api_key_ciphertext, k.api_key_iv, k.status AS key_status " +
+    "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
+    "WHERE c.user_id=? AND c.status='active' ORDER BY c.updated_at DESC LIMIT 1"
+  ).bind(userId).first<{
+    id: string;
+    model_id: string;
+    provider_name: string;
+    provider_key_id: string;
+    base_url: string;
+    api_key_ciphertext: string;
+    api_key_iv: string;
+    key_status: string;
+  }>();
+
+  if (!conversation) return false;
+  if (conversation.key_status !== "saved") {
+    await env.DB.prepare(
+      "UPDATE conversations SET status='archived' WHERE id=? AND user_id=?"
+    ).bind(conversation.id, userId).run();
+    await tg.sendMessage(chatId, language === "fa"
+      ? "کلید API این گفتگو معتبر نیست. گفتگو بسته شد؛ ابتدا کلید را دوباره بررسی کن."
+      : "The API key for this chat is not verified. The chat has been closed; verify the key first.");
+    return true;
+  }
+
+  const messageId = crypto.randomUUID();
+  await env.DB.prepare(
+    "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'user', ?)"
+  ).bind(messageId, conversation.id, textValue).run();
+
+  const historyResult = await env.DB.prepare(
+    "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 20"
+  ).bind(conversation.id).all<{ role: "user" | "assistant"; content: string }>();
+  const history: ChatTurn[] = historyResult.results.reverse().map((row) => ({
+    role: row.role,
+    content: row.content
+  }));
+
+  const progress = await tg.sendMessage(
+    chatId,
+    language === "fa" ? "⏳ در حال دریافت پاسخ از مدل..." : "⏳ Waiting for the model..."
+  );
+
+  try {
+    const apiKey = await decryptSecret(
+      conversation.api_key_ciphertext,
+      conversation.api_key_iv,
+      env.ENCRYPTION_MASTER_KEY
+    );
+    const result = await generateTextReply(
+      conversation.provider_name,
+      conversation.base_url,
+      apiKey,
+      conversation.model_id,
+      history,
+      language
+    );
+
+    await env.DB.prepare(
+      "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'assistant', ?)"
+    ).bind(crypto.randomUUID(), conversation.id, result.text).run();
+    await env.DB.prepare(
+      "UPDATE conversations SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?"
+    ).bind(conversation.id).run();
+
+    if (result.inputTokens !== undefined || result.outputTokens !== undefined) {
+      await env.DB.prepare(
+        "INSERT INTO usage_logs (user_id, provider_key_id, model_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?)"
+      ).bind(
+        userId,
+        conversation.provider_key_id,
+        conversation.model_id,
+        result.inputTokens ?? null,
+        result.outputTokens ?? null
+      ).run();
+    }
+
+    const chunks = splitTelegramText(result.text);
+    await tg.editMessageText(chatId, progress.message_id, chunks[0]);
+    for (let i = 1; i < chunks.length; i++) {
+      await tg.sendMessage(chatId, chunks[i]);
+    }
+  } catch (error) {
+    console.error("Model chat request failed:", error instanceof Error ? error.message : "unknown error");
+    const detail = error instanceof Error ? error.message.slice(0, 350) : "Unknown provider error";
+    await tg.editMessageText(
+      chatId,
+      progress.message_id,
+      (language === "fa" ? "❌ دریافت پاسخ از مدل ناموفق بود. " : "❌ Model request failed. ") + detail
+    );
+  }
+  return true;
+}
+
 async function ensureUser(env: Env, from: TelegramUser) {
   const language = from.language_code?.startsWith("en") ? "en" : "fa";
   const role = isAdmin(env, from.id) ? "admin" : "user";
