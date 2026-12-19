@@ -830,6 +830,10 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       (fa ? "کاربردها: " : "Use cases: ") +
       (caps.useCases.length ? caps.useCases.map((item) => useCaseLabel(item, fa)).join("، ") : (fa ? "نامشخص" : "Unknown")) + "\n" +
       (fa ? "اطمینان اطلاعات: " : "Metadata confidence: ") + caps.confidence + "\n" +
+      (fa ? "محدوده زمینه: " : "Context window: ") +
+      (caps.contextWindow ? caps.contextWindow.toLocaleString() : (fa ? "نامشخص" : "Unknown")) + "\n" +
+      (fa ? "حداکثر خروجی: " : "Max output: ") +
+      (caps.maxOutputTokens ? caps.maxOutputTokens.toLocaleString() : (fa ? "نامشخص" : "Unknown")) + "\n" +
       (fa ? "وضعیت کلید: " : "API key status: ") + model.key_status);
   } else if (data === "chat:stop" && user) {
     await env.DB.prepare(
