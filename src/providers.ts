@@ -72,7 +72,8 @@ function featuresFromParameters(parameters: string[]): string[] {
     if (parameter === "tools" || parameter === "tool_choice") features.add("tool-use");
     if (parameter === "structured_outputs") features.add("structured-outputs");
     if (parameter === "response_format") features.add("json-mode");
-    if (parameter === "reasoning" || parameter === "include_reasoning" || parameter === "reasoning_effort") {
+    if (parameter === "reasoning" || parameter === "include_reasoning" ||
+        parameter === "reasoning_effort" || parameter === "reasoning_format") {
       features.add("reasoning");
     }
     if (parameter === "stream") features.add("streaming");
@@ -143,7 +144,10 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   if (isReasoning) features.push("reasoning");
   if (/qwen3\.8-27b/.test(name)) {
     features.push("tool-use", "json-object-mode", "json-schema-mode", "multilingual");
-    useCases.push("ocr", "document-understanding", "visual-question-answering", "agentic-coding", "tool-use");
+    useCases.push(
+      "ocr", "document-understanding", "visual-question-answering", "agentic-coding",
+      "tool-use", "math-reasoning", "creative-writing", "decision-support", "multilingual-generation"
+    );
   }
 
   const knownFamily = /gpt|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image/.test(name);
@@ -185,7 +189,7 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
 
   const supportedParameters = getTextArray(item.supported_parameters);
   if (qwenGroq) {
-    for (const parameter of ["tools", "tool_choice", "response_format", "reasoning_effort"]) {
+    for (const parameter of ["tools", "tool_choice", "response_format", "reasoning_effort", "reasoning_format"]) {
       if (!supportedParameters.includes(parameter)) supportedParameters.push(parameter);
     }
   }
