@@ -1,8 +1,8 @@
-import type { Env, TelegramUpdate, TelegramUser } from "./types";
+import type { Env, TelegramMessage, TelegramUpdate, TelegramUser } from "./types";
 import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
-import { generateTextReply, type ChatTurn } from "./chat";
+import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -620,13 +620,16 @@ async function handleActiveChatMessage(
   tg: TelegramApi,
   chatId: number,
   userId: number,
-  textValue: string,
+  message: TelegramMessage,
   language: "fa" | "en"
 ): Promise<boolean> {
+  const textValue = message.text ?? message.caption ?? "";
   const conversation = await env.DB.prepare(
     "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, k.base_url, " +
-    "k.api_key_ciphertext, k.api_key_iv, k.status AS key_status " +
+    "k.api_key_ciphertext, k.api_key_iv, k.status AS key_status, mc.capabilities_json " +
     "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
+    "LEFT JOIN models m ON m.provider_key_id=c.provider_key_id AND m.model_id=c.model_id " +
+    "LEFT JOIN model_capabilities mc ON mc.model_id=m.id " +
     "WHERE c.user_id=? AND c.status='active' ORDER BY c.updated_at DESC LIMIT 1"
   ).bind(userId).first<{
     id: string;
@@ -637,6 +640,7 @@ async function handleActiveChatMessage(
     api_key_ciphertext: string;
     api_key_iv: string;
     key_status: string;
+    capabilities_json: string | null;
   }>();
 
   if (!conversation) return false;
@@ -650,10 +654,71 @@ async function handleActiveChatMessage(
     return true;
   }
 
+  const capabilities = readCapabilities(conversation.capabilities_json);
+  const photo = message.photo?.length ? message.photo[message.photo.length - 1] : undefined;
+  const document = message.document;
+  const documentMime = (document?.mime_type ?? "").toLowerCase();
+  const documentName = (document?.file_name ?? "").toLowerCase();
+  const imageDocument = !!document && (
+    documentMime.startsWith("image/") ||
+    /\\.(png|jpe?g|webp)$/i.test(documentName)
+  );
+  const hasImage = !!photo || imageDocument;
+  const attachments: ChatAttachment[] = [];
+
+  if (hasImage) {
+    if (!capabilities.inputModalities.includes("image")) {
+      await tg.sendMessage(chatId, language === "fa"
+        ? "این مدل ورودی تصویر را پشتیبانی نمی‌کند. قابلیت‌های ورودی آن را در جدول مدل‌ها ببین."
+        : "This model does not support image input. Check its input modalities in the model table.");
+      return true;
+    }
+
+    const fileId = photo?.file_id ?? document?.file_id;
+    const mimeType = photo
+      ? "image/jpeg"
+      : documentMime.startsWith("image/")
+        ? documentMime
+        : documentName.endsWith(".png") ? "image/png"
+          : documentName.endsWith(".webp") ? "image/webp" : "image/jpeg";
+    if (!fileId || !["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
+      await tg.sendMessage(chatId, language === "fa"
+        ? "فرمت تصویر پشتیبانی نمی‌شود. تصویر را با فرمت JPG، PNG یا WebP بفرست."
+        : "Unsupported image format. Send a JPG, PNG, or WebP image.");
+      return true;
+    }
+
+    const maxBytes = Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), 19 * 1024 * 1024);
+    const declaredSize = photo?.file_size ?? document?.file_size;
+    if (typeof declaredSize === "number" && declaredSize > maxBytes) {
+      await tg.sendMessage(chatId, language === "fa"
+        ? "حجم تصویر از حد مجاز این مدل بیشتر است."
+        : "The image exceeds this model's upload size limit.");
+      return true;
+    }
+    try {
+      const file = await tg.downloadFileAsBase64(fileId, maxBytes);
+      attachments.push({ mimeType, dataBase64: file.dataBase64 });
+    } catch (error) {
+      await tg.sendMessage(chatId, language === "fa"
+        ? "دریافت تصویر از تلگرام ناموفق بود: " + (error instanceof Error ? error.message : "خطای ناشناخته")
+        : "Could not retrieve the image from Telegram: " + (error instanceof Error ? error.message : "Unknown error"));
+      return true;
+    }
+  } else if (document) {
+    await tg.sendMessage(chatId, language === "fa"
+      ? "در حال حاضر در این گفتگو فقط فایل‌های تصویری پشتیبانی‌شده توسط مدل قابل ارسال هستند."
+      : "This chat currently forwards only image files supported by the selected model.");
+    return true;
+  }
+
+  const storedText = textValue + (hasImage
+    ? (textValue ? "\\n" : "") + (language === "fa" ? "[تصویر پیوست شد]" : "[Image attached]")
+    : "");
   const messageId = crypto.randomUUID();
   await env.DB.prepare(
     "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'user', ?)"
-  ).bind(messageId, conversation.id, textValue).run();
+  ).bind(messageId, conversation.id, storedText).run();
 
   const historyResult = await env.DB.prepare(
     "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 20"
@@ -662,6 +727,9 @@ async function handleActiveChatMessage(
     role: row.role,
     content: row.content
   }));
+  if (attachments.length && history.length) {
+    history[history.length - 1].attachments = attachments;
+  }
 
   const progress = await tg.sendMessage(
     chatId,
@@ -883,7 +951,9 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
 
 async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi): Promise<void> {
   const message = update.message;
-  if (!message?.from || !message.text) return;
+  if (!message?.from) return;
+  const messageText = message.text ?? message.caption ?? "";
+  if (!messageText && !message.photo?.length && !message.document) return;
 
   if (message.chat.type !== "private") {
     await tg.sendMessage(message.chat.id, "Please use this bot in a private chat.");
@@ -894,20 +964,20 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
   const lang = user?.language ?? "fa";
   const sessionKey = String(message.from.id);
 
-  if (message.text === "/start") {
+  if (messageText === "/start") {
     await tg.sendMessage(message.chat.id,
       lang === "en" ? "Welcome to API getaway. Choose an action:" : "به API getaway خوش آمدی. یک گزینه انتخاب کن:",
       mainKeyboard(lang, user?.role === "admin"));
     return;
   }
 
-  if (message.text === "/admin") {
+  if (messageText === "/admin") {
     if (!isAdmin(env, message.from.id)) return;
     await tg.sendMessage(message.chat.id, "Admin access confirmed.");
     return;
   }
 
-  if (["/exit", "/stop", "/end"].includes(message.text.trim().toLowerCase())) {
+  if (["/exit", "/stop", "/end"].includes(messageText.trim().toLowerCase())) {
     const stopped = await env.DB.prepare(
       "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
       "WHERE user_id=? AND status='active'"
@@ -923,8 +993,12 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
   ).bind(sessionKey).first<{ step: "awaiting_key" | "awaiting_base_url"; provider: string; baseUrl: string | null }>();
 
   if (session?.step === "awaiting_base_url") {
+    if (!messageText) {
+      await tg.sendMessage(message.chat.id, lang === "en" ? "Send the HTTPS Base URL as text." : "آدرس Base URL را به‌صورت متن ارسال کن.");
+      return;
+    }
     try {
-      const baseUrl = validateBaseUrl(message.text.trim());
+      const baseUrl = validateBaseUrl(messageText.trim());
       await env.DB.prepare(
         "UPDATE user_sessions SET step='awaiting_key', base_url=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE telegram_id=?"
       ).bind(baseUrl, sessionKey).run();
@@ -936,7 +1010,11 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
   }
 
   if (session?.step === "awaiting_key") {
-    const apiKey = message.text.trim();
+    if (!messageText) {
+      await tg.sendMessage(message.chat.id, lang === "en" ? "Send the API key as text." : "کلید API را به‌صورت متن ارسال کن.");
+      return;
+    }
+    const apiKey = messageText.trim();
     if (apiKey.length < 8 || apiKey.length > 4096) {
       await tg.sendMessage(message.chat.id, lang === "en" ? "The API key format looks invalid." : "فرمت API Key معتبر به نظر نمی‌رسد.");
       return;
@@ -972,7 +1050,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
     tg,
     message.chat.id,
     user!.id,
-    message.text,
+    message,
     lang
   );
   if (handledByChat) return;
