@@ -1,3 +1,4 @@
+import { languageName, type Language } from "./i18n";
 export interface ChatAttachment {
   mimeType: string;
   dataBase64: string;
@@ -60,11 +61,11 @@ export async function generateTextReply(
   apiKey: string,
   modelId: string,
   history: ChatTurn[],
-  language: "fa" | "en"
+  language: Language
 ): Promise<ChatCompletionResult> {
   const systemPrompt = language === "fa"
-    ? "دستیار مفید و دقیق باش و به زبان پیام کاربر پاسخ بده. اگر تصویر به پیام ضمیمه شده، آن را بررسی کن و بر اساس محتوای واقعی تصویر پاسخ بده. قابلیت دیدن تصویر به معنی توانایی ساخت یا ارسال تصویر نیست؛ درباره توانایی‌های خود ادعای نادرست نکن. اگر ورودی یا کاری توسط مدل پشتیبانی نمی‌شود، محدودیت را کوتاه و روشن توضیح بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
-    : "Be a helpful and accurate assistant and reply in the user's language. When an image is attached, inspect it and answer based on its actual contents. Image understanding does not mean image generation; never claim unsupported abilities. Briefly explain unsupported inputs or tasks. Be honest when uncertain.";
+    ? "دستیار مفید و دقیق باش و فقط به زبان فارسی پاسخ بده. اگر تصویر به پیام ضمیمه شده، آن را بررسی کن و بر اساس محتوای واقعی تصویر پاسخ بده. قابلیت دیدن تصویر به معنی توانایی ساخت یا ارسال تصویر نیست؛ درباره توانایی‌های خود ادعای نادرست نکن. اگر ورودی یا کاری توسط مدل پشتیبانی نمی‌شود، محدودیت را کوتاه و روشن توضیح بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
+    : "You are a helpful and accurate assistant. Reply exclusively in " + languageName(language) + " unless the user explicitly requests another language. Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability. Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
 
   let url: string;
   let headers: Record<string, string>;
