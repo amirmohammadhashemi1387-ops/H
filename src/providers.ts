@@ -32,7 +32,7 @@ export type ProviderCheckResult =
   | { ok: false; issue: ProviderCheckIssue; httpStatus?: number };
 
 const MAX_MODELS = 150;
-const MODALITIES = new Set(["text", "image", "audio", "video", "embeddings", "rerank"]);
+const MODALITIES = new Set(["text", "image", "audio", "video", "file", "speech", "transcription", "decisions", "embeddings", "rerank"]);
 
 function getString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -183,6 +183,11 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     !outputModalities.includes("rerank");
 
   const supportedParameters = getTextArray(item.supported_parameters);
+  if (qwenGroq) {
+    for (const parameter of ["tools", "tool_choice", "response_format", "reasoning_effort"]) {
+      if (!supportedParameters.includes(parameter)) supportedParameters.push(parameter);
+    }
+  }
   const featureSet = new Set([
     ...inferred.features,
     ...featuresFromParameters(supportedParameters)
@@ -227,8 +232,10 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     supportedParameters,
     canChat: isEmbeddingOnly ? false : canChat,
     confidence: (input && output) || qwenGroq ? "provider" : inferred.confidence,
-    description,
-    owner,
+    description: description ?? (qwenGroq
+      ? "مدل چندوجهی Qwen 3.8 27B از Alibaba؛ ورودی متن و تصویر، خروجی متن، بینایی، OCR، استدلال، فراخوانی ابزار و خروجی JSON."
+      : undefined),
+    owner: owner ?? (qwenGroq ? "Alibaba Cloud / Qwen" : undefined),
     createdAt,
     promptPrice: getString(pricing?.prompt),
     completionPrice: getString(pricing?.completion),
