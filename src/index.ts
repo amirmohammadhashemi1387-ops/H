@@ -4,6 +4,7 @@ import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, generateCloudflareImage, type ModelCapabilities } from "./providers";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
+import { compactChatHistory, createChatCacheKey, readChatResponseCache, writeChatResponseCache } from "./optimization";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -1185,46 +1186,105 @@ async function handleActiveChatMessage(
     }
   }
 
+  const maxOutputTokens = Math.max(64, Math.min(capabilities.maxOutputTokens ?? 1200, 1200));
+  const optimized = compactChatHistory(history, {
+    contextWindow: capabilities.contextWindow,
+    maxOutputTokens,
+    maxTurns: 12
+  });
+  const requestHistory = optimized.history.length ? optimized.history : history.slice(-1);
+  if (optimized.droppedTurns > 0) {
+    console.log("Prompt context optimized:", {
+      model: conversation.model_id,
+      droppedTurns: optimized.droppedTurns,
+      estimatedTokensBefore: optimized.originalEstimatedInputTokens,
+      estimatedTokensAfter: optimized.estimatedInputTokens,
+      estimatedTokensSaved: optimized.estimatedTokensSaved
+    });
+  }
+
+  let cacheKey: string | null = null;
+  if (!requestHistory.some((turn) => turn.attachments?.length)) {
+    try {
+      cacheKey = await createChatCacheKey({
+        userId,
+        providerKeyId: conversation.provider_key_id,
+        provider: conversation.provider_name,
+        modelId: conversation.model_id,
+        language,
+        maxOutputTokens,
+        history: requestHistory
+      });
+    } catch (error) {
+      console.warn("Could not create chat cache key:", error instanceof Error ? error.message : "unknown error");
+    }
+  }
+
   const progress = await tg.sendMessage(
     chatId,
     language === "fa" ? "⏳ در حال دریافت پاسخ از مدل..." : "⏳ Waiting for the model..."
   );
 
   try {
-    const apiKey = await decryptSecret(
-      conversation.api_key_ciphertext,
-      conversation.api_key_iv,
-      env.ENCRYPTION_MASTER_KEY
-    );
-    const result = await generateTextReply(
-      conversation.provider_name,
-      conversation.base_url,
-      apiKey,
-      conversation.model_id,
-      history,
-      language
-    );
+    const cached = cacheKey
+      ? await readChatResponseCache(env.DB, cacheKey, userId)
+      : null;
+    let responseText = "";
+    let inputTokens: number | undefined;
+    let outputTokens: number | undefined;
+    const cacheHit = !!cached;
+
+    if (cached) {
+      responseText = cached.response_text;
+      console.log("Exact chat response cache hit:", {
+        provider: conversation.provider_name,
+        model: conversation.model_id
+      });
+    } else {
+      const apiKey = await decryptSecret(
+        conversation.api_key_ciphertext,
+        conversation.api_key_iv,
+        env.ENCRYPTION_MASTER_KEY
+      );
+      const result = await generateTextReply(
+        conversation.provider_name,
+        conversation.base_url,
+        apiKey,
+        conversation.model_id,
+        requestHistory,
+        language,
+        maxOutputTokens
+      );
+      responseText = result.text;
+      inputTokens = result.inputTokens;
+      outputTokens = result.outputTokens;
+
+      if (cacheKey) {
+        await writeChatResponseCache(env.DB, cacheKey, userId, conversation.provider_key_id, result);
+      }
+    }
 
     await env.DB.prepare(
       "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'assistant', ?)"
-    ).bind(crypto.randomUUID(), conversation.id, result.text).run();
+    ).bind(crypto.randomUUID(), conversation.id, responseText).run();
     await env.DB.prepare(
       "UPDATE conversations SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?"
     ).bind(conversation.id).run();
 
-    if (result.inputTokens !== undefined || result.outputTokens !== undefined) {
+    // Cached replies do not create provider usage; only billable calls are logged.
+    if (!cacheHit && (inputTokens !== undefined || outputTokens !== undefined)) {
       await env.DB.prepare(
         "INSERT INTO usage_logs (user_id, provider_key_id, model_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?)"
       ).bind(
         userId,
         conversation.provider_key_id,
         conversation.model_id,
-        result.inputTokens ?? null,
-        result.outputTokens ?? null
+        inputTokens ?? null,
+        outputTokens ?? null
       ).run();
     }
 
-    const [firstChunk, ...remainingChunks] = splitTelegramText(result.text);
+    const [firstChunk, ...remainingChunks] = splitTelegramText(responseText);
     if (firstChunk !== undefined) {
       await tg.editMessageText(chatId, progress.message_id, firstChunk);
       for (const chunk of remainingChunks) {
