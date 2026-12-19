@@ -20,9 +20,30 @@ export class TelegramApi {
     return data.result as T;
   }
 
-  sendMessage(chatId: number, text: string, replyMarkup?: unknown) {
-    return this.call("sendMessage", {
-      chat_id: chatId, text, reply_markup: replyMarkup
+  sendMessage(
+    chatId: number,
+    text: string,
+    replyMarkup?: unknown,
+    parseMode?: "HTML" | "MarkdownV2"
+  ) {
+    const body: Record<string, unknown> = { chat_id: chatId, text };
+    if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
+    if (parseMode) body.parse_mode = parseMode;
+    return this.call<{ message_id: number }>("sendMessage", body);
+  }
+
+  editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+    parseMode: "HTML" | "MarkdownV2" = "HTML"
+  ) {
+    return this.call("editMessageText", {
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: parseMode,
+      disable_web_page_preview: true
     });
   }
 
