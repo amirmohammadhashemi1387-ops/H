@@ -10,7 +10,7 @@ DEFAULT_LANGUAGE = "both"
 [[d1_databases]]
 binding = "DB"
 database_name = "api-getaway-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "b32bad6d-615b-409b-9c98-0bfe19905955"
 migrations_dir = "migrations"
 
 [observability]
