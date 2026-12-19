@@ -55,10 +55,11 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   const isModeration = /moderation|guard|safety-classifier/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
   const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
-  const isImageOutput = /dall-e|imagen|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
+  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
   const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
-  const isAudioInput = isTranscription || /audio-input|audio-understanding/.test(name);
-  const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-4|llama-4/.test(name);
+  const isAudioInput = isTranscription || /audio-input|audio-understanding|gpt-4o-audio|gpt-audio/.test(name);
+  const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
+  const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4/.test(name);
 
   let inputModalities = ["text"];
   let outputModalities = ["text"];
@@ -72,6 +73,9 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   } else if (isTranscription) {
     inputModalities = ["audio"];
     outputModalities = ["text"];
+  } else if (isAudioModel) {
+    inputModalities = isAudioInput ? ["text", "audio"] : ["text"];
+    outputModalities = ["text", "audio"];
   } else if (isSpeechOutput) {
     inputModalities = ["text"];
     outputModalities = ["audio"];
@@ -125,9 +129,13 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     getStringArray(architecture?.output_modalities);
 
   const inferred = inferCapabilities(provider, id, displayName);
-  const inputModalities = input ?? inferred.inputModalities;
-  const outputModalities = output ?? inferred.outputModalities;
-  const hasProviderModalities = !!input || !!output;
+  const methods = Array.isArray(item.supportedGenerationMethods)
+    ? item.supportedGenerationMethods.filter((value): value is string => typeof value === "string")
+    : [];
+  const isEmbeddingOnly = provider === "gemini" && methods.includes("embedContent") && !methods.includes("generateContent");
+  const inputModalities = input ?? (isEmbeddingOnly ? ["text"] : inferred.inputModalities);
+  const outputModalities = output ?? (isEmbeddingOnly ? ["embeddings"] : inferred.outputModalities);
+  const hasProviderModalities = !!input || !!output || methods.length > 0;
 
   const canChat = inputModalities.includes("text") &&
     outputModalities.includes("text") &&
@@ -136,6 +144,7 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
 
   const useCases: string[] = [];
   if (canChat) useCases.push("chat", "writing", "summarization", "analysis", "coding");
+  if (isEmbeddingOnly || outputModalities.includes("embeddings")) useCases.push("semantic-search");
   if (inputModalities.includes("image")) useCases.push("image-understanding");
   if (inputModalities.includes("audio")) useCases.push("audio-understanding", "transcription");
   if (inputModalities.includes("video")) useCases.push("video-understanding");
@@ -149,10 +158,10 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     inputModalities,
     outputModalities,
     useCases: hasProviderModalities ? useCases : inferred.useCases,
-    canChat: hasProviderModalities ? canChat : inferred.canChat,
+    canChat: hasProviderModalities ? (isEmbeddingOnly ? false : canChat) : inferred.canChat,
     confidence: hasProviderModalities ? "provider" : inferred.confidence,
     contextWindow: getNumber(item.context_window) ?? getNumber(item.inputTokenLimit),
-    maxOutputTokens: getNumber(item.max_output_tokens) ?? getNumber(item.outputTokenLimit)
+    maxOutputTokens: getNumber(item.max_output_tokens) ?? getNumber(item.outputTokenLimit) ?? getNumber(item.max_tokens)
   };
 }
 
@@ -166,13 +175,6 @@ function normalizeModels(payload: unknown, provider: string): DiscoveredModel[] 
   for (const raw of rawItems) {
     const item = getObject(raw);
     if (!item) continue;
-
-    if (provider === "gemini") {
-      const methods = Array.isArray(item.supportedGenerationMethods)
-        ? item.supportedGenerationMethods
-        : [];
-      if (methods.length && !methods.includes("generateContent")) continue;
-    }
 
     const rawId = getString(item.id) ?? getString(item.name);
     if (!rawId) continue;
