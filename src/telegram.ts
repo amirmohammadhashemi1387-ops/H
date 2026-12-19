@@ -140,8 +140,8 @@ export function providerKeyboard(language: Language) {
         { text: "OpenRouter", callback_data: "provider:openrouter" },
         { text: "Groq", callback_data: "provider:groq" }
       ],
-      [{ text: fa ? "🌍 ارائه‌دهنده سفارشی" : "🌍 Custom provider", callback_data: "provider:custom" }],
-      [{ text: fa ? "↩️ بازگشت" : "↩️ Back", callback_data: "home" }]
+      [{ text: tr(language, "custom"), callback_data: "provider:custom" }],
+      [{ text: tr(language, "back"), callback_data: "home" }]
     ]
   };
 }
