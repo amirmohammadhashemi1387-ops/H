@@ -1117,6 +1117,19 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
     try {
       const baseUrl = session.baseUrl ?? PROVIDERS[session.provider]?.baseUrl;
       if (!baseUrl) throw new Error("Provider Base URL missing.");
+
+      // Do not allow the same provider endpoint to be added more than once per user.
+      const existingKey = await env.DB.prepare(
+        "SELECT id FROM user_api_keys WHERE user_id=? AND provider_name=? AND base_url=? AND status!='revoked' LIMIT 1"
+      ).bind(user!.id, session.provider, baseUrl).first<{ id: string }>();
+
+      if (existingKey) {
+        await env.DB.prepare("DELETE FROM user_sessions WHERE telegram_id=?").bind(sessionKey).run();
+        try { await tg.deleteMessage(message.chat.id, message.message_id); } catch { /* Best effort only. */ }
+        await tg.sendMessage(message.chat.id, tr(lang, "duplicateApi"));
+        return;
+      }
+
       const encrypted = await encryptSecret(apiKey, env.ENCRYPTION_MASTER_KEY);
       keyId = crypto.randomUUID();
       await env.DB.prepare(
