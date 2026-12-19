@@ -269,7 +269,7 @@ function buildModelCatalogMessage(
       rowCells.push({ text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" });
     }
     const inputOutput = (fa ? "ورودی: " : "In: ") + joinLabels(caps.inputModalities, fa) +
-      "\\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
+      "\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
     const capabilityLines = [
       uses.length ? (fa ? "کاربرد: " : "Use: ") + uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"),
       features.length ? (fa ? "ویژگی: " : "Features: ") + features.join("، ") : ""
@@ -286,10 +286,10 @@ function buildModelCatalogMessage(
       confidence
     ].filter(Boolean);
     rowCells.push(
-      { text: (row.display_name || row.model_id).slice(0, 54) + "\\n" + row.model_id.slice(0, 64) + description, align: fa ? "right" : "left", valign: "middle" },
+      { text: (row.display_name || row.model_id).slice(0, 54) + "\n" + row.model_id.slice(0, 64) + description, align: fa ? "right" : "left", valign: "middle" },
       { text: inputOutput, align: fa ? "right" : "left", valign: "middle" },
-      { text: capabilityLines.join("\\n"), align: fa ? "right" : "left", valign: "middle" },
-      { text: compactLimits.length ? compactLimits.join("\\n") : "—", align: fa ? "right" : "left", valign: "middle" },
+      { text: capabilityLines.join("\n"), align: fa ? "right" : "left", valign: "middle" },
+      { text: compactLimits.length ? compactLimits.join("\n") : "—", align: fa ? "right" : "left", valign: "middle" },
       { text: confidence, align: "center", valign: "middle" }
     );
     cells.push(rowCells);
