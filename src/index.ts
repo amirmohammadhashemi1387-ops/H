@@ -474,13 +474,14 @@ async function testDiscoveredModels(
       let status = "failed";
       let errorCode: string | null = null;
       try {
-        // Keep the smoke test intentionally trivial: no analysis, explanation, or tool use.
-        // Give slower providers enough wall-clock time to return a short visible answer.
+        // A hard outer deadline guarantees a stalled provider cannot block this worker.
+        // The fetch itself is also aborted slightly earlier by generateTextReply.
         const capabilities = readCapabilities(model.capabilities_json);
         const tokenBudget = provider === "gemini" ? 128 :
-          provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 64;
+          provider === "groq" && /qwen3\\.8-27b/i.test(model.model_id) ? 256 : 64;
         const supportsLowReasoning = capabilities.supportedParameters.includes("reasoning_effort");
-        const response = await generateTextReply(
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        const testPromise = generateTextReply(
           provider,
           baseUrl,
           apiKey,
@@ -488,9 +489,18 @@ async function testDiscoveredModels(
           [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
           "en",
           tokenBudget,
-          30000,
+          24000,
           supportsLowReasoning ? "low" : undefined
         );
+        const timeoutPromise = new Promise<never>((_resolve, reject) => {
+          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 25000);
+        });
+        let response;
+        try {
+          response = await Promise.race([testPromise, timeoutPromise]);
+        } finally {
+          if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+        }
         if (!response.text.trim()) throw new Error("empty_response");
         status = "passed";
         passed++;
@@ -508,18 +518,24 @@ async function testDiscoveredModels(
       const latency = Math.max(0, Date.now() - startedAt);
       activeModels.delete(model.model_id);
       completed++;
-      await env.DB.batch([
-        env.DB.prepare(
-          "UPDATE models SET status=? WHERE id=?"
-        ).bind(status === "passed" ? "available" : "unavailable", model.id),
-        env.DB.prepare(
-          "INSERT INTO model_tests (model_id, status, latency_ms, error_code) VALUES (?, ?, ?, ?)"
-        ).bind(model.id, status, latency, errorCode)
-      ]);
+
+      // A database write failure for one result must not terminate the remaining workers.
+      try {
+        await env.DB.batch([
+          env.DB.prepare(
+            "UPDATE models SET status=? WHERE id=?"
+          ).bind(status === "passed" ? "available" : "unavailable", model.id),
+          env.DB.prepare(
+            "INSERT INTO model_tests (model_id, status, latency_ms, error_code) VALUES (?, ?, ?, ?)"
+          ).bind(model.id, status, latency, errorCode)
+        ]);
+      } catch (error) {
+        console.error("Could not save model test result:", model.model_id,
+          error instanceof Error ? error.message : "unknown error");
+      }
       await publishProgress();
     }
   };
-
   await onProgress(language === "fa"
     ? `${chatModels.length} مدل گفت‌وگویی و ${nonChatModels.length} مدل غیرگفت‌وگویی پیدا شد. بررسی حداکثر ۳ مدل به‌صورت هم‌زمان آغاز شد.`
     : `Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
