@@ -765,47 +765,68 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
     await tg.sendMessage(chatId, fa
       ? "پنل مدیریت فعال است. ابزارهای آمار و مدیریت کاربران در مرحله بعد اضافه می‌شوند."
       : "Admin access confirmed. User and usage management tools will be added in a later phase.");
-  } else if (data === "models:list" && user) {
-    const result = await env.DB.prepare(
-      "SELECT k.provider_name, m.model_id, m.display_name, m.status " +
+  } else if (data.startsWith("model:chat:") && user) {
+    const modelRowId = Number(data.slice("model:chat:".length));
+    if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) {
+      await tg.sendMessage(chatId, fa ? "شناسه مدل معتبر نیست." : "Invalid model identifier.");
+      return;
+    }
+    await startModelChat(env, tg, chatId, user.id, modelRowId, lang);
+  } else if (data.startsWith("model:info:") && user) {
+    const modelRowId = Number(data.slice("model:info:".length));
+    if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) {
+      await tg.sendMessage(chatId, fa ? "شناسه مدل معتبر نیست." : "Invalid model identifier.");
+      return;
+    }
+    const model = await env.DB.prepare(
+      "SELECT m.model_id, m.display_name, k.provider_name, c.capabilities_json " +
       "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
-      "WHERE k.user_id=? ORDER BY k.created_at DESC, m.model_id LIMIT 30"
-    ).bind(user.id).all<{ provider_name: string; model_id: string; display_name: string | null; status: string }>();
+      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+      "WHERE m.id=? AND k.user_id=?"
+    ).bind(modelRowId, user.id).first<{
+      model_id: string;
+      display_name: string | null;
+      provider_name: string;
+      capabilities_json: string | null;
+    }>();
+    if (!model) {
+      await tg.sendMessage(chatId, fa ? "این مدل پیدا نشد." : "This model was not found.");
+      return;
+    }
+    const caps = readCapabilities(model.capabilities_json);
+    await tg.sendMessage(chatId,
+      (fa ? "ℹ️ اطلاعات مدل\n" : "ℹ️ Model details\n") +
+      (model.display_name || model.model_id) + "\n" +
+      (fa ? "ارائه‌دهنده: " : "Provider: ") + model.provider_name + "\n" +
+      (fa ? "ورودی: " : "Input: ") + joinLabels(caps.inputModalities, fa) + "\n" +
+      (fa ? "خروجی: " : "Output: ") + joinLabels(caps.outputModalities, fa) + "\n" +
+      (fa ? "کاربردها: " : "Use cases: ") +
+      (caps.useCases.length ? caps.useCases.map((item) => useCaseLabel(item, fa)).join("، ") : (fa ? "نامشخص" : "Unknown")) + "\n" +
+      (fa ? "اطمینان اطلاعات: " : "Metadata confidence: ") + caps.confidence);
+  } else if (data === "chat:stop" && user) {
+    await env.DB.prepare(
+      "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
+      "WHERE user_id=? AND status='active'"
+    ).bind(user.id).run();
+    await tg.sendMessage(chatId, fa ? "گفتگو پایان یافت." : "Chat ended.");
+  } else if ((data === "models:list" || data === "chat:start") && user) {
+    const result = await env.DB.prepare(
+      "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, c.capabilities_json, c.confidence " +
+      "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+      "WHERE k.user_id=? ORDER BY k.created_at DESC, m.model_id"
+    ).bind(user.id).all<StoredModelRow>();
     if (!result.results.length) {
       await tg.sendMessage(chatId, fa
         ? "هنوز مدلی شناسایی نشده است. ابتدا یک API معتبر از بخش «اتصال ارائه‌دهنده» ثبت کن."
         : "No models have been discovered yet. Add a provider with a valid API key first.");
     } else {
-      const cells = [
-        [
-          { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-          { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-          { text: fa ? "وضعیت" : "Status", is_header: true, align: "center", valign: "middle" }
-        ],
-        ...result.results.map((item) => [
-          { text: item.provider_name, align: fa ? "right" : "left", valign: "middle" },
-          { text: (item.display_name || item.model_id).slice(0, 100), align: fa ? "right" : "left", valign: "middle" },
-          { text: item.status === "available" ? (fa ? "آماده" : "Available") : item.status, align: "center", valign: "middle" }
-        ])
-      ];
-      await tg.sendRichMessage(chatId, {
-        is_rtl: fa,
-        blocks: [
-          { type: "heading", size: 3, text: fa ? "🧠 مدل‌های شناسایی‌شده" : "🧠 Discovered models" },
-          {
-            type: "table",
-            is_bordered: true,
-            is_striped: true,
-            is_compact: true,
-            cells
-          }
-        ]
-      });
+      await tg.sendRichMessage(
+        chatId,
+        buildModelCatalogMessage(result.results, lang),
+        getModelKeyboard(result.results, fa)
+      );
     }
-  } else if (data === "chat:start") {
-    await tg.sendMessage(chatId, fa
-      ? "فهرست مدل‌ها اکنون قابل مشاهده است؛ قابلیت گفتگو با مدل‌ها در مرحله بعدی توسعه اضافه می‌شود."
-      : "Your discovered models are available in My models. Model chat will be added in a later development phase.");
   } else if (data === "help") {
     await tg.sendMessage(chatId, "API getaway\n" + (fa
       ? "برای شروع، ابتدا یک ارائه‌دهنده را متصل کن. کلید API فقط در گفت‌وگوی خصوصی ارسال شود."
