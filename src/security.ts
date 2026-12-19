@@ -50,8 +50,8 @@ export function validateBaseUrl(raw: string): string {
   try { url = new URL(raw); } catch { throw new Error("Base URL is invalid."); }
   if (url.protocol !== "https:") throw new Error("Only HTTPS Base URLs are allowed.");
   if (url.username || url.password || url.search || url.hash) throw new Error("Credentials, query strings and fragments are not allowed in Base URLs.");
-  const host = url.hostname.toLowerCase().replace(/\\.$/, "");
-  const isIpLiteral = /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(host) || host.includes(":");
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  const isIpLiteral = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || host.includes(":");
   const blockedSuffixes = [".localhost", ".local", ".internal", ".test", ".invalid", ".example"];
   if (!host || isIpLiteral || host === "localhost" || host === "metadata.google.internal" ||
       host === "metadata" || blockedSuffixes.some((suffix) => host.endsWith(suffix)) ||
