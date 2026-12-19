@@ -269,18 +269,11 @@ function buildModelCatalogMessage(
   page = 0
 ): Record<string, unknown> {
   const fa = language === "fa";
-  const includeProvider = rows.some((row) => !!row.provider_name);
-  const headers: Record<string, unknown>[] = [];
-  if (includeProvider) {
-    headers.push({ text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" });
-  }
-  headers.push(
-    { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+  const headers: Record<string, unknown>[] = [
+    { text: fa ? "مدل / ارائه‌دهنده" : "Model / Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ورودی / خروجی" : "Input / Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "قابلیت‌ها" : "Capabilities", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "محدودیت‌ها" : "Limits", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "منبع" : "Source", is_header: true, align: "center", valign: "middle" }
-  );
+    { text: fa ? "قابلیت‌ها و محدودیت‌ها" : "Capabilities & limits", is_header: true, align: fa ? "right" : "left", valign: "middle" }
+  ];
   const cells: Record<string, unknown>[][] = [headers];
 
   for (const row of rows) {
@@ -314,10 +307,6 @@ function buildModelCatalogMessage(
         : "Alibaba Qwen multimodal 27B model with thinking and instruct modes.")
       : caps.description;
     const description = modelDescription ? "\n" + modelDescription.slice(0, 220) : "";
-    const rowCells: Record<string, unknown>[] = [];
-    if (includeProvider) {
-      rowCells.push({ text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" });
-    }
     const inputOutput = (fa ? "ورودی: " : "In: ") + joinLabels(caps.inputModalities, fa) +
       "\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
     const capabilityLines = [
@@ -333,16 +322,20 @@ function buildModelCatalogMessage(
         ? (fa ? "قیمت ورودی/خروجی " : "Price in/out ") + (caps.promptPrice || "—") + "/" + (caps.completionPrice || "—")
         : "",
       caps.owner ? (fa ? "سازنده " : "By ") + caps.owner : "",
-      confidence
+      (fa ? "منبع: " : "Source: ") + confidence
     ].filter(Boolean);
-    rowCells.push(
-      { text: (row.display_name || row.model_id).slice(0, 54) + "\n" + row.model_id.slice(0, 64) + description, align: fa ? "right" : "left", valign: "middle" },
+    const modelCell = [
+      row.provider_name || "—",
+      row.display_name || row.model_id,
+      row.model_id,
+      modelDescription || ""
+    ].filter(Boolean).join("\n");
+    const detailCell = [...capabilityLines, ...compactLimits].join("\n") || "—";
+    cells.push([
+      { text: modelCell, align: fa ? "right" : "left", valign: "middle" },
       { text: inputOutput, align: fa ? "right" : "left", valign: "middle" },
-      { text: capabilityLines.join("\n"), align: fa ? "right" : "left", valign: "middle" },
-      { text: compactLimits.length ? compactLimits.join("\n") : "—", align: fa ? "right" : "left", valign: "middle" },
-      { text: confidence, align: "center", valign: "middle" }
-    );
-    cells.push(rowCells);
+      { text: detailCell, align: fa ? "right" : "left", valign: "middle" }
+    ]);
   }
 
   const blocks: Record<string, unknown>[] = [
