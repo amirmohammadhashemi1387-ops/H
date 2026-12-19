@@ -254,7 +254,8 @@ async function sendModelCatalogPage(
     "k.status AS key_status, c.capabilities_json, c.confidence " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-    "WHERE k.user_id=? ORDER BY k.created_at DESC, m.model_id"
+    "WHERE k.user_id=? AND m.status='available' " +
+    "ORDER BY k.created_at DESC, m.model_id"
   ).bind(userId).all<StoredModelRow>();
   const totalCount = result.results.length;
   const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
@@ -273,7 +274,8 @@ function buildModelCatalogMessage(
   language: Language,
   includeProgress = false,
   totalCount = rows.length,
-  page = 0
+  page = 0,
+  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number }
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
@@ -321,13 +323,11 @@ function buildModelCatalogMessage(
     },
     {
       type: "paragraph",
-      text: (fa ? "آزمون پاسخ واقعی: " : "Live response test: ") +
-        String(rows.filter((row) => row.status === "available").length) +
-        (fa ? " موفق، " : " passed, ") +
-        String(rows.filter((row) => row.status === "unavailable").length) +
-        (fa ? " ناموفق، " : " failed, ") +
-        String(rows.filter((row) => row.status === "not_chat").length) +
-        (fa ? " مدل غیرچتی" : " non-chat models")
+      text: testSummary
+        ? (fa
+            ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی`
+            : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat`)
+        : (fa ? "مدل‌های تأییدشده: " : "Approved models: ") + String(totalCount)
     },
     {
       type: "paragraph",
@@ -603,14 +603,22 @@ async function finalizeModelCatalog(
     "c.capabilities_json, c.confidence FROM models m " +
     "INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-    "WHERE m.provider_key_id=? ORDER BY m.model_id"
+    "WHERE m.provider_key_id=? " +
+    "ORDER BY CASE WHEN m.status='available' THEN 0 WHEN m.status='unavailable' THEN 1 ELSE 2 END, m.model_id"
   ).bind(keyId).all<StoredModelRow>();
 
   if (modelRows.results.length) {
+    const chatModels = modelRows.results.filter((row) => readCapabilities(row.capabilities_json).canChat);
+    const testSummary = {
+      passed: chatModels.filter((row) => row.status === "available").length,
+      totalChat: chatModels.length,
+      failed: chatModels.filter((row) => row.status === "unavailable").length,
+      nonChat: modelRows.results.length - chatModels.length
+    };
     await tg.editRichMessage(
       chatId,
       progressMessageId,
-      buildModelCatalogMessage(modelRows.results, language, true),
+      buildModelCatalogMessage(modelRows.results, language, true, modelRows.results.length, 0, testSummary),
       getModelKeyboard(modelRows.results, fa)
     );
   } else {
