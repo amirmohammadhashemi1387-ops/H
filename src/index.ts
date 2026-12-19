@@ -1158,85 +1158,70 @@ async function handleActiveChatMessage(
 }
 
 async function sendImageModelCatalog(
-  env: Env,
-  tg: TelegramApi,
-  chatId: number,
-  messageId: number,
-  userId: number,
-  language: Language
+  env: Env, tg: TelegramApi, chatId: number, messageId: number, userId: number, language: Language
 ): Promise<void> {
   const fa = language === "fa";
   const result = await env.DB.prepare(
-    "SELECT m.model_id, m.display_name, m.status, k.provider_name, c.capabilities_json " +
+    "SELECT m.id, m.model_id, m.display_name, m.status, c.capabilities_json, " +
+    "CASE WHEN pref.model_id=m.id THEN 1 ELSE 0 END AS is_selected " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+    "LEFT JOIN user_image_model_preferences pref ON pref.user_id=k.user_id " +
     "WHERE k.user_id=? AND k.status='saved' AND k.provider_name='cloudflare' " +
     "ORDER BY k.created_at DESC, m.model_id"
   ).bind(userId).all<{
-    model_id: string;
-    display_name: string | null;
-    status: string;
-    provider_name: string;
-    capabilities_json: string | null;
+    id: number; model_id: string; display_name: string | null; status: string;
+    capabilities_json: string | null; is_selected: number;
   }>();
-  const imageModels = result.results.filter((row) =>
+  const imageModels = result.results.filter(row =>
     readCapabilities(row.capabilities_json).outputModalities.includes("image")
   );
   const blocks: Record<string, unknown>[] = [
     { type: "heading", size: 2, text: fa ? "مدل‌های تصویرساز" : "Image generation models" },
     { type: "paragraph", text: fa
-      ? "این مدل‌ها برای تولید تصویر هستند و در بخش چت متنی نمایش داده نمی‌شوند."
-      : "These models generate images and are intentionally excluded from text chat." }
+      ? "مدل موردنظر را انتخاب کن؛ انتخابت برای دفعات بعد ذخیره می‌شود."
+      : "Choose an image model. Your selection is saved for future requests." }
   ];
+  const keyboard: Record<string, unknown>[][] = [];
   if (imageModels.length) {
     blocks.push({
-      type: "table",
-      caption: fa ? "مدل‌های متصل‌شده" : "Connected image models",
-      is_bordered: true,
-      is_striped: true,
-      is_compact: true,
+      type: "table", caption: fa ? "مدل‌های متصل‌شده" : "Connected image models",
+      is_bordered: true, is_striped: true, is_compact: true,
       cells: [
-        [
-          { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true },
-          { text: fa ? "مدل" : "Model", is_header: true },
-          { text: fa ? "وضعیت" : "Status", is_header: true }
-        ],
-        ...imageModels.map((row) => [
-          { text: row.provider_name },
+        [{ text: fa ? "مدل" : "Model", is_header: true }, { text: fa ? "وضعیت" : "Status", is_header: true }],
+        ...imageModels.map(row => [
           { text: (row.display_name || row.model_id) + "\n" + row.model_id },
-          { text: row.status === "not_chat" ? (fa ? "تصویرساز" : "Image model") : row.status }
+          { text: row.is_selected ? (fa ? "✅ انتخاب‌شده" : "✅ Selected") :
+            row.status === "not_chat" ? (fa ? "تصویرساز" : "Image model") : row.status }
         ])
       ]
     });
+    for (const row of imageModels) keyboard.push([{
+      text: (row.is_selected ? "✅ " : "🖼️ ") + (row.display_name || row.model_id).slice(0, 48),
+      callback_data: "image:model:" + String(row.id)
+    }]);
     blocks.push({ type: "paragraph", text: fa
-      ? "برای ساخت تصویر بنویس: /image یک ماشین آینده‌نگر در شهر نئونی"
-      : "To generate an image, send: /image a futuristic car in a neon city" });
+      ? "پس از انتخاب مدل، دستور را به این شکل بفرست: /image یک منظره زیبا"
+      : "After selecting a model, send: /image a beautiful landscape" });
   } else {
     blocks.push({ type: "paragraph", text: fa
-      ? "هنوز مدل تصویرسازی پیدا نشده است. اتصال Cloudflare Workers AI را دوباره از بخش «APIهای من» آزمایش کن تا فهرست مدل‌ها به‌روز شود."
-      : "No image model is registered yet. Re-test your Cloudflare Workers AI connection from My APIs to refresh its model catalog." });
+      ? "مدل تصویرسازی پیدا نشد. از بخش «APIهای من» اتصال Cloudflare Workers AI را دوباره آزمایش کن."
+      : "No image model found. Re-test Cloudflare Workers AI from My APIs." });
   }
-  await tg.editRichMessage(chatId, messageId, { blocks, is_rtl: fa }, {
-    inline_keyboard: [[
-      { text: fa ? "💬 مدل‌های چت" : "💬 Chat models", callback_data: "models:list" },
-      { text: fa ? "↩️ منوی اصلی" : "↩️ Main menu", callback_data: "home" }
-    ]]
-  });
+  keyboard.push([
+    { text: fa ? "💬 مدل‌های چت" : "💬 Chat models", callback_data: "models:list" },
+    { text: fa ? "↩️ منوی اصلی" : "↩️ Main menu", callback_data: "home" }
+  ]);
+  await tg.editRichMessage(chatId, messageId, { blocks, is_rtl: fa }, { inline_keyboard: keyboard });
 }
 
 async function handleImageGenerationCommand(
-  env: Env,
-  tg: TelegramApi,
-  chatId: number,
-  userId: number,
-  language: Language,
-  prompt: string
+  env: Env, tg: TelegramApi, chatId: number, userId: number, language: Language, prompt: string
 ): Promise<void> {
   const fa = language === "fa";
   if (!prompt.trim()) {
-    await tg.sendMessage(chatId, fa
-      ? "برای ساخت تصویر بنویس: /image یک شهر آینده‌نگر در شب"
-      : "To generate an image, send: /image a futuristic city at night");
+    await tg.sendMessage(chatId, fa ? "برای ساخت تصویر بنویس: /image یک شهر آینده‌نگر در شب" :
+      "To generate an image, send: /image a futuristic city at night");
     return;
   }
   if (prompt.length > 2000) {
@@ -1244,26 +1229,28 @@ async function handleImageGenerationCommand(
     return;
   }
   const result = await env.DB.prepare(
-    "SELECT k.id AS key_id, k.base_url, k.api_key_ciphertext, k.api_key_iv, m.model_id, c.capabilities_json " +
+    "SELECT k.base_url, k.api_key_ciphertext, k.api_key_iv, m.id AS model_row_id, m.model_id, c.capabilities_json, " +
+    "CASE WHEN pref.model_id=m.id THEN 1 ELSE 0 END AS is_selected " +
     "FROM user_api_keys k INNER JOIN models m ON m.provider_key_id=k.id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-    "WHERE k.user_id=? AND k.provider_name='cloudflare' AND k.status='saved' " +
-    "ORDER BY k.created_at DESC"
+    "LEFT JOIN user_image_model_preferences pref ON pref.user_id=k.user_id " +
+    "WHERE k.user_id=? AND k.provider_name='cloudflare' AND k.status='saved' ORDER BY k.created_at DESC"
   ).bind(userId).all<{
-    key_id: string;
-    base_url: string;
-    api_key_ciphertext: string;
-    api_key_iv: string;
-    model_id: string;
-    capabilities_json: string | null;
+    base_url: string; api_key_ciphertext: string; api_key_iv: string; model_row_id: number;
+    model_id: string; capabilities_json: string | null; is_selected: number;
   }>();
-  const selected = result.results.find((row) =>
+  const imageModels = result.results.filter(row =>
     readCapabilities(row.capabilities_json).outputModalities.includes("image")
   );
+  const selected = imageModels.find(row => row.is_selected === 1) ??
+    (imageModels.length === 1 ? imageModels[0] : undefined);
   if (!selected) {
-    await tg.sendMessage(chatId, fa
-      ? "مدل تصویرسازی پیدا نشد. ابتدا Cloudflare Workers AI را از بخش اتصال ارائه‌دهنده اضافه و بررسی کن."
-      : "No image model was found. Connect and verify Cloudflare Workers AI first.");
+    await tg.sendMessage(chatId, imageModels.length
+      ? (fa ? "چند مدل تصویرساز داری اما هنوز مدلی انتخاب نشده است. از بخش مدل‌های تصویرساز یکی را انتخاب کن." :
+        "You have multiple image models but none is selected. Choose one from Image generation models.")
+      : (fa ? "مدل تصویرسازی پیدا نشد. ابتدا اتصال Cloudflare Workers AI را بررسی کن." :
+        "No image model found. Connect and verify Cloudflare Workers AI first."),
+      { inline_keyboard: [[{ text: fa ? "🖼️ انتخاب مدل تصویرساز" : "🖼️ Choose image model", callback_data: "models:images" }]] });
     return;
   }
   const progress = await tg.sendMessage(chatId, fa ? "🎨 در حال ساخت تصویر..." : "🎨 Generating your image...");
@@ -1476,6 +1463,29 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
       : "Admin access confirmed. User and usage management tools will be added in a later phase.", {
         inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
       });
+  } else if (data.startsWith("image:model:") && user) {
+    const modelRowId = Number(data.slice("image:model:".length));
+    if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) return;
+    const validModel = await env.DB.prepare(
+      "SELECT m.id FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "WHERE m.id=? AND k.user_id=? AND k.provider_name='cloudflare' AND k.status='saved' LIMIT 1"
+    ).bind(modelRowId, user.id).first<{ id: number }>();
+    if (!validModel) {
+      await tg.sendMessage(chatId, fa ? "این مدل تصویرساز معتبر نیست." : "This image model is not valid.");
+      return;
+    }
+    const capability = await env.DB.prepare(
+      "SELECT capabilities_json FROM model_capabilities WHERE model_id=?"
+    ).bind(modelRowId).first<{ capabilities_json: string }>();
+    if (!readCapabilities(capability?.capabilities_json ?? null).outputModalities.includes("image")) {
+      await tg.sendMessage(chatId, fa ? "این مدل قابلیت تولید تصویر ندارد." : "This model does not support image generation.");
+      return;
+    }
+    await env.DB.prepare(
+      "INSERT INTO user_image_model_preferences (user_id, model_id, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+      "ON CONFLICT(user_id) DO UPDATE SET model_id=excluded.model_id, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+    ).bind(user.id, modelRowId).run();
+    await sendImageModelCatalog(env, tg, chatId, messageId, user.id, lang);
   } else if (data.startsWith("model:chat:") && user) {
     const modelRowId = Number(data.slice("model:chat:".length));
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) {
