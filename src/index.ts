@@ -475,30 +475,11 @@ async function testDiscoveredModels(
   }
 
   let nextIndex = 0;
-  const activeModels = new Set<string>();
-  let progressQueue = Promise.resolve();
-  const publishProgress = (): Promise<void> => {
-    const active = [...activeModels];
-    const fa = language === "fa";
-    const detail = [
-      fa ? `آزمایش‌شده: ${completed}/${allChatModels.length}` : `Tested: ${completed}/${allChatModels.length}`,
-      fa ? `موفق: ${passed} | ناموفق: ${failed}` : `Passed: ${passed} | Failed: ${failed}`,
-      active.length
-        ? (fa ? `مدل‌های در حال آزمایش: ${active.join(", ")}` : `Currently testing: ${active.join(", ")}`)
-        : (fa ? "در حال آماده‌سازی مدل‌های بعدی..." : "Preparing next models...")
-    ].join("\n");
-    progressQueue = progressQueue.then(() => onProgress(detail)).catch((error) => {
-      console.error("Model discovery progress update failed:", error instanceof Error ? error.message : "unknown error");
-    });
-    return progressQueue;
-  };
   const worker = async (): Promise<void> => {
     while (nextIndex < Math.min(chatModels.length, 3)) {
       const model = chatModels[nextIndex++];
       if (!model) continue;
       const startedAt = Date.now();
-      activeModels.add(model.model_id);
-      await publishProgress();
       let status = "failed";
       let errorCode: string | null = null;
       try {
@@ -517,11 +498,11 @@ async function testDiscoveredModels(
           [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
           "en",
           tokenBudget,
-          18000,
+          10000,
           supportsLowReasoning ? "low" : undefined
         );
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 12000);
+          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 11000);
         });
         let response: Awaited<ReturnType<typeof generateTextReply>>;
         try {
@@ -544,7 +525,6 @@ async function testDiscoveredModels(
       }
 
       const latency = Math.max(0, Date.now() - startedAt);
-      activeModels.delete(model.model_id);
       completed++;
       batchCompleted++;
 
@@ -563,7 +543,6 @@ async function testDiscoveredModels(
         console.error("Could not save model test result:", model.model_id,
           error instanceof Error ? error.message : "unknown error");
       }
-      await publishProgress();
     }
   };
   await onProgress(language === "fa"
@@ -572,6 +551,9 @@ async function testDiscoveredModels(
   await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
   const remaining = Math.max(0, chatModels.length - batchCompleted);
+  await onProgress(language === "fa"
+    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\\nموفق: ${passed} | ناموفق: ${failed}\\n${remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
+    : `Tested: ${completed}/${allChatModels.length}\\nPassed: ${passed} | Failed: ${failed}\\n${remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
   return {
     tested: completed,
     passed,
