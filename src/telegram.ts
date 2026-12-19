@@ -1,3 +1,4 @@
+import { tr, type Language } from "./i18n";
 import type { TelegramApiResult } from "./types";
 
 export class TelegramApi {
@@ -103,27 +104,27 @@ export class TelegramApi {
   }
 }
 
-export function mainKeyboard(language: "fa" | "en", admin: boolean) {
+export function mainKeyboard(language: Language, admin: boolean) {
   const fa = language === "fa";
   const rows = [
     [
-      { text: fa ? "🔌 اتصال ارائه‌دهنده" : "🔌 Connect provider", callback_data: "provider:add" },
-      { text: fa ? "🔐 APIهای من" : "🔐 My API keys", callback_data: "keys:list" }
+      { text: tr(language, "connect"), callback_data: "provider:add" },
+      { text: tr(language, "keys"), callback_data: "keys:list" }
     ],
     [
-      { text: fa ? "🧠 مدل‌های من" : "🧠 My models", callback_data: "models:list" },
-      { text: fa ? "💬 شروع گفتگو" : "💬 Start chat", callback_data: "chat:start" }
+      { text: tr(language, "models"), callback_data: "models:list" },
+      { text: tr(language, "chat"), callback_data: "chat:start" }
     ],
     [
-      { text: fa ? "🌐 تغییر زبان" : "🌐 Change language", callback_data: "language:toggle" },
-      { text: fa ? "ℹ️ راهنما" : "ℹ️ Help", callback_data: "help" }
+      { text: tr(language, "language"), callback_data: "language:toggle" },
+      { text: tr(language, "help"), callback_data: "help" }
     ]
   ];
-  if (admin) rows.push([{ text: fa ? "🛠 پنل مدیریت" : "🛠 Admin panel", callback_data: "admin:panel" }]);
+  if (admin) rows.push([{ text: tr(language, "admin"), callback_data: "admin:panel" }]);
   return { inline_keyboard: rows };
 }
 
-export function providerKeyboard(language: "fa" | "en") {
+export function providerKeyboard(language: Language) {
   const fa = language === "fa";
   return {
     inline_keyboard: [
