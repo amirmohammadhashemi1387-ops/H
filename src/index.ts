@@ -43,20 +43,20 @@ function buildLiveReport(
     is_compact: true,
     cells: [
       [
-        { text: fa ? "مرحله" : "Step", is_header: true, align },
-        { text: fa ? "وضعیت" : "Status", is_header: true, align: "center" }
+        { text: fa ? "مرحله" : "Step", is_header: true, align, valign: "middle" },
+        { text: fa ? "وضعیت" : "Status", is_header: true, align: "center", valign: "middle" }
       ],
       [
-        { text: fa ? "ذخیره امن کلید" : "Secure key save", align },
-        { text: labels[save], align: "center" }
+        { text: fa ? "ذخیره امن کلید" : "Secure key save", align, valign: "middle" },
+        { text: labels[save], align: "center", valign: "middle" }
       ],
       [
-        { text: fa ? "بررسی ارائه‌دهنده" : "Provider check", align },
-        { text: labels[provider], align: "center" }
+        { text: fa ? "بررسی ارائه‌دهنده" : "Provider check", align, valign: "middle" },
+        { text: labels[provider], align: "center", valign: "middle" }
       ],
       [
-        { text: fa ? "شناسایی مدل‌ها" : "Model discovery", align },
-        { text: labels[models], align: "center" }
+        { text: fa ? "شناسایی مدل‌ها" : "Model discovery", align, valign: "middle" },
+        { text: labels[models], align: "center", valign: "middle" }
       ]
     ]
   };
@@ -345,14 +345,14 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
     } else {
       const cells = [
         [
-          { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left" },
-          { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left" },
-          { text: fa ? "وضعیت" : "Status", is_header: true, align: "center" }
+          { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+          { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+          { text: fa ? "وضعیت" : "Status", is_header: true, align: "center", valign: "middle" }
         ],
         ...result.results.map((item) => [
-          { text: item.provider_name, align: fa ? "right" : "left" },
-          { text: (item.display_name || item.model_id).slice(0, 100), align: fa ? "right" : "left" },
-          { text: item.status === "available" ? (fa ? "آماده" : "Available") : item.status, align: "center" }
+          { text: item.provider_name, align: fa ? "right" : "left", valign: "middle" },
+          { text: (item.display_name || item.model_id).slice(0, 100), align: fa ? "right" : "left", valign: "middle" },
+          { text: item.status === "available" ? (fa ? "آماده" : "Available") : item.status, align: "center", valign: "middle" }
         ])
       ];
       await tg.sendRichMessage(chatId, {
