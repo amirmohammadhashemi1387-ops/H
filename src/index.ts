@@ -18,11 +18,6 @@ function isAdmin(env: Env, telegramId: number): boolean {
   return (env.ADMIN_TELEGRAM_IDS ?? "").split(",").map((id) => id.trim()).includes(String(telegramId));
 }
 
-function padCell(value: string, width: number): string {
-  const clean = value.slice(0, width);
-  return clean + " ".repeat(Math.max(0, width - clean.length));
-}
-
 function buildLiveReport(
   language: "fa" | "en",
   save: ReportStatus,
@@ -30,32 +25,55 @@ function buildLiveReport(
   models: ReportStatus,
   detail: string,
   modelCount?: number
-): string {
+): Record<string, unknown> {
   const fa = language === "fa";
-  const labels = {
-    done: fa ? "DONE" : "DONE",
-    running: fa ? "RUNNING" : "RUNNING",
-    waiting: fa ? "WAITING" : "WAITING",
-    failed: fa ? "FAILED" : "FAILED",
-    skipped: fa ? "SKIPPED" : "SKIPPED"
+  const labels: Record<ReportStatus, string> = {
+    done: fa ? "✅ انجام شد" : "✅ Done",
+    running: fa ? "⏳ در حال اجرا" : "⏳ Running",
+    waiting: fa ? "در انتظار" : "Waiting",
+    failed: fa ? "❌ ناموفق" : "❌ Failed",
+    skipped: fa ? "رد شد" : "Skipped"
   };
-  const border = "+----------------------+-----------+";
-  const row = (name: string, status: ReportStatus) =>
-    "| " + padCell(name, 20) + " | " + padCell(labels[status], 9) + " |";
-  const table = [
-    border,
-    "| " + padCell("STEP", 20) + " | " + padCell("STATUS", 9) + " |",
-    border,
-    row("Secure save", save),
-    row("Provider check", provider),
-    row("Model discovery", models),
-    border
-  ].join("\n");
-  const countLine = modelCount === undefined
-    ? ""
-    : (fa ? "\nتعداد مدل‌های شناسایی‌شده: " : "\nModels discovered: ") + String(modelCount);
-  return (fa ? "<b>گزارش زنده اتصال API</b>" : "<b>Live API connection report</b>") +
-    "\n<pre>" + table + "</pre>\n" + detail + countLine;
+  const align = fa ? "right" : "left";
+  const table = {
+    type: "table",
+    caption: fa ? "وضعیت مراحل بررسی" : "Verification progress",
+    is_bordered: true,
+    is_striped: true,
+    is_compact: true,
+    cells: [
+      [
+        { text: fa ? "مرحله" : "Step", is_header: true, align },
+        { text: fa ? "وضعیت" : "Status", is_header: true, align: "center" }
+      ],
+      [
+        { text: fa ? "ذخیره امن کلید" : "Secure key save", align },
+        { text: labels[save], align: "center" }
+      ],
+      [
+        { text: fa ? "بررسی ارائه‌دهنده" : "Provider check", align },
+        { text: labels[provider], align: "center" }
+      ],
+      [
+        { text: fa ? "شناسایی مدل‌ها" : "Model discovery", align },
+        { text: labels[models], align: "center" }
+      ]
+    ]
+  };
+  const blocks: Record<string, unknown>[] = [
+    { type: "heading", size: 3, text: fa ? "گزارش زنده اتصال API" : "Live API connection report" },
+    table,
+    { type: "paragraph", text: detail }
+  ];
+  if (modelCount !== undefined) {
+    blocks.push({
+      type: "paragraph",
+      text: fa
+        ? "تعداد مدل‌های شناسایی‌شده: " + String(modelCount)
+        : "Models discovered: " + String(modelCount)
+    });
+  }
+  return { blocks, is_rtl: fa };
 }
 
 async function updateLiveReport(
@@ -70,11 +88,10 @@ async function updateLiveReport(
   modelCount?: number
 ): Promise<void> {
   try {
-    await tg.editMessageText(
+    await tg.editRichMessage(
       chatId,
       messageId,
-      buildLiveReport(language, save, provider, models, detail, modelCount),
-      "HTML"
+      buildLiveReport(language, save, provider, models, detail, modelCount)
     );
   } catch (error) {
     console.error("Live report update failed:", error instanceof Error ? error.message : "unknown error");
@@ -270,7 +287,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
 
     let progressMessageId: number;
     try {
-      const report = await tg.sendMessage(
+      const report = await tg.sendRichMessage(
         message.chat.id,
         buildLiveReport(
           lang,
@@ -278,9 +295,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
           session.provider === "custom" ? "skipped" : "running",
           "waiting",
           lang === "en" ? "The key is encrypted and stored. Checking the provider endpoint..." : "کلید رمزنگاری و ذخیره شد. در حال بررسی اتصال به ارائه‌دهنده..."
-        ),
-        undefined,
-        "HTML"
+        )
       );
       progressMessageId = report.message_id;
     } catch (error) {
