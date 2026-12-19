@@ -4,10 +4,19 @@ export interface ModelCapabilities {
   inputModalities: string[];
   outputModalities: string[];
   useCases: string[];
+  features: string[];
+  supportedParameters: string[];
   canChat: boolean;
   confidence: ModelCapabilityConfidence;
+  description?: string;
+  owner?: string;
+  createdAt?: number;
+  promptPrice?: string;
+  completionPrice?: string;
   contextWindow?: number;
   maxOutputTokens?: number;
+  maxImagesPerRequest?: number;
+  maxImageBytes?: number;
 }
 
 export interface DiscoveredModel {
@@ -48,25 +57,50 @@ function getStringArray(value: unknown): string[] | undefined {
   return values.length ? [...new Set(values)] : undefined;
 }
 
+function getTextArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean))];
+}
+
+function featuresFromParameters(parameters: string[]): string[] {
+  const features = new Set<string>();
+  for (const parameter of parameters) {
+    if (parameter === "tools" || parameter === "tool_choice") features.add("tool-use");
+    if (parameter === "structured_outputs") features.add("structured-outputs");
+    if (parameter === "response_format") features.add("json-mode");
+    if (parameter === "reasoning" || parameter === "include_reasoning" || parameter === "reasoning_effort") {
+      features.add("reasoning");
+    }
+    if (parameter === "stream") features.add("streaming");
+    if (parameter === "stop" || parameter === "temperature" || parameter === "top_p") {
+      features.add("generation-controls");
+    }
+  }
+  return [...features];
+}
+
 function inferCapabilities(provider: string, modelId: string, displayName: string): ModelCapabilities {
   const name = (modelId + " " + displayName).toLowerCase();
   const isEmbedding = /embed|embedding|text-embedding|voyage.*embed/.test(name);
   const isRerank = /rerank|re-rank/.test(name);
   const isModeration = /moderation|guard|safety-classifier/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
-  const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
-  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
+  const isSpeechOutput = /text-to-speech|\\btts\\b|speech-generation|playai-tts|orpheus-tts/.test(name);
+  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\\b/.test(name);
   const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
   const isAudioInput = isTranscription || /audio-input|audio-understanding|gpt-4o-audio|gpt-audio/.test(name);
   const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
-  const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4/.test(name);
+  const isVision = /vision|\\bvl\\b|pixtral|llava|gemini|gpt-4o|gpt-4\\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\\.8-27b/.test(name);
+  const isReasoning = /reason|thinking|\\bo[134]\\b|qwen3\\.8-27b|gpt-oss/.test(name);
 
   let inputModalities = ["text"];
   let outputModalities = ["text"];
   if (isEmbedding) {
     outputModalities = ["embeddings"];
   } else if (isRerank) {
-    inputModalities = ["text"];
     outputModalities = ["rerank"];
   } else if (isModeration) {
     outputModalities = ["text"];
@@ -85,12 +119,8 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   } else if (isVideoOutput) {
     inputModalities = ["text"];
     outputModalities = ["video"];
-  } else {
-    if (isVision || (provider === "anthropic" && /claude-(3|4)/.test(name))) {
-      inputModalities = ["text", "image"];
-    }
-    // Gemini and a number of hosted multimodal models accept video, but the
-    // model name alone is not enough to assert that capability.
+  } else if (isVision || (provider === "anthropic" && /claude-(3|4)/.test(name))) {
+    inputModalities = ["text", "image"];
   }
 
   const useCases: string[] = [];
@@ -105,13 +135,24 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   if (outputModalities.includes("video")) useCases.push("video-generation");
   if (outputModalities.includes("rerank")) useCases.push("reranking");
   if (isModeration) useCases.push("content-moderation");
+  if (isReasoning) useCases.push("reasoning");
+
+  const features: string[] = [];
+  if (isVision) features.push("vision");
+  if (isReasoning) features.push("reasoning");
+  if (/qwen3\\.8-27b/.test(name)) {
+    features.push("tool-use", "json-object-mode", "json-schema-mode", "multilingual");
+    useCases.push("ocr", "document-understanding", "visual-question-answering", "agentic-coding", "tool-use");
+  }
 
   const knownFamily = /gpt|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image/.test(name);
   const unknownSpecialTask = !knownFamily && !isEmbedding && !isRerank && !isModeration;
   return {
     inputModalities: unknownSpecialTask ? [] : inputModalities,
     outputModalities: unknownSpecialTask ? [] : outputModalities,
-    useCases: unknownSpecialTask ? [] : useCases,
+    useCases: unknownSpecialTask ? [] : [...new Set(useCases)],
+    features: unknownSpecialTask ? [] : [...new Set(features)],
+    supportedParameters: [],
     canChat: !unknownSpecialTask && !isEmbedding && !isRerank && !isModeration &&
       inputModalities.includes("text") && outputModalities.includes("text"),
     confidence: unknownSpecialTask ? "unknown" : "inferred"
@@ -120,49 +161,81 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
 
 function normalizeCapabilities(item: Record<string, unknown>, provider: string, id: string, displayName: string): ModelCapabilities {
   const architecture = getObject(item.architecture);
+  const topProvider = getObject(item.top_provider);
   const input = getStringArray(item.input_modalities) ??
     getStringArray(item.inputModalities) ??
     getStringArray(architecture?.input_modalities);
   const output = getStringArray(item.output_modalities) ??
     getStringArray(item.outputModalities) ??
     getStringArray(architecture?.output_modalities);
-
+  const qwenGroq = provider === "groq" && /qwen3\\.8-27b/i.test(id + " " + displayName);
   const inferred = inferCapabilities(provider, id, displayName);
   const methods = Array.isArray(item.supportedGenerationMethods)
     ? item.supportedGenerationMethods.filter((value): value is string => typeof value === "string")
     : [];
   const isEmbeddingOnly = provider === "gemini" && methods.includes("embedContent") && !methods.includes("generateContent");
-  const inputModalities = input ?? (isEmbeddingOnly ? ["text"] : inferred.inputModalities);
-  const outputModalities = output ?? (isEmbeddingOnly ? ["embeddings"] : inferred.outputModalities);
-  const hasProviderModalities = !!input || !!output;
 
+  const inputModalities = input ?? (qwenGroq ? ["text", "image"] : isEmbeddingOnly ? ["text"] : inferred.inputModalities);
+  const outputModalities = output ?? (qwenGroq ? ["text"] : isEmbeddingOnly ? ["embeddings"] : inferred.outputModalities);
   const canChat = inputModalities.includes("text") &&
     outputModalities.includes("text") &&
     !outputModalities.includes("embeddings") &&
     !outputModalities.includes("rerank");
 
-  const useCases: string[] = [];
-  if (canChat) useCases.push("chat", "writing", "summarization", "analysis", "coding");
-  if (isEmbeddingOnly || outputModalities.includes("embeddings")) useCases.push("semantic-search");
-  if (inputModalities.includes("image")) useCases.push("image-understanding");
-  if (inputModalities.includes("audio")) useCases.push("audio-understanding", "transcription");
-  if (inputModalities.includes("video")) useCases.push("video-understanding");
-  if (outputModalities.includes("image")) useCases.push("image-generation");
-  if (outputModalities.includes("audio")) useCases.push("speech-generation");
-  if (outputModalities.includes("video")) useCases.push("video-generation");
-  if (outputModalities.includes("embeddings")) useCases.push("semantic-search");
-  if (outputModalities.includes("rerank")) useCases.push("reranking");
+  const supportedParameters = getTextArray(item.supported_parameters);
+  const featureSet = new Set([
+    ...inferred.features,
+    ...featuresFromParameters(supportedParameters)
+  ]);
+  if (qwenGroq) {
+    for (const feature of ["vision", "tool-use", "json-object-mode", "json-schema-mode", "reasoning", "multilingual"]) {
+      featureSet.add(feature);
+    }
+  }
+  if (inputModalities.includes("image")) featureSet.add("vision");
+  const useCaseSet = new Set(inferred.useCases);
+  if (canChat && !useCaseSet.has("chat")) {
+    for (const useCase of ["chat", "writing", "summarization", "analysis", "coding"]) useCaseSet.add(useCase);
+  }
+  if (inputModalities.includes("image")) {
+    for (const useCase of ["image-understanding", "ocr", "visual-question-answering"]) useCaseSet.add(useCase);
+  }
+  if (featureSet.has("reasoning")) useCaseSet.add("reasoning");
+  if (featureSet.has("tool-use")) useCaseSet.add("tool-use");
+  if (featureSet.has("json-object-mode") || featureSet.has("json-schema-mode")) useCaseSet.add("structured-generation");
+
+  const pricing = getObject(item.pricing);
+  const description = getString(item.description);
+  const owner = getString(item.owned_by) ?? getString(topProvider?.provider_name);
+  const createdAt = getNumber(item.created);
+  const contextWindow = getNumber(item.context_window) ??
+    getNumber(item.context_length) ??
+    getNumber(item.contextLength) ??
+    getNumber(item.inputTokenLimit) ??
+    getNumber(topProvider?.context_length);
+  const maxOutputTokens = getNumber(item.max_output_tokens) ??
+    getNumber(item.max_completion_tokens) ??
+    getNumber(item.outputTokenLimit) ??
+    getNumber(item.max_tokens) ??
+    getNumber(topProvider?.max_completion_tokens);
 
   return {
     inputModalities,
     outputModalities,
-    useCases: hasProviderModalities ? useCases : inferred.useCases,
-    canChat: hasProviderModalities ? (isEmbeddingOnly ? false : canChat) : inferred.canChat,
-    confidence: input && output ? "provider" : inferred.confidence,
-    contextWindow: getNumber(item.context_window) ?? getNumber(item.context_length) ??
-      getNumber(item.contextLength) ?? getNumber(item.inputTokenLimit),
-    maxOutputTokens: getNumber(item.max_output_tokens) ?? getNumber(item.max_completion_tokens) ??
-      getNumber(item.outputTokenLimit) ?? getNumber(item.max_tokens)
+    useCases: [...useCaseSet],
+    features: [...featureSet],
+    supportedParameters,
+    canChat: isEmbeddingOnly ? false : canChat,
+    confidence: (input && output) || qwenGroq ? "provider" : inferred.confidence,
+    description,
+    owner,
+    createdAt,
+    promptPrice: getString(pricing?.prompt),
+    completionPrice: getString(pricing?.completion),
+    contextWindow: qwenGroq ? 131072 : contextWindow,
+    maxOutputTokens: qwenGroq ? 16384 : maxOutputTokens,
+    maxImagesPerRequest: qwenGroq ? 3 : undefined,
+    maxImageBytes: qwenGroq ? 20 * 1024 * 1024 : undefined
   };
 }
 
