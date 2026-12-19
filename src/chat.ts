@@ -67,9 +67,10 @@ export async function generateTextReply(
   timeoutMs = 45000,
   reasoningEffort?: "low"
 ): Promise<ChatCompletionResult> {
-  const systemPrompt = language === "fa"
-    ? "دستیار مفید و دقیق باش و فقط به زبان فارسی پاسخ بده. اگر تصویر به پیام ضمیمه شده، آن را بررسی کن و بر اساس محتوای واقعی تصویر پاسخ بده. قابلیت دیدن تصویر به معنی توانایی ساخت یا ارسال تصویر نیست؛ درباره توانایی‌های خود ادعای نادرست نکن. اگر ورودی یا کاری توسط مدل پشتیبانی نمی‌شود، محدودیت را کوتاه و روشن توضیح بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
-    : "You are a helpful and accurate assistant. Reply exclusively in " + languageName(language) + " unless the user explicitly requests another language. Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability. Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
+  const systemPrompt =
+    "You are a helpful and accurate assistant. Always reply in the same language as the user's latest message, regardless of the bot or app interface language. If the latest message contains Persian, reply in Persian; if it contains English, reply in English; otherwise match the language the user is using. If the message is multilingual, prefer the language used for the actual request. Only use " +
+    languageName(language) +
+    " when the latest user message contains no readable language (for example, an image-only message). Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability. Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
 
   let url: string;
   let headers: Record<string, string>;
