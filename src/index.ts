@@ -98,6 +98,9 @@ function readCapabilities(json: string | null): ModelCapabilities {
           inputModalities: parsed.inputModalities,
           outputModalities: parsed.outputModalities,
           useCases: Array.isArray(parsed.useCases) ? parsed.useCases : [],
+          categories: Array.isArray(parsed.categories)
+            ? parsed.categories.filter((item): item is string => typeof item === "string")
+            : inferStoredCategories(parsed),
           features: Array.isArray(parsed.features) ? parsed.features : [],
           supportedParameters: Array.isArray(parsed.supportedParameters) ? parsed.supportedParameters : [],
           canChat: parsed.canChat === true,
@@ -124,11 +127,57 @@ function readCapabilities(json: string | null): ModelCapabilities {
     inputModalities: [],
     outputModalities: [],
     useCases: [],
+    categories: ["other"],
     features: [],
     supportedParameters: [],
     canChat: false,
     confidence: "unknown"
   };
+}
+
+function inferStoredCategories(value: Partial<ModelCapabilities>): string[] {
+  const uses = new Set(Array.isArray(value.useCases) ? value.useCases : []);
+  const outputs = new Set(Array.isArray(value.outputModalities) ? value.outputModalities : []);
+  const inputs = new Set(Array.isArray(value.inputModalities) ? value.inputModalities : []);
+  const categories = new Set<string>();
+  if (uses.has("translation")) categories.add("translation");
+  if (uses.has("classification")) categories.add("classification");
+  if (uses.has("content-moderation")) categories.add("moderation");
+  if (uses.has("reranking") || outputs.has("rerank")) categories.add("reranking");
+  if (outputs.has("embeddings")) categories.add("embeddings");
+  if (uses.has("transcription")) categories.add("transcription");
+  if (uses.has("speech-generation") || outputs.has("audio")) categories.add("audio-generation");
+  if (uses.has("image-generation") || outputs.has("image")) categories.add("image-generation");
+  if (uses.has("image-editing")) categories.add("image-editing");
+  if (uses.has("video-generation") || outputs.has("video")) categories.add("video-generation");
+  if (uses.has("image-understanding") || inputs.has("image")) categories.add("image-understanding");
+  if (uses.has("ocr")) categories.add("ocr");
+  if (uses.has("reasoning")) categories.add("reasoning");
+  if (uses.has("coding")) categories.add("coding");
+  if (value.canChat === true) categories.add("chat");
+  return categories.size ? [...categories] : ["other"];
+}
+
+function modelCategoryLabel(value: string, fa: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    chat: ["چت و تولید متن", "Chat & text"],
+    reasoning: ["استدلال", "Reasoning"],
+    coding: ["برنامه‌نویسی", "Coding"],
+    "image-generation": ["تولید تصویر", "Image generation"],
+    "image-editing": ["ویرایش تصویر", "Image editing"],
+    "image-understanding": ["تحلیل تصویر", "Image understanding"],
+    "video-generation": ["تولید ویدئو", "Video generation"],
+    "audio-generation": ["تولید صوت", "Audio generation"],
+    transcription: ["تبدیل گفتار به متن", "Transcription"],
+    embeddings: ["بردارسازی", "Embeddings"],
+    reranking: ["رتبه‌بندی", "Reranking"],
+    translation: ["ترجمه", "Translation"],
+    classification: ["طبقه‌بندی", "Classification"],
+    moderation: ["بررسی ایمنی محتوا", "Content moderation"],
+    ocr: ["استخراج متن (OCR)", "OCR"],
+    other: ["سایر مدل‌ها", "Other"]
+  };
+  return labels[value]?.[fa ? 0 : 1] ?? value;
 }
 
 function modalityLabel(value: string, fa: boolean): string {
@@ -162,6 +211,9 @@ function useCaseLabel(value: string, fa: boolean): string {
     "speech-generation": ["تولید صدا", "Speech generation"],
     "video-generation": ["ساخت ویدئو", "Video generation"],
     "semantic-search": ["جست‌وجوی معنایی", "Semantic search"],
+    translation: ["ترجمه", "Translation"],
+    classification: ["طبقه‌بندی", "Classification"],
+    "image-editing": ["ویرایش تصویر", "Image editing"],
     reranking: ["مرتب‌سازی نتایج", "Reranking"],
     "content-moderation": ["بررسی محتوا", "Content moderation"],
     reasoning: ["استدلال پیشرفته", "Reasoning"],
@@ -306,6 +358,7 @@ function buildModelCatalogMessage(
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
+    { text: fa ? "دسته‌بندی" : "Category", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ورودی / خروجی" : "Input / Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
@@ -315,6 +368,7 @@ function buildModelCatalogMessage(
 
   for (const row of rows) {
     const caps = readCapabilities(row.capabilities_json);
+    const categories = caps.categories.slice(0, 3).map((value) => modelCategoryLabel(value, fa));
     const uses = caps.useCases.slice(0, 3).map((value) => useCaseLabel(value, fa));
     const inputOutput = (fa ? "ورودی: " : "In: ") + joinLabels(caps.inputModalities, fa) +
       "\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
@@ -328,9 +382,13 @@ function buildModelCatalogMessage(
           ? (fa ? "تخمینی" : "Estimated")
           : ""
     ].filter(Boolean);
+    const displayName = row.display_name && row.display_name !== row.model_id
+      ? row.display_name + "\n" + row.model_id
+      : row.model_id;
     cells.push([
+      { text: categories.join("، ") || modelCategoryLabel("other", fa), align: fa ? "right" : "left", valign: "middle" },
       { text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" },
-      { text: (row.display_name || row.model_id) + "\n" + row.model_id + "\n" +
+      { text: displayName + "\n" +
         (row.status === "available" ? (fa ? "🟢 تست پاسخ: موفق" : "🟢 Reply test: passed") :
           row.status === "unavailable" ? (fa ? "🔴 تست پاسخ: ناموفق" : "🔴 Reply test: failed") :
           row.status === "not_chat" ? (fa ? "⚪ غیرچتی" : "⚪ Non-chat") :
@@ -359,8 +417,8 @@ function buildModelCatalogMessage(
     {
       type: "paragraph",
       text: fa
-        ? "مشخصات و قابلیت‌ها تا جایی که از API یا مستندات رسمی ارائه‌دهنده قابل دریافت باشند نمایش داده می‌شوند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
-        : "Capabilities are shown from provider metadata and official model data where available; inferred details are labeled."
+        ? "مدل‌ها بر اساس کاربرد واقعی دسته‌بندی شده‌اند؛ یک مدل می‌تواند در چند دسته قرار بگیرد. فقط مدل‌های واقعاً گفت‌وگویی در انتخاب چت نمایش داده می‌شوند."
+        : "Models are grouped by their actual tasks; a model may belong to multiple categories. Only chat-capable models appear in chat selection."
     },
     ...(totalCount >= 150 ? [{
       type: "paragraph",
