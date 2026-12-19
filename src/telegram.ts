@@ -55,6 +55,24 @@ export class TelegramApi {
     return { dataBase64: btoa(chunks.join("")), size: bytes.byteLength };
   }
 
+  async sendPhoto(chatId: number, bytes: Uint8Array, contentType = "image/png", caption?: string) {
+    const extension = contentType === "image/jpeg" ? "jpg" : contentType === "image/webp" ? "webp" : "png";
+    const form = new FormData();
+    form.set("chat_id", String(chatId));
+    form.set("photo", new Blob([bytes], { type: contentType }), "generated-image." + extension);
+    if (caption) form.set("caption", caption.slice(0, 900));
+    const response = await fetch(this.base + "/sendPhoto", {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(30000)
+    });
+    const data = await response.json() as TelegramApiResult<{ message_id: number }>;
+    if (!response.ok || !data.ok) {
+      throw new Error("Telegram photo upload failed: " + (data.description ?? response.statusText));
+    }
+    return data.result as { message_id: number };
+  }
+
   sendMessage(
     chatId: number,
     text: string,
@@ -140,6 +158,7 @@ export function providerKeyboard(language: Language) {
         { text: "OpenRouter", callback_data: "provider:openrouter" },
         { text: "Groq", callback_data: "provider:groq" }
       ],
+      [{ text: "☁️ Cloudflare Workers AI", callback_data: "provider:cloudflare" }],
       [{ text: tr(language, "custom"), callback_data: "provider:custom" }],
       [{ text: tr(language, "back"), callback_data: "home" }]
     ]
