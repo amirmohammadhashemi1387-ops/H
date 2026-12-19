@@ -95,14 +95,36 @@ export async function checkProviderAndDiscoverModels(
     headers.authorization = "Bearer " + apiKey;
   }
 
+  const requestOptions: RequestInit = {
+    method: "GET",
+    headers,
+    redirect: "manual",
+    signal: AbortSignal.timeout(15000)
+  };
+
+  // OpenRouter's model catalogue is public, so authenticate against its key
+  // endpoint first; the public catalogue alone cannot prove that the key works.
+  if (provider === "openrouter") {
+    let keyResponse: Response;
+    try {
+      keyResponse = await fetch("https://openrouter.ai/api/v1/key", requestOptions);
+    } catch {
+      return { ok: false, issue: "provider_error" };
+    }
+    if (keyResponse.status === 401 || keyResponse.status === 403) {
+      return { ok: false, issue: "invalid_key", httpStatus: keyResponse.status };
+    }
+    if (keyResponse.status === 429) {
+      return { ok: false, issue: "rate_limited", httpStatus: keyResponse.status };
+    }
+    if (!keyResponse.ok) {
+      return { ok: false, issue: "provider_error", httpStatus: keyResponse.status };
+    }
+  }
+
   let response: Response;
   try {
-    response = await fetch(endpoint.url, {
-      method: "GET",
-      headers,
-      redirect: "manual",
-      signal: AbortSignal.timeout(15000)
-    });
+    response = await fetch(endpoint.url, requestOptions);
   } catch {
     return { ok: false, issue: "provider_error" };
   }
