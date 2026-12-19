@@ -425,7 +425,8 @@ async function testDiscoveredModels(
   provider: string,
   baseUrl: string,
   apiKey: string,
-  keyId: string
+  keyId: string,
+  onProgress: (detail: string) => Promise<void>
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
     "SELECT m.id, m.model_id, c.capabilities_json FROM models m " +
@@ -444,11 +445,28 @@ async function testDiscoveredModels(
   let nextIndex = 0;
   let passed = 0;
   let failed = 0;
+  let completed = 0;
+  const activeModels = new Set<string>();
+  let progressQueue = Promise.resolve();
+  const publishProgress = (): Promise<void> => {
+    const active = [...activeModels];
+    const detail = [
+      `Tested: ${completed}/${chatModels.length}`,
+      `Passed: ${passed} | Failed: ${failed}`,
+      active.length ? `Currently testing: ${active.join(", ")}` : "Preparing next models..."
+    ].join("\\n");
+    progressQueue = progressQueue.then(() => onProgress(detail)).catch((error) => {
+      console.error("Model discovery progress update failed:", error instanceof Error ? error.message : "unknown error");
+    });
+    return progressQueue;
+  };
   const worker = async (): Promise<void> => {
     while (nextIndex < chatModels.length) {
       const model = chatModels[nextIndex++];
       if (!model) continue;
       const startedAt = Date.now();
+      activeModels.add(model.model_id);
+      await publishProgress();
       let status = "failed";
       let errorCode: string | null = null;
       try {
@@ -484,6 +502,8 @@ async function testDiscoveredModels(
       }
 
       const latency = Math.max(0, Date.now() - startedAt);
+      activeModels.delete(model.model_id);
+      completed++;
       await env.DB.batch([
         env.DB.prepare(
           "UPDATE models SET status=? WHERE id=?"
@@ -492,9 +512,11 @@ async function testDiscoveredModels(
           "INSERT INTO model_tests (model_id, status, latency_ms, error_code) VALUES (?, ?, ?, ?)"
         ).bind(model.id, status, latency, errorCode)
       ]);
+      await publishProgress();
     }
   };
 
+  await onProgress(`Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
   await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
   return {
     tested: chatModels.length,
@@ -632,7 +654,13 @@ async function verifyKeyAndReport(
           provider === "openrouter" ? "https://openrouter.ai/api/v1" :
           "https://api.groq.com/openai/v1",
         apiKey,
-        keyId
+        keyId,
+        async (detail) => {
+          await updateLiveReport(
+            tg, chatId, progressMessageId, language,
+            "done", "done", "running", detail
+          );
+        }
       );
       console.log("Model smoke tests:", {
         provider,
@@ -1034,7 +1062,7 @@ async function replyHome(
   }
 }
 
-async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi): Promise<void> {
+async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext): Promise<void> {
   const callback = update.callback_query;
   if (!callback) return;
   await tg.answerCallbackQuery(callback.id);
@@ -1143,9 +1171,9 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
         savedKey.api_key_iv,
         env.ENCRYPTION_MASTER_KEY
       );
-      await verifyKeyAndReport(
+      ctx.waitUntil(verifyKeyAndReport(
         env, tg, chatId, user.id, savedKey.id, savedKey.provider_name, apiKey, lang
-      );
+      ));
     } catch (error) {
       console.error("Saved API key could not be decrypted:", error instanceof Error ? error.message : "unknown error");
       await tg.sendMessage(chatId, fa
@@ -1220,7 +1248,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
   }
 }
 
-async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi): Promise<void> {
+async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext): Promise<void> {
   const message = update.message;
   if (!message?.from) return;
   const messageText = message.text ?? message.caption ?? "";
@@ -1323,9 +1351,9 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
       return;
     }
 
-    await verifyKeyAndReport(
+    ctx.waitUntil(verifyKeyAndReport(
       env, tg, message.chat.id, user!.id, keyId, session.provider, apiKey, lang
-    );
+    ));
     return;
   }
 
@@ -1350,7 +1378,7 @@ function safeEqual(a: string, b: string): boolean {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/") {
       return new Response("API getaway is running.", { status: 200 });
@@ -1373,8 +1401,8 @@ export default {
 
     try {
       const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
-      if (update.callback_query) await handleCallback(update, env, telegram);
-      else await handleMessage(update, env, telegram);
+      if (update.callback_query) await handleCallback(update, env, telegram, ctx);
+      else await handleMessage(update, env, telegram, ctx);
       return new Response("OK");
     } catch (error) {
       console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
