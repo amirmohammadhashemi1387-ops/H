@@ -443,6 +443,7 @@ async function testDiscoveredModels(
   let failed = allChatModels.filter((model) => model.status === "unavailable").length;
   let completed = passed + failed;
   let persistenceFailed = false;
+  let batchCompleted = 0;
 
   if (nonChatModels.length) {
     await env.DB.batch(nonChatModels.map((model) => env.DB.prepare(
@@ -522,6 +523,7 @@ async function testDiscoveredModels(
       const latency = Math.max(0, Date.now() - startedAt);
       activeModels.delete(model.model_id);
       completed++;
+      batchCompleted++;
 
       // A database write failure for one result must not terminate the remaining workers.
       try {
@@ -546,7 +548,7 @@ async function testDiscoveredModels(
     : `Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
   await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
-  const remaining = Math.max(0, chatModels.length - completed + (allChatModels.length - completed - chatModels.length));
+  const remaining = Math.max(0, chatModels.length - batchCompleted);
   return {
     tested: completed,
     passed,
