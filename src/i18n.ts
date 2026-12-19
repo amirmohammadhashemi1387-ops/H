@@ -20,14 +20,14 @@ export function detectLanguage(languageCode?: string): Language {
   return LANGUAGES.some((item) => item.code === code) ? code as Language : "fa";
 }
 
-export function languageKeyboard() {
+export function languageKeyboard(language: Language) {
   return {
     inline_keyboard: [
       LANGUAGES.slice(0, 2).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
       LANGUAGES.slice(2, 4).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
       LANGUAGES.slice(4, 6).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
       LANGUAGES.slice(6, 8).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
-      [{ text: "↩️ Back", callback_data: "home" }]
+      [{ text: tr(language, "back"), callback_data: "home" }]
     ]
   };
 }
@@ -37,49 +37,49 @@ const labels: Record<Language, Record<string, string>> = {
     connect: "🔌 اتصال ارائه‌دهنده", keys: "🔐 APIهای من", models: "🧠 مدل‌های من",
     chat: "💬 شروع گفتگو", language: "🌐 تغییر زبان", help: "ℹ️ راهنما",
     admin: "🛠 پنل مدیریت", choose: "یک گزینه انتخاب کن:", provider: "ارائه‌دهنده را انتخاب کن:",
-    changed: "زبان ربات با موفقیت تغییر کرد."
+    changed: "زبان ربات با موفقیت تغییر کرد.", chooseLanguage: "زبان موردنظرت را انتخاب کن:", back: "↩️ بازگشت", custom: "🌍 ارائه‌دهنده سفارشی"
   },
   en: {
     connect: "🔌 Connect provider", keys: "🔐 My API keys", models: "🧠 My models",
     chat: "💬 Start chat", language: "🌐 Change language", help: "ℹ️ Help",
     admin: "🛠 Admin panel", choose: "Choose an action:", provider: "Choose a provider:",
-    changed: "Bot language updated successfully."
+    changed: "Bot language updated successfully.", chooseLanguage: "Choose your language:", back: "↩️ Back", custom: "🌍 Custom provider"
   },
   ar: {
     connect: "🔌 ربط مزوّد", keys: "🔐 مفاتيح API الخاصة بي", models: "🧠 نماذجي",
     chat: "💬 بدء محادثة", language: "🌐 تغيير اللغة", help: "ℹ️ المساعدة",
     admin: "🛠 لوحة الإدارة", choose: "اختر إجراءً:", provider: "اختر مزوّدًا:",
-    changed: "تم تغيير لغة الروبوت بنجاح."
+    changed: "تم تغيير لغة الروبوت بنجاح.", chooseLanguage: "اختر لغتك:", back: "↩️ رجوع", custom: "🌍 مزوّد مخصص"
   },
   de: {
     connect: "🔌 Anbieter verbinden", keys: "🔐 Meine API-Schlüssel", models: "🧠 Meine Modelle",
     chat: "💬 Chat starten", language: "🌐 Sprache ändern", help: "ℹ️ Hilfe",
     admin: "🛠 Admin-Bereich", choose: "Aktion auswählen:", provider: "Anbieter auswählen:",
-    changed: "Die Bot-Sprache wurde erfolgreich geändert."
+    changed: "Die Bot-Sprache wurde erfolgreich geändert.", chooseLanguage: "Wähle deine Sprache:", back: "↩️ Zurück", custom: "🌍 Benutzerdefinierter Anbieter"
   },
   fr: {
     connect: "🔌 Connecter un fournisseur", keys: "🔐 Mes clés API", models: "🧠 Mes modèles",
     chat: "💬 Démarrer une discussion", language: "🌐 Changer de langue", help: "ℹ️ Aide",
     admin: "🛠 Administration", choose: "Choisissez une action :", provider: "Choisissez un fournisseur :",
-    changed: "La langue du bot a été mise à jour."
+    changed: "La langue du bot a été mise à jour.", chooseLanguage: "Choisissez votre langue :", back: "↩️ Retour", custom: "🌍 Fournisseur personnalisé"
   },
   es: {
     connect: "🔌 Conectar proveedor", keys: "🔐 Mis claves API", models: "🧠 Mis modelos",
     chat: "💬 Iniciar chat", language: "🌐 Cambiar idioma", help: "ℹ️ Ayuda",
     admin: "🛠 Panel de administración", choose: "Elige una acción:", provider: "Elige un proveedor:",
-    changed: "El idioma del bot se ha actualizado."
+    changed: "El idioma del bot se ha actualizado.", chooseLanguage: "Elige tu idioma:", back: "↩️ Volver", custom: "🌍 Proveedor personalizado"
   },
   ru: {
     connect: "🔌 Подключить провайдера", keys: "🔐 Мои API-ключи", models: "🧠 Мои модели",
     chat: "💬 Начать чат", language: "🌐 Изменить язык", help: "ℹ️ Помощь",
     admin: "🛠 Панель администратора", choose: "Выберите действие:", provider: "Выберите провайдера:",
-    changed: "Язык бота успешно изменён."
+    changed: "Язык бота успешно изменён.", chooseLanguage: "Выберите язык:", back: "↩️ Назад", custom: "🌍 Другой провайдер"
   },
   tr: {
     connect: "🔌 Sağlayıcı bağla", keys: "🔐 API anahtarlarım", models: "🧠 Modellerim",
     chat: "💬 Sohbeti başlat", language: "🌐 Dili değiştir", help: "ℹ️ Yardım",
     admin: "🛠 Yönetici paneli", choose: "Bir işlem seçin:", provider: "Bir sağlayıcı seçin:",
-    changed: "Bot dili başarıyla güncellendi."
+    changed: "Bot dili başarıyla güncellendi.", chooseLanguage: "Dilinizi seçin:", back: "↩️ Geri", custom: "🌍 Özel sağlayıcı"
   }
 };
 
