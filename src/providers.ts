@@ -500,7 +500,7 @@ export async function generateCloudflareImage(
 
   // FLUX.2 models require multipart/form-data, even for text-only prompts.
   // Other Workers AI image models continue to use their JSON input schema.
-  const requiresMultipart = /^@cf\\/black--forest-labs\\/flux-2-(?:dev|klein-4b|klein-9b)$/i.test(normalizedModelId);
+  const requiresMultipart = /^@cf\\/black-forest-labs\\/flux-2-(?:dev|klein-4b|klein-9b)$/i.test(normalizedModelId);
   const headers: Record<string, string> = {
     authorization: "Bearer " + apiKey,
     accept: "image/png, application/json"
