@@ -44,7 +44,7 @@ function buildLiveReport(
     "| " + padCell(name, 20) + " | " + padCell(labels[status], 9) + " |";
   const table = [
     border,
-    row("STEP", "waiting"),
+    "| " + padCell("STEP", 20) + " | " + padCell("STATUS", 9) + " |",
     border,
     row("Secure save", save),
     row("Provider check", provider),
