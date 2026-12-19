@@ -1171,7 +1171,7 @@ async function replyHome(
   }
 }
 
-async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext): Promise<void> {
+async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext, origin: string): Promise<void> {
   const callback = update.callback_query;
   if (!callback) return;
   await tg.answerCallbackQuery(callback.id);
@@ -1282,7 +1282,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
         env.ENCRYPTION_MASTER_KEY
       );
       ctx.waitUntil(verifyKeyAndReport(
-        env, tg, chatId, user.id, savedKey.id, savedKey.provider_name, savedKey.base_url, apiKey, lang
+        env, tg, chatId, user.id, savedKey.id, savedKey.provider_name, savedKey.base_url, apiKey, lang, origin
       ));
     } catch (error) {
       console.error("Saved API key could not be decrypted:", error instanceof Error ? error.message : "unknown error");
@@ -1358,7 +1358,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
   }
 }
 
-async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext): Promise<void> {
+async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext, origin: string): Promise<void> {
   const message = update.message;
   if (!message?.from) return;
   const messageText = message.text ?? message.caption ?? "";
@@ -1462,7 +1462,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
     }
 
     ctx.waitUntil(verifyKeyAndReport(
-      env, tg, message.chat.id, user!.id, keyId, session.provider, session.baseUrl ?? PROVIDERS[session.provider]?.baseUrl ?? "", apiKey, lang
+      env, tg, message.chat.id, user!.id, keyId, session.provider, session.baseUrl ?? PROVIDERS[session.provider]?.baseUrl ?? "", apiKey, lang, origin
     ));
     return;
   }
@@ -1493,6 +1493,28 @@ export default {
     if (request.method === "GET" && url.pathname === "/") {
       return new Response("API getaway is running.", { status: 200 });
     }
+    if (request.method === "POST" && url.pathname === "/internal/model-tests") {
+      const suppliedTaskToken = request.headers.get("X-Internal-Task-Token") ?? "";
+      if (!safeEqual(suppliedTaskToken, env.TELEGRAM_WEBHOOK_SECRET)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      let payload: ModelTestContinuationPayload;
+      try {
+        const body = await request.json() as Partial<ModelTestContinuationPayload>;
+        if (!Number.isSafeInteger(body.chatId) || !Number.isSafeInteger(body.userId) ||
+            typeof body.keyId !== "string" || !body.keyId ||
+            !Number.isSafeInteger(body.progressMessageId) ||
+            typeof body.language !== "string") {
+          return new Response("Bad Request", { status: 400 });
+        }
+        payload = body as ModelTestContinuationPayload;
+      } catch {
+        return new Response("Bad Request", { status: 400 });
+      }
+      const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
+      ctx.waitUntil(runModelTestContinuation(env, telegram, payload, url.origin));
+      return new Response("Accepted", { status: 202 });
+    }
     if (request.method !== "POST" || url.pathname !== "/telegram/webhook") {
       return new Response("Not found", { status: 404 });
     }
@@ -1511,8 +1533,8 @@ export default {
 
     try {
       const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
-      if (update.callback_query) await handleCallback(update, env, telegram, ctx);
-      else await handleMessage(update, env, telegram, ctx);
+      if (update.callback_query) await handleCallback(update, env, telegram, ctx, url.origin);
+      else await handleMessage(update, env, telegram, ctx, url.origin);
       return new Response("OK");
     } catch (error) {
       console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
