@@ -544,8 +544,8 @@ async function testDiscoveredModels(
     }
   };
   await onProgress(language === "fa"
-    ? `${chatModels.length} مدل گفت‌وگویی و ${nonChatModels.length} مدل غیرگفت‌وگویی پیدا شد. بررسی حداکثر ۳ مدل به‌صورت هم‌زمان آغاز شد.`
-    : `Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
+    ? `${allChatModels.length} مدل گفت‌وگویی و ${nonChatModels.length} مدل غیرگفت‌وگویی پیدا شد. این نوبت حداکثر ۳ مدل را بررسی می‌کند.`
+    : `Found ${allChatModels.length} chat models and ${nonChatModels.length} non-chat models. Checking the next batch of up to 3 models...`);
   await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
   const remaining = Math.max(0, chatModels.length - batchCompleted);
