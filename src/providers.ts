@@ -321,7 +321,7 @@ export async function checkCustomProviderAndDiscoverModels(
   baseUrl: string,
   apiKey: string
 ): Promise<ProviderCheckResult> {
-  const normalizedBase = baseUrl.replace(/\\/+$/, "");
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
   const requestOptions: RequestInit = {
     method: "GET",
     headers: {
