@@ -571,7 +571,7 @@ async function scheduleModelTestContinuation(
   env: Env,
   payload: ModelTestContinuationPayload
 ): Promise<void> {
-  const response = await fetch(origin + "/internal/model-tests", {
+  const continuationRequest = new Request(new URL("/internal/model-tests", origin), {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -580,7 +580,13 @@ async function scheduleModelTestContinuation(
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8000)
   });
-  if (!response.ok) throw new Error("Could not schedule the next model-test batch.");
+  // Use a self service binding instead of public fetch to avoid workers.dev
+  // same-zone routing restrictions and keep continuation requests internal.
+  const response = await env.SELF.fetch(continuationRequest);
+  if (!response.ok) {
+    const responseDetail = (await response.text()).slice(0, 300);
+    throw new Error(`Could not schedule the next model-test batch (HTTP ${response.status}): ${responseDetail}`);
+  }
 }
 
 async function finalizeModelCatalog(
