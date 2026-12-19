@@ -452,19 +452,22 @@ async function testDiscoveredModels(
       let status = "failed";
       let errorCode: string | null = null;
       try {
-        // Gemini Flash/Thinking models may spend tokens on internal reasoning before
-        // emitting visible text; a 16-token smoke test can falsely mark them unavailable.
-        const tokenBudget = provider === "gemini" ? 512 :
-          provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 32;
+        // Keep the smoke test intentionally trivial: no analysis, explanation, or tool use.
+        // Give slower providers enough wall-clock time to return a short visible answer.
+        const capabilities = readCapabilities(model.capabilities_json);
+        const tokenBudget = provider === "gemini" ? 128 :
+          provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 64;
+        const supportsLowReasoning = capabilities.supportedParameters.includes("reasoning_effort");
         const response = await generateTextReply(
           provider,
           baseUrl,
           apiKey,
           model.model_id,
-          [{ role: "user", content: "Reply with exactly: OK" }],
+          [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
           "en",
           tokenBudget,
-          15000
+          60000,
+          supportsLowReasoning ? "low" : undefined
         );
         if (!response.text.trim()) throw new Error("empty_response");
         status = "passed";
