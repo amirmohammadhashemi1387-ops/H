@@ -106,7 +106,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   if (outputModalities.includes("rerank")) useCases.push("reranking");
   if (isModeration) useCases.push("content-moderation");
 
-  const knownFamily = /gpt|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|embed|rerank|playai|orpheus/.test(name);
+  const knownFamily = /gpt|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image/.test(name);
   const unknownSpecialTask = !knownFamily && !isEmbedding && !isRerank && !isModeration;
   return {
     inputModalities: unknownSpecialTask ? [] : inputModalities,
