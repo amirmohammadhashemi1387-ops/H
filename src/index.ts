@@ -226,11 +226,9 @@ function buildModelCatalogMessage(
   }
   headers.push(
     { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "ورودی" : "Input", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "خروجی" : "Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "کاربردها" : "Use cases", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "قابلیت‌های پیشرفته" : "Advanced features", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "ظرفیت و محدودیت‌ها" : "Limits", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "ورودی / خروجی" : "Input / Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "قابلیت‌ها" : "Capabilities", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "محدودیت‌ها" : "Limits", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "منبع" : "Source", is_header: true, align: "center", valign: "middle" }
   );
   const cells: Record<string, unknown>[][] = [headers];
@@ -270,13 +268,28 @@ function buildModelCatalogMessage(
     if (includeProvider) {
       rowCells.push({ text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" });
     }
+    const inputOutput = (fa ? "ورودی: " : "In: ") + joinLabels(caps.inputModalities, fa) +
+      "\\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
+    const capabilityLines = [
+      uses.length ? (fa ? "کاربرد: " : "Use: ") + uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"),
+      features.length ? (fa ? "ویژگی: " : "Features: ") + features.join("، ") : ""
+    ].filter(Boolean);
+    const compactLimits = [
+      caps.contextWindow ? (fa ? "زمینه " : "Ctx ") + caps.contextWindow.toLocaleString() : "",
+      caps.maxOutputTokens ? (fa ? "خروجی " : "Out ") + caps.maxOutputTokens.toLocaleString() : "",
+      caps.maxImagesPerRequest ? (fa ? "تصویر " : "Img ") + caps.maxImagesPerRequest : "",
+      caps.maxImageBytes ? (fa ? "حجم تصویر " : "Img size ") + Math.round(caps.maxImageBytes / (1024 * 1024)) + "MB" : "",
+      caps.promptPrice || caps.completionPrice
+        ? (fa ? "قیمت ورودی/خروجی " : "Price in/out ") + (caps.promptPrice || "—") + "/" + (caps.completionPrice || "—")
+        : "",
+      caps.owner ? (fa ? "سازنده " : "By ") + caps.owner : "",
+      confidence
+    ].filter(Boolean);
     rowCells.push(
-      { text: (row.display_name || row.model_id).slice(0, 80) + "\n" + row.model_id.slice(0, 90) + description, align: fa ? "right" : "left", valign: "middle" },
-      { text: joinLabels(caps.inputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
-      { text: joinLabels(caps.outputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
-      { text: uses.length ? uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"), align: fa ? "right" : "left", valign: "middle" },
-      { text: features.length ? features.join("، ") : (fa ? "قابلیت ثبت‌شده‌ای نیست" : "No feature metadata"), align: fa ? "right" : "left", valign: "middle" },
-      { text: limits.length ? limits.join("\n") : "—", align: fa ? "right" : "left", valign: "middle" },
+      { text: (row.display_name || row.model_id).slice(0, 54) + "\\n" + row.model_id.slice(0, 64) + description, align: fa ? "right" : "left", valign: "middle" },
+      { text: inputOutput, align: fa ? "right" : "left", valign: "middle" },
+      { text: capabilityLines.join("\\n"), align: fa ? "right" : "left", valign: "middle" },
+      { text: compactLimits.length ? compactLimits.join("\\n") : "—", align: fa ? "right" : "left", valign: "middle" },
       { text: confidence, align: "center", valign: "middle" }
     );
     cells.push(rowCells);
