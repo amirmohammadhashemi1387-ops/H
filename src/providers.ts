@@ -368,6 +368,131 @@ export async function checkCustomProviderAndDiscoverModels(
   return { ok: true, models };
 }
 
+
+function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
+  const root = getObject(payload);
+  const items = Array.isArray(root?.result) ? root.result : [];
+  const models: DiscoveredModel[] = [];
+  for (const raw of items) {
+    const item = getObject(raw);
+    if (!item) continue;
+    const id = getString(item.model_id) ?? getString(item.id);
+    if (!id) continue;
+    const displayName = getString(item.name) ?? id;
+    const task = (getString(item.modality) ?? getString(item.task) ?? "").toLowerCase();
+    const isImage = /image|text-to-image|image-generation/.test(task) ||
+      /flux|stable-diffusion|image-generation/i.test(id);
+    const isText = /text-generation|text generation|chat/.test(task);
+    const inputModalities = ["text"];
+    const outputModalities = isImage ? ["image"] : isText ? ["text"] : [];
+    const useCases = isImage ? ["image-generation"] : isText
+      ? ["chat", "writing", "summarization", "analysis", "coding"] : [];
+    models.push({
+      id,
+      displayName,
+      capabilities: {
+        inputModalities,
+        outputModalities,
+        useCases,
+        features: [],
+        supportedParameters: [],
+        canChat: isText && !isImage,
+        confidence: "provider",
+        description: getString(item.description),
+        owner: getString(item.author),
+        contextWindow: getNumber(item.context_length),
+        maxOutputTokens: getNumber(item.max_output_tokens),
+        promptPrice: getString(getObject(item.pricing)?.prompt),
+        completionPrice: getString(getObject(item.pricing)?.completion)
+      }
+    });
+    if (models.length >= MAX_MODELS) break;
+  }
+  return models;
+}
+
+/** Verifies a Cloudflare Workers AI token and discovers models from its account catalog. */
+export async function checkCloudflareProviderAndDiscoverModels(
+  accountBaseUrl: string,
+  apiKey: string
+): Promise<ProviderCheckResult> {
+  const match = /^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/([a-f0-9]{32})$/i.exec(accountBaseUrl);
+  if (!match) return { ok: false, issue: "provider_error" };
+  const url = accountBaseUrl + "/ai/models/search?per_page=100";
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: { accept: "application/json", authorization: "Bearer " + apiKey },
+      redirect: "manual",
+      signal: AbortSignal.timeout(12000)
+    });
+  } catch {
+    return { ok: false, issue: "provider_error" };
+  }
+  if (response.status === 401 || response.status === 403) {
+    return { ok: false, issue: "invalid_key", httpStatus: response.status };
+  }
+  if (response.status === 429) return { ok: false, issue: "rate_limited", httpStatus: response.status };
+  if (!response.ok) return { ok: false, issue: "provider_error", httpStatus: response.status };
+  let payload: unknown;
+  try { payload = await response.json(); } catch {
+    return { ok: false, issue: "invalid_response", httpStatus: response.status };
+  }
+  const root = getObject(payload);
+  if (root?.success !== true || !Array.isArray(root.result)) {
+    return { ok: false, issue: "invalid_response", httpStatus: response.status };
+  }
+  return { ok: true, models: normalizeCloudflareModels(payload) };
+}
+
+/** Runs a Workers AI image model and returns the generated image bytes. */
+export async function generateCloudflareImage(
+  accountBaseUrl: string,
+  apiKey: string,
+  modelId: string,
+  prompt: string
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  if (!/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[a-f0-9]{32}$/i.test(accountBaseUrl) ||
+      !/^@cf\/[a-z0-9-]+\/[a-z0-9._-]+$/i.test(modelId)) {
+    throw new Error("Invalid Cloudflare account or model configuration.");
+  }
+  const response = await fetch(accountBaseUrl + "/ai/run/" + modelId, {
+    method: "POST",
+    headers: {
+      authorization: "Bearer " + apiKey,
+      "content-type": "application/json",
+      accept: "image/png, application/json"
+    },
+    body: JSON.stringify({ prompt }),
+    redirect: "manual",
+    signal: AbortSignal.timeout(90000)
+  });
+  if (!response.ok) {
+    let detail = "Cloudflare returned HTTP " + response.status + ".";
+    try {
+      const payload = getObject(await response.json());
+      const errors = Array.isArray(payload?.errors) ? payload.errors : [];
+      const first = getObject(errors[0]);
+      if (typeof first?.message === "string") detail = first.message.slice(0, 300);
+    } catch { /* Keep the status-based message. */ }
+    throw new Error(detail);
+  }
+  const contentType = (response.headers.get("content-type") ?? "image/png").split(";")[0]!.trim();
+  if (contentType.startsWith("image/")) {
+    return { bytes: new Uint8Array(await response.arrayBuffer()), contentType };
+  }
+  const payload = getObject(await response.json());
+  const result = getObject(payload?.result);
+  const encoded = typeof result?.image === "string" ? result.image
+    : typeof payload?.image === "string" ? payload.image : undefined;
+  if (!encoded) throw new Error("Cloudflare returned no image data.");
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return { bytes, contentType: "image/png" };
+}
+
 export async function checkProviderAndDiscoverModels(
   provider: string,
   apiKey: string
