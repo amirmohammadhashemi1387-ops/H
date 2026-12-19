@@ -891,7 +891,7 @@ async function startModelChat(
       : "This model is not suitable for text chat.\nInput: " + input + "\nOutput: " + output);
     return;
   }
-  if (!["openai", "gemini", "anthropic", "deepseek", "openrouter", "groq"].includes(model.provider_name)) {
+  if (!["openai", "gemini", "anthropic", "deepseek", "openrouter", "groq", "custom"].includes(model.provider_name)) {
     await tg.sendMessage(chatId, fa
       ? "گفتگو با این ارائه‌دهنده هنوز فعال نشده است."
       : "Chat is not enabled for this provider yet.");
