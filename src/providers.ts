@@ -461,7 +461,8 @@ export async function generateCloudflareImage(
   modelId: string,
   prompt: string
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
-  const normalizedAccountUrl = accountBaseUrl.trim().replace(/\\/+$/, "");
+  let normalizedAccountUrl = accountBaseUrl.trim();
+  while (normalizedAccountUrl.endsWith("/")) normalizedAccountUrl = normalizedAccountUrl.slice(0, -1);
   const normalizedModelId = modelId.trim();
   if (!/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[a-f0-9]{32}$/i.test(normalizedAccountUrl)) {
     throw new Error("Cloudflare Account ID or saved account URL is invalid. Reconnect Workers AI and verify the 32-character Account ID.");
