@@ -213,6 +213,10 @@ function buildModelCatalogMessage(
     { type: "heading", size: 2, text: fa ? "فهرست کامل مدل‌های قابل دسترس" : "Available model catalogue" },
     {
       type: "paragraph",
+      text: (fa ? "تعداد مدل‌های فهرست‌شده: " : "Models listed: ") + String(rows.length)
+    },
+    {
+      type: "paragraph",
       text: fa
         ? "قابلیت‌ها از متادیتای ارائه‌دهنده خوانده شده‌اند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
         : "Capabilities are read from provider metadata; estimated details are marked as inferred."
