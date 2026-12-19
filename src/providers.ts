@@ -88,19 +88,23 @@ function featuresFromParameters(parameters: string[]): string[] {
 
 function inferCapabilities(provider: string, modelId: string, displayName: string): ModelCapabilities {
   const name = (modelId + " " + displayName).toLowerCase();
-  const isEmbedding = /embed|embedding|text-embedding|voyage.*embed|\\bbge[-/]|\\be5[-/]|\\bgte[-/]|arctic-embed|jina-embeddings/.test(name);
+  const isEmbedding = /embed|embedding|text-embedding|voyage.*embed|\bbge[-/]|\be5[-/]|\bgte[-/]|arctic-embed|jina-embeddings/.test(name);
   const isRerank = /rerank|re-rank/.test(name);
   const isTranslation = /translat|indictrans|nllb|m2m100|seamless-m4t/.test(name);
   const isClassification = /classif|classifier|sentiment|toxicity|distilbert-sst|zero-shot/.test(name);
   const isModeration = /moderation|guard|safety-classifier|content-safety/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
   const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
-  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
+  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|image-edit|inpaint|outpaint|stable-diffusion|flux\b/.test(name);
   const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
   const isAudioInput = isTranscription || /audio-input|audio-understanding|gpt-4o-audio|gpt-audio/.test(name);
   const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
   const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b/.test(name);
   const isReasoning = /reason|thinking|\bo[134]\b|qwen3\.8-27b|gpt-oss/.test(name);
+
+  const isCoding = /coder|code|codestral|starcoder|deepseek-coder|codegemma/.test(name);
+  const isOcr = /ocr|document-ocr|text-recognition/.test(name);
+  const isImageEditing = /image-edit|inpaint|outpaint|image-to-image/.test(name);
 
   let inputModalities = ["text"];
   let outputModalities = ["text"];
@@ -160,7 +164,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
     );
   }
 
-  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image|indictrans|nllb|m2m100|seamless|bge|\\be5[-/]|\\bgte[-/]|distilbert|classifier|sentiment|toxicity|ocr|starcoder|codestral/.test(name);
+  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image|indictrans|nllb|m2m100|seamless|bge|\be5[-/]|\bgte[-/]|distilbert|classifier|sentiment|toxicity|ocr|starcoder|codestral/.test(name);
   const specializedOnly = isEmbedding || isRerank || isTranslation || isClassification ||
     isModeration || isTranscription || isSpeechOutput || isImageOutput || isVideoOutput;
   const unknownSpecialTask = !knownFamily;
@@ -183,7 +187,9 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   return {
     inputModalities: unknownSpecialTask ? [] : inputModalities,
     outputModalities: unknownSpecialTask ? [] : outputModalities,
-    useCases: unknownSpecialTask ? [] : [...new Set(useCases)],
+    useCases: unknownSpecialTask ? [] : [...new Set(specializedOnly
+      ? useCases.filter((value) => !["chat", "writing", "summarization", "analysis", "coding"].includes(value) || isCoding)
+      : useCases)],
     categories: unknownSpecialTask ? ["other"] : [...new Set(categories.length ? categories : ["other"])],
     features: unknownSpecialTask ? [] : [...new Set(features)],
     supportedParameters: [],
@@ -452,7 +458,7 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
     );
     const taskText = [modality, task, ...tags].join(" ").toLowerCase();
     const isImage = imageTask || /flux|stable[ -]diffusion|text-to-image/i.test(id + " " + displayName);
-    const isEmbedding = /embedding|embed|\\bbge[-/]|\\be5[-/]|\\bgte[-/]/i.test(taskText + " " + id);
+    const isEmbedding = /embedding|embed|\bbge[-/]|\be5[-/]|\bgte[-/]/i.test(taskText + " " + id);
     const isRerank = /rerank|re-rank/i.test(taskText + " " + id);
     const isTranslation = /translat|indictrans|nllb|m2m100|seamless-m4t/i.test(taskText + " " + id);
     const isTranscription = /speech recognition|transcription|automatic speech|\\basr\\b|whisper/i.test(taskText + " " + id);
