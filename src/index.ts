@@ -584,9 +584,9 @@ async function verifyKeyAndReport(
       const statements = check.models.map((model) =>
         env.DB.prepare(
           "INSERT INTO models (provider_key_id, model_id, display_name, status, last_discovered_at) " +
-          "VALUES (?, ?, ?, 'available', strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+          "VALUES (?, ?, ?, 'untested', strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
           "ON CONFLICT(provider_key_id, model_id) DO UPDATE SET display_name=excluded.display_name, " +
-          "status='available', last_discovered_at=excluded.last_discovered_at"
+          "status='untested', last_discovered_at=excluded.last_discovered_at"
         ).bind(keyId, model.id, model.displayName)
       );
       await env.DB.batch(statements);
