@@ -32,19 +32,34 @@ export class TelegramApi {
     return this.call<{ message_id: number }>("sendMessage", body);
   }
 
-  sendRichMessage(chatId: number, richMessage: Record<string, unknown>) {
-    return this.call<{ message_id: number }>("sendRichMessage", {
+  sendRichMessage(chatId: number, richMessage: Record<string, unknown>, replyMarkup?: unknown) {
+    const body: Record<string, unknown> = {
       chat_id: chatId,
       rich_message: richMessage
-    });
+    };
+    if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
+    return this.call<{ message_id: number }>("sendRichMessage", body);
   }
 
-  editRichMessage(chatId: number, messageId: number, richMessage: Record<string, unknown>) {
-    return this.call("editMessageText", {
+  editRichMessage(
+    chatId: number,
+    messageId: number,
+    richMessage: Record<string, unknown>,
+    replyMarkup?: unknown
+  ) {
+    const body: Record<string, unknown> = {
       chat_id: chatId,
       message_id: messageId,
       rich_message: richMessage
-    });
+    };
+    if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
+    return this.call("editMessageText", body);
+  }
+
+  editMessageText(chatId: number, messageId: number, text: string, replyMarkup?: unknown) {
+    const body: Record<string, unknown> = { chat_id: chatId, message_id: messageId, text };
+    if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
+    return this.call("editMessageText", body);
   }
 
   answerCallbackQuery(callbackId: string) {
