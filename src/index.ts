@@ -558,6 +558,132 @@ async function testDiscoveredModels(
   };
 }
 
+interface ModelTestContinuationPayload {
+  chatId: number;
+  userId: number;
+  keyId: string;
+  language: Language;
+  progressMessageId: number;
+}
+
+async function scheduleModelTestContinuation(
+  origin: string,
+  env: Env,
+  payload: ModelTestContinuationPayload
+): Promise<void> {
+  const response = await fetch(origin + "/internal/model-tests", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "X-Internal-Task-Token": env.TELEGRAM_WEBHOOK_SECRET
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(8000)
+  });
+  if (!response.ok) throw new Error("Could not schedule the next model-test batch.");
+}
+
+async function finalizeModelCatalog(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  keyId: string,
+  language: Language,
+  progressMessageId: number
+): Promise<void> {
+  const fa = language === "fa";
+  const modelRows = await env.DB.prepare(
+    "SELECT m.id, m.model_id, m.display_name, m.status, k.status AS key_status, " +
+    "c.capabilities_json, c.confidence FROM models m " +
+    "INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+    "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+    "WHERE m.provider_key_id=? ORDER BY m.model_id"
+  ).bind(keyId).all<StoredModelRow>();
+
+  if (modelRows.results.length) {
+    await tg.editRichMessage(
+      chatId,
+      progressMessageId,
+      buildModelCatalogMessage(modelRows.results, language, true),
+      getModelKeyboard(modelRows.results, fa)
+    );
+  } else {
+    await updateLiveReport(
+      tg, chatId, progressMessageId, language,
+      "done", "done", "done",
+      fa
+        ? "اتصال تأیید شد، اما ارائه‌دهنده مدلی در فهرست خود برنگرداند."
+        : "Connection verified, but the provider returned no models in its model list.",
+      0
+    );
+  }
+}
+
+async function runModelTestContinuation(
+  env: Env,
+  tg: TelegramApi,
+  payload: ModelTestContinuationPayload,
+  origin: string
+): Promise<void> {
+  const fa = payload.language === "fa";
+  try {
+    const savedKey = await env.DB.prepare(
+      "SELECT provider_name, base_url, api_key_ciphertext, api_key_iv " +
+      "FROM user_api_keys WHERE id=? AND user_id=?"
+    ).bind(payload.keyId, payload.userId).first<{
+      provider_name: string;
+      base_url: string;
+      api_key_ciphertext: string;
+      api_key_iv: string;
+    }>();
+    if (!savedKey) throw new Error("The API key was removed before model testing finished.");
+
+    const apiKey = await decryptSecret(
+      savedKey.api_key_ciphertext,
+      savedKey.api_key_iv,
+      env.ENCRYPTION_MASTER_KEY
+    );
+    const smokeTest = await testDiscoveredModels(
+      env,
+      savedKey.provider_name,
+      savedKey.base_url,
+      apiKey,
+      payload.keyId,
+      payload.language,
+      async (detail) => {
+        await updateLiveReport(
+          tg, payload.chatId, payload.progressMessageId, payload.language,
+          "done", "done", "running", detail
+        );
+      }
+    );
+    console.log("Model test batch:", {
+      provider: savedKey.provider_name,
+      tested: smokeTest.tested,
+      passed: smokeTest.passed,
+      failed: smokeTest.failed,
+      remaining: smokeTest.remaining
+    });
+
+    if (smokeTest.remaining > 0) {
+      await scheduleModelTestContinuation(origin, env, payload);
+      return;
+    }
+    await finalizeModelCatalog(
+      env, tg, payload.chatId, payload.keyId, payload.language, payload.progressMessageId
+    );
+  } catch (error) {
+    console.error("Model test continuation failed:", error instanceof Error ? error.message : "unknown error");
+    await updateLiveReport(
+      tg, payload.chatId, payload.progressMessageId, payload.language,
+      "done", "done", "failed",
+      fa
+        ? "آزمایش مدل‌ها متوقف شد. می‌توانی از گزینه تست مجدد API دوباره شروع کنی."
+        : "Model testing stopped unexpectedly. You can restart it with Test API.",
+    );
+  }
+}
+
 async function verifyKeyAndReport(
   env: Env,
   tg: TelegramApi,
@@ -567,7 +693,8 @@ async function verifyKeyAndReport(
   provider: string,
   baseUrl: string,
   apiKey: string,
-  language: Language
+  language: Language,
+  origin: string
 ): Promise<void> {
   const fa = language === "fa";
   let progressMessageId: number;
@@ -668,65 +795,21 @@ async function verifyKeyAndReport(
       });
       if (capabilityStatements.length) await env.DB.batch(capabilityStatements);
 
-      const smokeTest = await testDiscoveredModels(
-        env,
-        provider,
-        provider === "custom" ? baseUrl :
-          provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta/openai" :
-          provider === "openai" ? "https://api.openai.com/v1" :
-          provider === "anthropic" ? "https://api.anthropic.com/v1" :
-          provider === "deepseek" ? "https://api.deepseek.com/v1" :
-          provider === "openrouter" ? "https://openrouter.ai/api/v1" :
-          "https://api.groq.com/openai/v1",
-        apiKey,
+      await scheduleModelTestContinuation(origin, env, {
+        chatId,
+        userId,
         keyId,
         language,
-        async (detail) => {
-          await updateLiveReport(
-            tg, chatId, progressMessageId, language,
-            "done", "done", "running", detail
-          );
-        }
-      );
-      console.log("Model smoke tests:", {
-        provider,
-        tested: smokeTest.tested,
-        passed: smokeTest.passed,
-        failed: smokeTest.failed,
-        skipped: smokeTest.skipped
+        progressMessageId
       });
+      return;
     } else {
       await env.DB.prepare(
         "DELETE FROM models WHERE provider_key_id=?"
       ).bind(keyId).run();
     }
 
-    const modelRows = await env.DB.prepare(
-      "SELECT m.id, m.model_id, m.display_name, m.status, k.status AS key_status, " +
-      "c.capabilities_json, c.confidence FROM models m " +
-      "INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
-      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-      "WHERE m.provider_key_id=? ORDER BY m.model_id"
-    ).bind(keyId).all<StoredModelRow>();
-
-    if (modelRows.results.length) {
-      const finalMessage = buildModelCatalogMessage(modelRows.results, language, true);
-      await tg.editRichMessage(
-        chatId,
-        progressMessageId,
-        finalMessage,
-        getModelKeyboard(modelRows.results, fa)
-      );
-    } else {
-      await updateLiveReport(
-        tg, chatId, progressMessageId, language,
-        "done", "done", "done",
-        fa
-          ? "اتصال تأیید شد، اما ارائه‌دهنده مدلی در فهرست خود برنگرداند."
-          : "Connection verified, but the provider returned no models in its model list.",
-        0
-      );
-    }
+    await finalizeModelCatalog(env, tg, chatId, keyId, language, progressMessageId);
   } catch (error) {
     console.error("Saving discovered models failed:", error instanceof Error ? error.message : "unknown error");
     await updateLiveReport(
