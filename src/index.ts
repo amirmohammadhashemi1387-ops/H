@@ -356,6 +356,10 @@ async function verifyKeyAndReport(
   );
 
   try {
+    await env.DB.prepare(
+      "UPDATE user_api_keys SET status='saved', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=?"
+    ).bind(keyId, userId).run();
+
     if (check.models.length) {
       const statements = check.models.map((model) =>
         env.DB.prepare(
@@ -366,16 +370,50 @@ async function verifyKeyAndReport(
         ).bind(keyId, model.id, model.displayName)
       );
       await env.DB.batch(statements);
+
+      const storedModels = await env.DB.prepare(
+        "SELECT id, model_id FROM models WHERE provider_key_id=?"
+      ).bind(keyId).all<{ id: number; model_id: string }>();
+      const capabilityStatements = storedModels.results.flatMap((stored) => {
+        const discovered = check.models.find((model) => model.id === stored.model_id);
+        if (!discovered) return [];
+        return [env.DB.prepare(
+          "INSERT INTO model_capabilities (model_id, capabilities_json, confidence) VALUES (?, ?, ?) " +
+          "ON CONFLICT(model_id) DO UPDATE SET capabilities_json=excluded.capabilities_json, " +
+          "confidence=excluded.confidence, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+        ).bind(
+          stored.id,
+          JSON.stringify(discovered.capabilities),
+          discovered.capabilities.confidence
+        )];
+      });
+      if (capabilityStatements.length) await env.DB.batch(capabilityStatements);
     }
 
-    await updateLiveReport(
-      tg, chatId, progressMessageId, language,
-      "done", "done", "done",
-      check.models.length
-        ? (fa ? "اتصال تأیید شد و شناسایی مدل‌ها با موفقیت پایان یافت." : "Connection verified and model discovery completed.")
-        : (fa ? "اتصال تأیید شد، اما ارائه‌دهنده مدلی در فهرست خود برنگرداند." : "Connection verified, but the provider returned no models in its model list."),
-      check.models.length
-    );
+    const modelRows = await env.DB.prepare(
+      "SELECT m.id, m.model_id, m.display_name, m.status, c.capabilities_json, c.confidence " +
+      "FROM models m LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+      "WHERE m.provider_key_id=? ORDER BY m.model_id"
+    ).bind(keyId).all<StoredModelRow>();
+
+    if (modelRows.results.length) {
+      const finalMessage = buildModelCatalogMessage(modelRows.results, language, true);
+      await tg.editRichMessage(
+        chatId,
+        progressMessageId,
+        finalMessage,
+        getModelKeyboard(modelRows.results, fa)
+      );
+    } else {
+      await updateLiveReport(
+        tg, chatId, progressMessageId, language,
+        "done", "done", "done",
+        fa
+          ? "اتصال تأیید شد، اما ارائه‌دهنده مدلی در فهرست خود برنگرداند."
+          : "Connection verified, but the provider returned no models in its model list.",
+        0
+      );
+    }
   } catch (error) {
     console.error("Saving discovered models failed:", error instanceof Error ? error.message : "unknown error");
     await updateLiveReport(
