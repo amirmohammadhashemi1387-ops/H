@@ -200,10 +200,31 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
         ? "هنوز مدلی شناسایی نشده است. ابتدا یک API معتبر از بخش «اتصال ارائه‌دهنده» ثبت کن."
         : "No models have been discovered yet. Add a provider with a valid API key first.");
     } else {
-      const lines = result.results.map((item, index) =>
-        (index + 1) + ". " + item.provider_name + " — " + (item.display_name || item.model_id).slice(0, 100)
-      );
-      await tg.sendMessage(chatId, (fa ? "🧠 مدل‌های شناسایی‌شده:\n" : "🧠 Discovered models:\n") + lines.join("\n"));
+      const cells = [
+        [
+          { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left" },
+          { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left" },
+          { text: fa ? "وضعیت" : "Status", is_header: true, align: "center" }
+        ],
+        ...result.results.map((item) => [
+          { text: item.provider_name, align: fa ? "right" : "left" },
+          { text: (item.display_name || item.model_id).slice(0, 100), align: fa ? "right" : "left" },
+          { text: item.status === "available" ? (fa ? "آماده" : "Available") : item.status, align: "center" }
+        ])
+      ];
+      await tg.sendRichMessage(chatId, {
+        is_rtl: fa,
+        blocks: [
+          { type: "heading", size: 3, text: fa ? "🧠 مدل‌های شناسایی‌شده" : "🧠 Discovered models" },
+          {
+            type: "table",
+            is_bordered: true,
+            is_striped: true,
+            is_compact: true,
+            cells
+          }
+        ]
+      });
     }
   } else if (data === "chat:start") {
     await tg.sendMessage(chatId, fa
