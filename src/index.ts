@@ -386,6 +386,13 @@ async function verifyKeyAndReport(
       );
       await env.DB.batch(statements);
 
+      // Remove models no longer advertised by the provider so the report is current.
+      const currentModelIds = check.models.map((model) => model.id);
+      const placeholders = currentModelIds.map(() => "?").join(", ");
+      await env.DB.prepare(
+        "DELETE FROM models WHERE provider_key_id=? AND model_id NOT IN (" + placeholders + ")"
+      ).bind(keyId, ...currentModelIds).run();
+
       const storedModels = await env.DB.prepare(
         "SELECT id, model_id FROM models WHERE provider_key_id=?"
       ).bind(keyId).all<{ id: number; model_id: string }>();
