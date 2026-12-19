@@ -1,0 +1,88 @@
+export type Language = "fa" | "en" | "ar" | "de" | "fr" | "es" | "ru" | "tr";
+
+export const LANGUAGES: Array<{ code: Language; label: string }> = [
+  { code: "fa", label: "🇮🇷 فارسی" },
+  { code: "en", label: "🇬🇧 English" },
+  { code: "ar", label: "🇸🇦 العربية" },
+  { code: "de", label: "🇩🇪 Deutsch" },
+  { code: "fr", label: "🇫🇷 Français" },
+  { code: "es", label: "🇪🇸 Español" },
+  { code: "ru", label: "🇷🇺 Русский" },
+  { code: "tr", label: "🇹🇷 Türkçe" }
+];
+
+export function languageName(language: Language): string {
+  return LANGUAGES.find((item) => item.code === language)?.label ?? "English";
+}
+
+export function detectLanguage(languageCode?: string): Language {
+  const code = (languageCode ?? "").toLowerCase().split("-")[0];
+  return LANGUAGES.some((item) => item.code === code) ? code as Language : "fa";
+}
+
+export function languageKeyboard() {
+  return {
+    inline_keyboard: [
+      LANGUAGES.slice(0, 2).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
+      LANGUAGES.slice(2, 4).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
+      LANGUAGES.slice(4, 6).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
+      LANGUAGES.slice(6, 8).map((item) => ({ text: item.label, callback_data: "language:set:" + item.code })),
+      [{ text: "↩️ Back", callback_data: "home" }]
+    ]
+  };
+}
+
+const labels: Record<Language, Record<string, string>> = {
+  fa: {
+    connect: "🔌 اتصال ارائه‌دهنده", keys: "🔐 APIهای من", models: "🧠 مدل‌های من",
+    chat: "💬 شروع گفتگو", language: "🌐 تغییر زبان", help: "ℹ️ راهنما",
+    admin: "🛠 پنل مدیریت", choose: "یک گزینه انتخاب کن:", provider: "ارائه‌دهنده را انتخاب کن:",
+    changed: "زبان ربات با موفقیت تغییر کرد."
+  },
+  en: {
+    connect: "🔌 Connect provider", keys: "🔐 My API keys", models: "🧠 My models",
+    chat: "💬 Start chat", language: "🌐 Change language", help: "ℹ️ Help",
+    admin: "🛠 Admin panel", choose: "Choose an action:", provider: "Choose a provider:",
+    changed: "Bot language updated successfully."
+  },
+  ar: {
+    connect: "🔌 ربط مزوّد", keys: "🔐 مفاتيح API الخاصة بي", models: "🧠 نماذجي",
+    chat: "💬 بدء محادثة", language: "🌐 تغيير اللغة", help: "ℹ️ المساعدة",
+    admin: "🛠 لوحة الإدارة", choose: "اختر إجراءً:", provider: "اختر مزوّدًا:",
+    changed: "تم تغيير لغة الروبوت بنجاح."
+  },
+  de: {
+    connect: "🔌 Anbieter verbinden", keys: "🔐 Meine API-Schlüssel", models: "🧠 Meine Modelle",
+    chat: "💬 Chat starten", language: "🌐 Sprache ändern", help: "ℹ️ Hilfe",
+    admin: "🛠 Admin-Bereich", choose: "Aktion auswählen:", provider: "Anbieter auswählen:",
+    changed: "Die Bot-Sprache wurde erfolgreich geändert."
+  },
+  fr: {
+    connect: "🔌 Connecter un fournisseur", keys: "🔐 Mes clés API", models: "🧠 Mes modèles",
+    chat: "💬 Démarrer une discussion", language: "🌐 Changer de langue", help: "ℹ️ Aide",
+    admin: "🛠 Administration", choose: "Choisissez une action :", provider: "Choisissez un fournisseur :",
+    changed: "La langue du bot a été mise à jour."
+  },
+  es: {
+    connect: "🔌 Conectar proveedor", keys: "🔐 Mis claves API", models: "🧠 Mis modelos",
+    chat: "💬 Iniciar chat", language: "🌐 Cambiar idioma", help: "ℹ️ Ayuda",
+    admin: "🛠 Panel de administración", choose: "Elige una acción:", provider: "Elige un proveedor:",
+    changed: "El idioma del bot se ha actualizado."
+  },
+  ru: {
+    connect: "🔌 Подключить провайдера", keys: "🔐 Мои API-ключи", models: "🧠 Мои модели",
+    chat: "💬 Начать чат", language: "🌐 Изменить язык", help: "ℹ️ Помощь",
+    admin: "🛠 Панель администратора", choose: "Выберите действие:", provider: "Выберите провайдера:",
+    changed: "Язык бота успешно изменён."
+  },
+  tr: {
+    connect: "🔌 Sağlayıcı bağla", keys: "🔐 API anahtarlarım", models: "🧠 Modellerim",
+    chat: "💬 Sohbeti başlat", language: "🌐 Dili değiştir", help: "ℹ️ Yardım",
+    admin: "🛠 Yönetici paneli", choose: "Bir işlem seçin:", provider: "Bir sağlayıcı seçin:",
+    changed: "Bot dili başarıyla güncellendi."
+  }
+};
+
+export function tr(language: Language, key: string): string {
+  return labels[language][key] ?? labels.en[key] ?? key;
+}
