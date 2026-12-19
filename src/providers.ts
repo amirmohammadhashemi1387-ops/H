@@ -252,6 +252,9 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
   if (outputModalities.includes("audio")) categorySet.add("audio-generation");
   if (outputModalities.includes("embeddings")) categorySet.add("embeddings");
   if (outputModalities.includes("rerank")) categorySet.add("reranking");
+  if (inputModalities.includes("audio")) categorySet.add("audio-understanding");
+  if (inputModalities.includes("video")) categorySet.add("video-understanding");
+  if (outputModalities.includes("decisions")) categorySet.add("decisions");
   if (featureSet.has("reasoning")) categorySet.add("reasoning");
   if (featureSet.has("tool-use")) useCaseSet.add("tool-use");
   if (canChat && !useCaseSet.has("chat")) {
