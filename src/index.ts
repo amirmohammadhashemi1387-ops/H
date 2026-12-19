@@ -133,6 +133,10 @@ function modalityLabel(value: string, fa: boolean): string {
     image: ["تصویر", "Image"],
     audio: ["صوت", "Audio"],
     video: ["ویدئو", "Video"],
+    file: ["فایل", "File"],
+    speech: ["گفتار", "Speech"],
+    transcription: ["رونویسی صوت", "Transcription"],
+    decisions: ["تصمیم‌گیری", "Decisions"],
     embeddings: ["بردارسازی", "Embeddings"],
     rerank: ["رتبه‌بندی", "Reranking"]
   };
@@ -292,8 +296,8 @@ function buildModelCatalogMessage(
     {
       type: "paragraph",
       text: fa
-        ? "در چت، رسانه فقط وقتی به مدل فرستاده می‌شود که نوع ورودی آن در مشخصات مدل پشتیبانی شود. قابلیت‌های ابزار و خروجی ساختاریافته در جدول، توانایی API مدل را نشان می‌دهند و الزاماً به معنی فعال بودن ابزار خارجی در ربات نیست."
-        : "Media is forwarded only when the model declares support for that input. Tool and structured-output capabilities describe the model API; they do not imply external tools are already configured in this bot."
+        ? "در حال حاضر ربات تصویر را برای مدل‌های دارای قابلیت بینایی ارسال می‌کند. ورودی صوت، ویدئو و فایل‌های غیرتصویری هنوز به مسیر پردازش جداگانه نیاز دارند. قابلیت ابزار و خروجی ساختاریافته، توانایی API مدل را نشان می‌دهد و به معنی فعال بودن ابزار خارجی در ربات نیست."
+        : "The bot currently forwards images to vision-capable models. Audio, video, and non-image files still need dedicated handling. Tool and structured-output entries describe the model API and do not mean external bot tools are configured."
     }
   ];
   if (includeProgress) {
@@ -623,7 +627,7 @@ async function handleActiveChatMessage(
   message: TelegramMessage,
   language: "fa" | "en"
 ): Promise<boolean> {
-  const textValue = message.text ?? message.caption ?? "";
+  let textValue = message.text ?? message.caption ?? "";
   const conversation = await env.DB.prepare(
     "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, k.base_url, " +
     "k.api_key_ciphertext, k.api_key_iv, k.status AS key_status, mc.capabilities_json " +
@@ -665,6 +669,7 @@ async function handleActiveChatMessage(
   );
   const hasImage = !!photo || imageDocument;
   const attachments: ChatAttachment[] = [];
+  let imageReference: { fileId: string; mimeType: string } | undefined;
 
   if (hasImage) {
     if (!capabilities.inputModalities.includes("image")) {
@@ -699,6 +704,10 @@ async function handleActiveChatMessage(
     try {
       const file = await tg.downloadFileAsBase64(fileId, maxBytes);
       attachments.push({ mimeType, dataBase64: file.dataBase64 });
+      imageReference = { fileId, mimeType };
+      if (!textValue.trim()) {
+        textValue = language === "fa" ? "لطفاً این تصویر را بررسی و توصیف کن." : "Please inspect and describe this image.";
+      }
     } catch (error) {
       await tg.sendMessage(chatId, language === "fa"
         ? "دریافت تصویر از تلگرام ناموفق بود: " + (error instanceof Error ? error.message : "خطای ناشناخته")
@@ -712,8 +721,8 @@ async function handleActiveChatMessage(
     return true;
   }
 
-  const storedText = textValue + (hasImage
-    ? (textValue ? "\\n" : "") + (language === "fa" ? "[تصویر پیوست شد]" : "[Image attached]")
+  const storedText = textValue + (imageReference
+    ? (textValue ? "\n" : "") + "[TG_IMAGE|" + imageReference.mimeType + "|" + encodeURIComponent(imageReference.fileId) + "]"
     : "");
   const messageId = crypto.randomUUID();
   await env.DB.prepare(
@@ -723,12 +732,39 @@ async function handleActiveChatMessage(
   const historyResult = await env.DB.prepare(
     "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 20"
   ).bind(conversation.id).all<{ role: "user" | "assistant"; content: string }>();
-  const history: ChatTurn[] = historyResult.results.reverse().map((row) => ({
+  const imageReferences: Array<{ turnIndex: number; fileId: string; mimeType: string }> = [];
+  const history: ChatTurn[] = historyResult.results.reverse().map((row, turnIndex) => ({
     role: row.role,
-    content: row.content
+    content: row.content.replace(/\\[TG_IMAGE\\|([^|]+)\\|([^\\]]+)\\]/g, (_match, mimeType: string, encodedFileId: string) => {
+      imageReferences.push({ turnIndex, mimeType, fileId: decodeURIComponent(encodedFileId) });
+      return "";
+    }).trim()
   }));
-  if (attachments.length && history.length) {
-    history[history.length - 1].attachments = attachments;
+
+  // Keep the most recent images in context for follow-up questions without storing binary files in D1.
+  let remainingImages = capabilities.maxImagesPerRequest ?? 3;
+  for (let i = imageReferences.length - 1; i >= 0 && remainingImages > 0; i--) {
+    const reference = imageReferences[i];
+    if (imageReference && reference.turnIndex === history.length - 1 &&
+        reference.fileId === imageReference.fileId && attachments.length) {
+      history[reference.turnIndex].attachments = attachments;
+      remainingImages--;
+      continue;
+    }
+    try {
+      const previousImage = await tg.downloadFileAsBase64(
+        reference.fileId,
+        Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), 19 * 1024 * 1024)
+      );
+      const turn = history[reference.turnIndex];
+      turn.attachments = [...(turn.attachments ?? []), {
+        mimeType: reference.mimeType,
+        dataBase64: previousImage.dataBase64
+      }];
+      remainingImages--;
+    } catch (error) {
+      console.warn("A previous chat image could not be restored:", error instanceof Error ? error.message : "unknown error");
+    }
   }
 
   const progress = await tg.sendMessage(
