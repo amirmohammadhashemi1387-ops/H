@@ -886,7 +886,7 @@ async function getUser(env: Env, telegramId: number) {
 async function replyHome(tg: TelegramApi, env: Env, chatId: number, telegramId: number) {
   const user = await getUser(env, telegramId);
   const lang = user?.language ?? "fa";
-  await tg.sendMessage(chatId, lang === "en" ? "Choose an action:" : "یک گزینه انتخاب کن:", mainKeyboard(lang, user?.role === "admin"));
+  await tg.sendMessage(chatId, tr(lang, "choose"), mainKeyboard(lang, user?.role === "admin"));
 }
 
 async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi): Promise<void> {
@@ -904,7 +904,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
   if (data === "home") {
     await replyHome(tg, env, chatId, callback.from.id);
   } else if (data === "provider:add") {
-    await tg.sendMessage(chatId, fa ? "ارائه‌دهنده را انتخاب کن:" : "Choose a provider:", providerKeyboard(lang));
+    await tg.sendMessage(chatId, tr(lang, "provider"), providerKeyboard(lang));
   } else if (data.startsWith("provider:")) {
     const provider = data.split(":")[1] ?? "";
     if (provider === "custom") {
@@ -1059,7 +1059,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
 
   if (messageText === "/start") {
     await tg.sendMessage(message.chat.id,
-      lang === "en" ? "Welcome to API getaway. Choose an action:" : "به API getaway خوش آمدی. یک گزینه انتخاب کن:",
+      tr(lang, "welcome") + " " + tr(lang, "choose"),
       mainKeyboard(lang, user?.role === "admin"));
     return;
   }
