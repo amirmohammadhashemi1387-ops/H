@@ -1,6 +1,19 @@
+export type ModelCapabilityConfidence = "provider" | "inferred" | "unknown";
+
+export interface ModelCapabilities {
+  inputModalities: string[];
+  outputModalities: string[];
+  useCases: string[];
+  canChat: boolean;
+  confidence: ModelCapabilityConfidence;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+}
+
 export interface DiscoveredModel {
   id: string;
   displayName: string;
+  capabilities: ModelCapabilities;
 }
 
 export type ProviderCheckIssue = "invalid_key" | "rate_limited" | "provider_error" | "invalid_response";
@@ -10,21 +23,149 @@ export type ProviderCheckResult =
   | { ok: false; issue: ProviderCheckIssue; httpStatus?: number };
 
 const MAX_MODELS = 150;
+const MODALITIES = new Set(["text", "image", "audio", "video", "embeddings", "rerank"]);
 
 function getString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
+function getNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+}
+
+function getObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function getStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const values = value
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.toLowerCase().trim())
+    .filter((item) => MODALITIES.has(item));
+  return values.length ? [...new Set(values)] : undefined;
+}
+
+function inferCapabilities(provider: string, modelId: string, displayName: string): ModelCapabilities {
+  const name = (modelId + " " + displayName).toLowerCase();
+  const isEmbedding = /embed|embedding|text-embedding|voyage.*embed/.test(name);
+  const isRerank = /rerank|re-rank/.test(name);
+  const isModeration = /moderation|guard|safety-classifier/.test(name);
+  const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
+  const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
+  const isImageOutput = /dall-e|imagen|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
+  const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
+  const isAudioInput = isTranscription || /audio-input|audio-understanding/.test(name);
+  const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-4|llama-4/.test(name);
+
+  let inputModalities = ["text"];
+  let outputModalities = ["text"];
+  if (isEmbedding) {
+    outputModalities = ["embeddings"];
+  } else if (isRerank) {
+    inputModalities = ["text"];
+    outputModalities = ["rerank"];
+  } else if (isModeration) {
+    outputModalities = ["text"];
+  } else if (isTranscription) {
+    inputModalities = ["audio"];
+    outputModalities = ["text"];
+  } else if (isSpeechOutput) {
+    inputModalities = ["text"];
+    outputModalities = ["audio"];
+  } else if (isImageOutput) {
+    inputModalities = ["text"];
+    outputModalities = ["image"];
+  } else if (isVideoOutput) {
+    inputModalities = ["text"];
+    outputModalities = ["video"];
+  } else {
+    if (isVision || (provider === "anthropic" && /claude-(3|4)/.test(name))) {
+      inputModalities = ["text", "image"];
+    }
+    // Gemini and a number of hosted multimodal models accept video, but the
+    // model name alone is not enough to assert that capability.
+  }
+
+  const useCases: string[] = [];
+  if (inputModalities.includes("text") && outputModalities.includes("text")) {
+    useCases.push("chat", "writing", "summarization", "analysis", "coding");
+  }
+  if (inputModalities.includes("image")) useCases.push("image-understanding");
+  if (inputModalities.includes("audio")) useCases.push("audio-understanding", "transcription");
+  if (inputModalities.includes("video")) useCases.push("video-understanding");
+  if (outputModalities.includes("image")) useCases.push("image-generation");
+  if (outputModalities.includes("audio")) useCases.push("speech-generation");
+  if (outputModalities.includes("video")) useCases.push("video-generation");
+  if (outputModalities.includes("embeddings")) useCases.push("semantic-search");
+  if (outputModalities.includes("rerank")) useCases.push("reranking");
+  if (isModeration) useCases.push("content-moderation");
+
+  const knownFamily = /gpt|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|embed|rerank|playai|orpheus/.test(name);
+  const unknownSpecialTask = !knownFamily && !isEmbedding && !isRerank && !isModeration;
+  return {
+    inputModalities: unknownSpecialTask ? [] : inputModalities,
+    outputModalities: unknownSpecialTask ? [] : outputModalities,
+    useCases: unknownSpecialTask ? [] : useCases,
+    canChat: !unknownSpecialTask && !isEmbedding && !isRerank && !isModeration &&
+      inputModalities.includes("text") && outputModalities.includes("text"),
+    confidence: unknownSpecialTask ? "unknown" : "inferred"
+  };
+}
+
+function normalizeCapabilities(item: Record<string, unknown>, provider: string, id: string, displayName: string): ModelCapabilities {
+  const architecture = getObject(item.architecture);
+  const input = getStringArray(item.input_modalities) ??
+    getStringArray(item.inputModalities) ??
+    getStringArray(architecture?.input_modalities);
+  const output = getStringArray(item.output_modalities) ??
+    getStringArray(item.outputModalities) ??
+    getStringArray(architecture?.output_modalities);
+
+  const inferred = inferCapabilities(provider, id, displayName);
+  const inputModalities = input ?? inferred.inputModalities;
+  const outputModalities = output ?? inferred.outputModalities;
+  const hasProviderModalities = !!input || !!output;
+
+  const canChat = inputModalities.includes("text") &&
+    outputModalities.includes("text") &&
+    !outputModalities.includes("embeddings") &&
+    !outputModalities.includes("rerank");
+
+  const useCases: string[] = [];
+  if (canChat) useCases.push("chat", "writing", "summarization", "analysis", "coding");
+  if (inputModalities.includes("image")) useCases.push("image-understanding");
+  if (inputModalities.includes("audio")) useCases.push("audio-understanding", "transcription");
+  if (inputModalities.includes("video")) useCases.push("video-understanding");
+  if (outputModalities.includes("image")) useCases.push("image-generation");
+  if (outputModalities.includes("audio")) useCases.push("speech-generation");
+  if (outputModalities.includes("video")) useCases.push("video-generation");
+  if (outputModalities.includes("embeddings")) useCases.push("semantic-search");
+  if (outputModalities.includes("rerank")) useCases.push("reranking");
+
+  return {
+    inputModalities,
+    outputModalities,
+    useCases: hasProviderModalities ? useCases : inferred.useCases,
+    canChat: hasProviderModalities ? canChat : inferred.canChat,
+    confidence: hasProviderModalities ? "provider" : inferred.confidence,
+    contextWindow: getNumber(item.context_window) ?? getNumber(item.inputTokenLimit),
+    maxOutputTokens: getNumber(item.max_output_tokens) ?? getNumber(item.outputTokenLimit)
+  };
+}
+
 function normalizeModels(payload: unknown, provider: string): DiscoveredModel[] {
-  if (!payload || typeof payload !== "object") return [];
-  const root = payload as Record<string, unknown>;
+  const root = getObject(payload);
+  if (!root) return [];
   const rawItems = provider === "gemini" ? root.models : root.data;
   if (!Array.isArray(rawItems)) return [];
 
   const unique = new Map<string, DiscoveredModel>();
   for (const raw of rawItems) {
-    if (!raw || typeof raw !== "object") continue;
-    const item = raw as Record<string, unknown>;
+    const item = getObject(raw);
+    if (!item) continue;
 
     if (provider === "gemini") {
       const methods = Array.isArray(item.supportedGenerationMethods)
@@ -40,7 +181,13 @@ function normalizeModels(payload: unknown, provider: string): DiscoveredModel[] 
       getString(item.displayName) ??
       getString(item.name) ??
       id;
-    if (!unique.has(id)) unique.set(id, { id, displayName });
+    if (!unique.has(id)) {
+      unique.set(id, {
+        id,
+        displayName,
+        capabilities: normalizeCapabilities(item, provider, id, displayName)
+      });
+    }
     if (unique.size >= MAX_MODELS) break;
   }
   return [...unique.values()];
@@ -53,7 +200,8 @@ function endpointFor(provider: string): { url: string; headers: Record<string, s
     case "deepseek":
       return { url: "https://api.deepseek.com/models", headers: {} };
     case "openrouter":
-      return { url: "https://openrouter.ai/api/v1/models", headers: {} };
+      // Include non-text outputs as well: images, audio, video, embeddings, etc.
+      return { url: "https://openrouter.ai/api/v1/models?output_modalities=all", headers: {} };
     case "groq":
       return { url: "https://api.groq.com/openai/v1/models", headers: {} };
     case "anthropic":
@@ -72,7 +220,7 @@ function endpointFor(provider: string): { url: string; headers: Record<string, s
 }
 
 /**
- * Checks credentials and discovers models using fixed, official provider hosts.
+ * Checks credentials and discovers model capabilities using fixed, official provider hosts.
  * Custom URLs are intentionally excluded until a hardened outbound-URL policy exists.
  */
 export async function checkProviderAndDiscoverModels(
@@ -147,10 +295,10 @@ export async function checkProviderAndDiscoverModels(
   }
 
   const models = normalizeModels(payload, provider);
-  const root = payload as Record<string, unknown>;
+  const root = getObject(payload);
   const hasExpectedList = provider === "gemini"
-    ? Array.isArray(root.models)
-    : Array.isArray(root.data);
+    ? Array.isArray(root?.models)
+    : Array.isArray(root?.data);
 
   if (!hasExpectedList) {
     return { ok: false, issue: "invalid_response", httpStatus: response.status };
