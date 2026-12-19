@@ -84,28 +84,33 @@ export async function generateTextReply(
       throw new Error("Chat is not enabled for this provider.");
     }
     const normalizedBase = baseUrl.replace(/\/+$/, "");
-    const allowedBases: Record<string, string> = {
-      openai: "https://api.openai.com/v1",
-      gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
-      deepseek: "https://api.deepseek.com/v1",
-      openrouter: "https://openrouter.ai/api/v1",
-      groq: "https://api.groq.com/openai/v1"
+    const allowedBases: Record<string, string[]> = {
+      openai: ["https://api.openai.com/v1"],
+      gemini: ["https://generativelanguage.googleapis.com/v1beta/openai"],
+      deepseek: ["https://api.deepseek.com", "https://api.deepseek.com/v1"],
+      openrouter: ["https://openrouter.ai/api/v1"],
+      groq: ["https://api.groq.com/openai/v1"]
     };
-    if (normalizedBase !== allowedBases[provider]) {
+    if (!allowedBases[provider]?.includes(normalizedBase)) {
       throw new Error("The configured provider URL does not match the supported endpoint.");
     }
-    url = normalizedBase + "/chat/completions";
+    url = provider === "deepseek"
+      ? "https://api.deepseek.com/chat/completions"
+      : normalizedBase + "/chat/completions";
     headers = {
       "content-type": "application/json",
       authorization: "Bearer " + apiKey
     };
+    const usesNewTokenLimit = provider === "openai" && /^(gpt-5|gpt-6|o1|o3|o4)/i.test(modelId);
     body = {
       model: modelId,
       messages: [
         { role: "system", content: systemPrompt },
         ...history.map((turn) => ({ role: turn.role, content: turn.content }))
       ],
-      max_tokens: 1200
+      ...(usesNewTokenLimit
+        ? { max_completion_tokens: 1200 }
+        : { max_tokens: 1200 })
     };
   }
 
