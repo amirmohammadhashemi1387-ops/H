@@ -111,7 +111,10 @@ function readCapabilities(json: string | null): ModelCapabilities {
           contextWindow: parsed.contextWindow,
           maxOutputTokens: parsed.maxOutputTokens,
           maxImagesPerRequest: parsed.maxImagesPerRequest,
-          maxImageBytes: parsed.maxImageBytes
+          maxImageBytes: parsed.maxImageBytes,
+          technicalDetails: Array.isArray(parsed.technicalDetails)
+            ? parsed.technicalDetails.filter((item): item is string => typeof item === "string")
+            : []
         };
       }
     } catch { /* Older model rows may not have capability metadata yet. */ }
@@ -232,6 +235,7 @@ function buildModelCatalogMessage(
     const caps = readCapabilities(row.capabilities_json);
     const uses = caps.useCases.map((value) => useCaseLabel(value, fa));
     const features = caps.features.map((value) => featureLabel(value, fa));
+    if (caps.technicalDetails?.length) features.push(...caps.technicalDetails);
     if (caps.supportedParameters.length) {
       features.push((fa ? "پارامترها: " : "Parameters: ") + caps.supportedParameters.join(", "));
     }
@@ -240,6 +244,7 @@ function buildModelCatalogMessage(
       caps.maxOutputTokens ? (fa ? "حداکثر خروجی: " : "Max output: ") + caps.maxOutputTokens.toLocaleString() : "",
       caps.maxImagesPerRequest ? (fa ? "تصویر در هر درخواست: " : "Images/request: ") + caps.maxImagesPerRequest : "",
       caps.maxImageBytes ? (fa ? "حداکثر حجم تصویر: " : "Max image size: ") + Math.round(caps.maxImageBytes / (1024 * 1024)) + " MB" : "",
+      caps.createdAt ? (fa ? "تاریخ ثبت: " : "Created: ") + new Date(caps.createdAt * 1000).toISOString().slice(0, 10) : "",
       caps.promptPrice || caps.completionPrice
         ? (fa ? "قیمت ورودی/خروجی: " : "Input/output price: ") + (caps.promptPrice || "—") + " / " + (caps.completionPrice || "—")
         : "",
