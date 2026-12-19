@@ -88,13 +88,13 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   const isRerank = /rerank|re-rank/.test(name);
   const isModeration = /moderation|guard|safety-classifier/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
-  const isSpeechOutput = /text-to-speech|\\btts\\b|speech-generation|playai-tts|orpheus-tts/.test(name);
-  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\\b/.test(name);
+  const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
+  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
   const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
   const isAudioInput = isTranscription || /audio-input|audio-understanding|gpt-4o-audio|gpt-audio/.test(name);
   const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
-  const isVision = /vision|\\bvl\\b|pixtral|llava|gemini|gpt-4o|gpt-4\\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\\.8-27b/.test(name);
-  const isReasoning = /reason|thinking|\\bo[134]\\b|qwen3\\.8-27b|gpt-oss/.test(name);
+  const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b/.test(name);
+  const isReasoning = /reason|thinking|\bo[134]\b|qwen3\.8-27b|gpt-oss/.test(name);
 
   let inputModalities = ["text"];
   let outputModalities = ["text"];
@@ -140,7 +140,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   const features: string[] = [];
   if (isVision) features.push("vision");
   if (isReasoning) features.push("reasoning");
-  if (/qwen3\\.8-27b/.test(name)) {
+  if (/qwen3\.8-27b/.test(name)) {
     features.push("tool-use", "json-object-mode", "json-schema-mode", "multilingual");
     useCases.push("ocr", "document-understanding", "visual-question-answering", "agentic-coding", "tool-use");
   }
@@ -168,7 +168,7 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
   const output = getStringArray(item.output_modalities) ??
     getStringArray(item.outputModalities) ??
     getStringArray(architecture?.output_modalities);
-  const qwenGroq = provider === "groq" && /qwen3\\.8-27b/i.test(id + " " + displayName);
+  const qwenGroq = provider === "groq" && /qwen3\.8-27b/i.test(id + " " + displayName);
   const inferred = inferCapabilities(provider, id, displayName);
   const methods = Array.isArray(item.supportedGenerationMethods)
     ? item.supportedGenerationMethods.filter((value): value is string => typeof value === "string")
