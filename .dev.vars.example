@@ -1,0 +1,7 @@
+# Copy this file to .dev.vars locally. Never commit real values.
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_SECRET=
+# Generate exactly 32 random bytes, then Base64-encode them.
+ENCRYPTION_MASTER_KEY=
+# Comma-separated numeric Telegram IDs, e.g. 12345,67890
+ADMIN_TELEGRAM_IDS=
