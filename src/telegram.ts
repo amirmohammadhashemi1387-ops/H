@@ -14,7 +14,9 @@ export class TelegramApi {
     const response = await fetch(this.base + "/" + method, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      // Telegram calls must not hold up background model testing indefinitely.
+      signal: AbortSignal.timeout(8000)
     });
     const data = await response.json() as TelegramApiResult<T>;
     if (!response.ok || !data.ok) {
