@@ -36,49 +36,49 @@ const labels: Record<Language, Record<string, string>> = {
   fa: {
     connect: "🔌 اتصال ارائه‌دهنده", keys: "🔐 APIهای من", models: "🧠 مدل‌های من",
     chat: "💬 شروع گفتگو", language: "🌐 تغییر زبان", help: "ℹ️ راهنما",
-    admin: "🛠 پنل مدیریت", choose: "یک گزینه انتخاب کن:", provider: "ارائه‌دهنده را انتخاب کن:",
+    admin: "🛠 پنل مدیریت", choose: "یک گزینه انتخاب کن:", welcome: "به API getaway خوش آمدی.", provider: "ارائه‌دهنده را انتخاب کن:",
     changed: "زبان ربات با موفقیت تغییر کرد.", chooseLanguage: "زبان موردنظرت را انتخاب کن:", back: "↩️ بازگشت", custom: "🌍 ارائه‌دهنده سفارشی"
   },
   en: {
     connect: "🔌 Connect provider", keys: "🔐 My API keys", models: "🧠 My models",
     chat: "💬 Start chat", language: "🌐 Change language", help: "ℹ️ Help",
-    admin: "🛠 Admin panel", choose: "Choose an action:", provider: "Choose a provider:",
+    admin: "🛠 Admin panel", choose: "Choose an action:", welcome: "Welcome to API getaway." provider: "Choose a provider:",
     changed: "Bot language updated successfully.", chooseLanguage: "Choose your language:", back: "↩️ Back", custom: "🌍 Custom provider"
   },
   ar: {
     connect: "🔌 ربط مزوّد", keys: "🔐 مفاتيح API الخاصة بي", models: "🧠 نماذجي",
     chat: "💬 بدء محادثة", language: "🌐 تغيير اللغة", help: "ℹ️ المساعدة",
-    admin: "🛠 لوحة الإدارة", choose: "اختر إجراءً:", provider: "اختر مزوّدًا:",
+    admin: "🛠 لوحة الإدارة", choose: "اختر إجراءً:", welcome: "مرحبًا بك في API getaway." provider: "اختر مزوّدًا:",
     changed: "تم تغيير لغة الروبوت بنجاح.", chooseLanguage: "اختر لغتك:", back: "↩️ رجوع", custom: "🌍 مزوّد مخصص"
   },
   de: {
     connect: "🔌 Anbieter verbinden", keys: "🔐 Meine API-Schlüssel", models: "🧠 Meine Modelle",
     chat: "💬 Chat starten", language: "🌐 Sprache ändern", help: "ℹ️ Hilfe",
-    admin: "🛠 Admin-Bereich", choose: "Aktion auswählen:", provider: "Anbieter auswählen:",
+    admin: "🛠 Admin-Bereich", choose: "Aktion auswählen:", welcome: "Willkommen bei API getaway." provider: "Anbieter auswählen:",
     changed: "Die Bot-Sprache wurde erfolgreich geändert.", chooseLanguage: "Wähle deine Sprache:", back: "↩️ Zurück", custom: "🌍 Benutzerdefinierter Anbieter"
   },
   fr: {
     connect: "🔌 Connecter un fournisseur", keys: "🔐 Mes clés API", models: "🧠 Mes modèles",
     chat: "💬 Démarrer une discussion", language: "🌐 Changer de langue", help: "ℹ️ Aide",
-    admin: "🛠 Administration", choose: "Choisissez une action :", provider: "Choisissez un fournisseur :",
+    admin: "🛠 Administration", choose: "Choisissez une action :", welcome: "Bienvenue sur API getaway." provider: "Choisissez un fournisseur :",
     changed: "La langue du bot a été mise à jour.", chooseLanguage: "Choisissez votre langue :", back: "↩️ Retour", custom: "🌍 Fournisseur personnalisé"
   },
   es: {
     connect: "🔌 Conectar proveedor", keys: "🔐 Mis claves API", models: "🧠 Mis modelos",
     chat: "💬 Iniciar chat", language: "🌐 Cambiar idioma", help: "ℹ️ Ayuda",
-    admin: "🛠 Panel de administración", choose: "Elige una acción:", provider: "Elige un proveedor:",
+    admin: "🛠 Panel de administración", choose: "Elige una acción:", welcome: "Te damos la bienvenida a API getaway." provider: "Elige un proveedor:",
     changed: "El idioma del bot se ha actualizado.", chooseLanguage: "Elige tu idioma:", back: "↩️ Volver", custom: "🌍 Proveedor personalizado"
   },
   ru: {
     connect: "🔌 Подключить провайдера", keys: "🔐 Мои API-ключи", models: "🧠 Мои модели",
     chat: "💬 Начать чат", language: "🌐 Изменить язык", help: "ℹ️ Помощь",
-    admin: "🛠 Панель администратора", choose: "Выберите действие:", provider: "Выберите провайдера:",
+    admin: "🛠 Панель администратора", choose: "Выберите действие:", welcome: "Добро пожаловать в API getaway." provider: "Выберите провайдера:",
     changed: "Язык бота успешно изменён.", chooseLanguage: "Выберите язык:", back: "↩️ Назад", custom: "🌍 Другой провайдер"
   },
   tr: {
     connect: "🔌 Sağlayıcı bağla", keys: "🔐 API anahtarlarım", models: "🧠 Modellerim",
     chat: "💬 Sohbeti başlat", language: "🌐 Dili değiştir", help: "ℹ️ Yardım",
-    admin: "🛠 Yönetici paneli", choose: "Bir işlem seçin:", provider: "Bir sağlayıcı seçin:",
+    admin: "🛠 Yönetici paneli", choose: "Bir işlem seçin:", welcome: "API getaway uygulamasına hoş geldiniz." provider: "Bir sağlayıcı seçin:",
     changed: "Bot dili başarıyla güncellendi.", chooseLanguage: "Dilinizi seçin:", back: "↩️ Geri", custom: "🌍 Özel sağlayıcı"
   }
 };
