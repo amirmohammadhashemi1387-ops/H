@@ -461,11 +461,16 @@ export async function generateCloudflareImage(
   modelId: string,
   prompt: string
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
-  if (!/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[a-f0-9]{32}$/i.test(accountBaseUrl) ||
-      !/^@cf\/[a-z0-9-]+\/[a-z0-9._-]+$/i.test(modelId)) {
-    throw new Error("Invalid Cloudflare account or model configuration.");
+  const normalizedAccountUrl = accountBaseUrl.trim().replace(/\\/+$/, "");
+  const normalizedModelId = modelId.trim();
+  if (!/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[a-f0-9]{32}$/i.test(normalizedAccountUrl)) {
+    throw new Error("Cloudflare Account ID or saved account URL is invalid. Reconnect Workers AI and verify the 32-character Account ID.");
   }
-  const response = await fetch(accountBaseUrl + "/ai/run/" + modelId, {
+  if (!/^@cf\/[a-z0-9-]+\/[a-z0-9._-]+$/i.test(normalizedModelId)) {
+    throw new Error("The selected model ID is not a valid Cloudflare Workers AI model ID.");
+  }
+  const modelPath = normalizedModelId.split("/").map(encodeURIComponent).join("/");
+  const response = await fetch(normalizedAccountUrl + "/ai/run/" + modelPath, {
     method: "POST",
     headers: {
       authorization: "Bearer " + apiKey,
