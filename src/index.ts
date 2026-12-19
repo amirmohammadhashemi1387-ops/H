@@ -860,6 +860,17 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
     return;
   }
 
+  if (["/exit", "/stop", "/end"].includes(message.text.trim().toLowerCase())) {
+    const stopped = await env.DB.prepare(
+      "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
+      "WHERE user_id=? AND status='active'"
+    ).bind(user!.id).run();
+    await tg.sendMessage(message.chat.id, stopped.meta.changes
+      ? (lang === "fa" ? "گفتگو پایان یافت." : "Chat ended.")
+      : (lang === "fa" ? "گفتگوی فعالی وجود ندارد." : "There is no active chat."));
+    return;
+  }
+
   const session = await env.DB.prepare(
     "SELECT step, provider, base_url AS baseUrl FROM user_sessions WHERE telegram_id=?"
   ).bind(sessionKey).first<{ step: "awaiting_key" | "awaiting_base_url"; provider: string; baseUrl: string | null }>();
@@ -908,6 +919,16 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
     );
     return;
   }
+
+  const handledByChat = await handleActiveChatMessage(
+    env,
+    tg,
+    message.chat.id,
+    user!.id,
+    message.text,
+    lang
+  );
+  if (handledByChat) return;
 
   await tg.sendMessage(message.chat.id, lang === "en" ? "Send /start to open the menu." : "برای نمایش منو /start را بفرست.");
 }
