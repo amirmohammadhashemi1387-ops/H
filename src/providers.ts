@@ -4,6 +4,8 @@ export interface ModelCapabilities {
   inputModalities: string[];
   outputModalities: string[];
   useCases: string[];
+  /** Primary and secondary task categories, shared across every provider. */
+  categories: string[];
   features: string[];
   supportedParameters: string[];
   canChat: boolean;
@@ -86,9 +88,11 @@ function featuresFromParameters(parameters: string[]): string[] {
 
 function inferCapabilities(provider: string, modelId: string, displayName: string): ModelCapabilities {
   const name = (modelId + " " + displayName).toLowerCase();
-  const isEmbedding = /embed|embedding|text-embedding|voyage.*embed/.test(name);
+  const isEmbedding = /embed|embedding|text-embedding|voyage.*embed|\\bbge[-/]|\\be5[-/]|\\bgte[-/]|arctic-embed|jina-embeddings/.test(name);
   const isRerank = /rerank|re-rank/.test(name);
-  const isModeration = /moderation|guard|safety-classifier/.test(name);
+  const isTranslation = /translat|indictrans|nllb|m2m100|seamless-m4t/.test(name);
+  const isClassification = /classif|classifier|sentiment|toxicity|distilbert-sst|zero-shot/.test(name);
+  const isModeration = /moderation|guard|safety-classifier|content-safety/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
   const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
   const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|stable-diffusion|flux\b/.test(name);
@@ -104,7 +108,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
     outputModalities = ["embeddings"];
   } else if (isRerank) {
     outputModalities = ["rerank"];
-  } else if (isModeration) {
+  } else if (isTranslation || isClassification || isModeration) {
     outputModalities = ["text"];
   } else if (isTranscription) {
     inputModalities = ["audio"];
@@ -135,8 +139,14 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   if (outputModalities.includes("image")) useCases.push("image-generation");
   if (outputModalities.includes("audio")) useCases.push("speech-generation");
   if (outputModalities.includes("video")) useCases.push("video-generation");
+  if (outputModalities.includes("embeddings")) useCases.push("semantic-search");
   if (outputModalities.includes("rerank")) useCases.push("reranking");
+  if (isTranslation) useCases.push("translation");
+  if (isClassification) useCases.push("classification");
   if (isModeration) useCases.push("content-moderation");
+  if (isOcr) useCases.push("ocr");
+  if (isImageEditing) useCases.push("image-editing");
+  if (isCoding) useCases.push("coding");
   if (isReasoning) useCases.push("reasoning");
 
   const features: string[] = [];
@@ -150,15 +160,34 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
     );
   }
 
-  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image/.test(name);
-  const unknownSpecialTask = !knownFamily && !isEmbedding && !isRerank && !isModeration;
+  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image|indictrans|nllb|m2m100|seamless|bge|\\be5[-/]|\\bgte[-/]|distilbert|classifier|sentiment|toxicity|ocr|starcoder|codestral/.test(name);
+  const specializedOnly = isEmbedding || isRerank || isTranslation || isClassification ||
+    isModeration || isTranscription || isSpeechOutput || isImageOutput || isVideoOutput;
+  const unknownSpecialTask = !knownFamily;
+  const categories = [
+    ...(isEmbedding ? ["embeddings"] : []),
+    ...(isRerank ? ["reranking"] : []),
+    ...(isTranslation ? ["translation"] : []),
+    ...(isClassification ? ["classification"] : []),
+    ...(isModeration ? ["moderation"] : []),
+    ...(isTranscription ? ["transcription"] : []),
+    ...(isSpeechOutput || isAudioModel ? ["audio-generation"] : []),
+    ...(isImageOutput ? [isImageEditing ? "image-editing" : "image-generation"] : []),
+    ...(isVideoOutput ? ["video-generation"] : []),
+    ...(isVision ? ["image-understanding"] : []),
+    ...(isOcr ? ["ocr"] : []),
+    ...(isReasoning ? ["reasoning"] : []),
+    ...(isCoding ? ["coding"] : []),
+    ...(!specializedOnly && inputModalities.includes("text") && outputModalities.includes("text") ? ["chat"] : [])
+  ];
   return {
     inputModalities: unknownSpecialTask ? [] : inputModalities,
     outputModalities: unknownSpecialTask ? [] : outputModalities,
     useCases: unknownSpecialTask ? [] : [...new Set(useCases)],
+    categories: unknownSpecialTask ? ["other"] : [...new Set(categories.length ? categories : ["other"])],
     features: unknownSpecialTask ? [] : [...new Set(features)],
     supportedParameters: [],
-    canChat: !unknownSpecialTask && !isEmbedding && !isRerank && !isModeration &&
+    canChat: !unknownSpecialTask && !specializedOnly &&
       inputModalities.includes("text") && outputModalities.includes("text"),
     confidence: unknownSpecialTask ? "unknown" : "inferred"
   };
@@ -182,7 +211,11 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
 
   const inputModalities = input ?? (qwenGroq ? ["text", "image"] : isEmbeddingOnly ? ["text"] : inferred.inputModalities);
   const outputModalities = output ?? (qwenGroq ? ["text"] : isEmbeddingOnly ? ["embeddings"] : inferred.outputModalities);
-  const canChat = inputModalities.includes("text") &&
+  const taskOnly = inferred.categories.some((category) =>
+    ["embeddings", "reranking", "translation", "classification", "moderation", "transcription",
+      "audio-generation", "image-generation", "image-editing", "video-generation", "ocr"].includes(category)
+  ) && !inferred.categories.includes("chat");
+  const canChat = !taskOnly && inputModalities.includes("text") &&
     outputModalities.includes("text") &&
     !outputModalities.includes("embeddings") &&
     !outputModalities.includes("rerank");
@@ -204,6 +237,17 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
   }
   if (inputModalities.includes("image")) featureSet.add("vision");
   const useCaseSet = new Set(inferred.useCases);
+  const categorySet = new Set(inferred.categories);
+  if (canChat) categorySet.add("chat");
+  if (inputModalities.includes("image") && outputModalities.includes("text")) categorySet.add("image-understanding");
+  if (inputModalities.includes("audio") && outputModalities.includes("text")) categorySet.add("transcription");
+  if (outputModalities.includes("image")) categorySet.add("image-generation");
+  if (outputModalities.includes("video")) categorySet.add("video-generation");
+  if (outputModalities.includes("audio")) categorySet.add("audio-generation");
+  if (outputModalities.includes("embeddings")) categorySet.add("embeddings");
+  if (outputModalities.includes("rerank")) categorySet.add("reranking");
+  if (featureSet.has("reasoning")) categorySet.add("reasoning");
+  if (featureSet.has("tool-use")) useCaseSet.add("tool-use");
   if (canChat && !useCaseSet.has("chat")) {
     for (const useCase of ["chat", "writing", "summarization", "analysis", "coding"]) useCaseSet.add(useCase);
   }
@@ -233,6 +277,7 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     inputModalities,
     outputModalities,
     useCases: [...useCaseSet],
+    categories: [...categorySet],
     features: [...featureSet],
     supportedParameters,
     canChat: isEmbeddingOnly ? false : canChat,
@@ -405,12 +450,49 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
     const imageTask = [modality, task, ...tags].some((value) =>
       /^(image|image generation|image-generation|text to image|text-to-image|text2image)$/i.test(value)
     );
-    const isImage = imageTask || /flux|stable[ -]diffusion/i.test(id + " " + displayName);
-    const isText = /text[ -]generation|chat|conversational/i.test(modality + " " + task + " " + tags.join(" ")) && !isImage;
-    const inputModalities = ["text"];
-    const outputModalities = isImage ? ["image"] : isText ? ["text"] : [];
-    const useCases = isImage ? ["image-generation"] : isText
-      ? ["chat", "writing", "summarization", "analysis", "coding"] : [];
+    const taskText = [modality, task, ...tags].join(" ").toLowerCase();
+    const isImage = imageTask || /flux|stable[ -]diffusion|text-to-image/i.test(id + " " + displayName);
+    const isEmbedding = /embedding|embed|\\bbge[-/]|\\be5[-/]|\\bgte[-/]/i.test(taskText + " " + id);
+    const isRerank = /rerank|re-rank/i.test(taskText + " " + id);
+    const isTranslation = /translat|indictrans|nllb|m2m100|seamless-m4t/i.test(taskText + " " + id);
+    const isTranscription = /speech recognition|transcription|automatic speech|\\basr\\b|whisper/i.test(taskText + " " + id);
+    const isSpeechOutput = /text.to.speech|speech generation|\\btts\\b/i.test(taskText + " " + id);
+    const isVideo = /video generation|text.to.video|veo|sora|kling/i.test(taskText + " " + id);
+    const isClassification = /classification|classifier|sentiment|toxicity/i.test(taskText + " " + id);
+    const isModeration = /moderation|safety classifier|content safety/i.test(taskText + " " + id);
+    const isText = /text[ -]generation|chat|conversational/i.test(taskText) && !isImage &&
+      !isEmbedding && !isRerank && !isTranslation && !isTranscription && !isSpeechOutput &&
+      !isVideo && !isClassification && !isModeration;
+    const inputModalities = isTranscription ? ["audio"] : ["text"];
+    const outputModalities = isImage ? ["image"] : isVideo ? ["video"] :
+      isEmbedding ? ["embeddings"] : isRerank ? ["rerank"] :
+      isSpeechOutput ? ["audio"] : (isText || isTranslation || isClassification || isModeration || isTranscription) ? ["text"] : [];
+    const useCases = [
+      ...(isImage ? ["image-generation"] : []),
+      ...(isText ? ["chat", "writing", "summarization", "analysis", "coding"] : []),
+      ...(isEmbedding ? ["semantic-search"] : []),
+      ...(isRerank ? ["reranking"] : []),
+      ...(isTranslation ? ["translation"] : []),
+      ...(isTranscription ? ["transcription"] : []),
+      ...(isSpeechOutput ? ["speech-generation"] : []),
+      ...(isVideo ? ["video-generation"] : []),
+      ...(isClassification ? ["classification"] : []),
+      ...(isModeration ? ["content-moderation"] : [])
+    ];
+    const categories = [
+      ...(isText ? ["chat"] : []),
+      ...(isImage ? ["image-generation"] : []),
+      ...(isVideo ? ["video-generation"] : []),
+      ...(isEmbedding ? ["embeddings"] : []),
+      ...(isRerank ? ["reranking"] : []),
+      ...(isTranslation ? ["translation"] : []),
+      ...(isTranscription ? ["transcription"] : []),
+      ...(isSpeechOutput ? ["audio-generation"] : []),
+      ...(isClassification ? ["classification"] : []),
+      ...(isModeration ? ["moderation"] : []),
+      ...(!isText && !isImage && !isVideo && !isEmbedding && !isRerank && !isTranslation &&
+        !isTranscription && !isSpeechOutput && !isClassification && !isModeration ? ["other"] : [])
+    ];
     models.push({
       id,
       displayName,
@@ -418,6 +500,7 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
         inputModalities,
         outputModalities,
         useCases,
+        categories,
         features: [],
         supportedParameters: [],
         canChat: isText,
