@@ -150,7 +150,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
     );
   }
 
-  const knownFamily = /gpt|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image/.test(name);
+  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image/.test(name);
   const unknownSpecialTask = !knownFamily && !isEmbedding && !isRerank && !isModeration;
   return {
     inputModalities: unknownSpecialTask ? [] : inputModalities,
@@ -361,20 +361,10 @@ export async function checkCustomProviderAndDiscoverModels(
     return { ok: false, issue: "invalid_response", httpStatus: response.status };
   }
 
-  const models = normalizeModels(payload, "openai").map((model) => {
-    const name = (model.id + " " + model.displayName).toLowerCase();
-    const specialTask = /embed|embedding|rerank|re-rank|moderation|classifier/.test(name);
-    if (!specialTask && !model.capabilities.canChat) {
-      model.capabilities = {
-        ...model.capabilities,
-        inputModalities: ["text"],
-        outputModalities: ["text"],
-        canChat: true,
-        confidence: "unknown"
-      };
-    }
-    return model;
-  });
+  // Preserve the capabilities inferred from model IDs or supplied by the catalog.
+  // In particular, image-generation models must not be forced into text chat tests.
+  // Known chat families such as GPT and Grok are classified by inferCapabilities().
+  const models = normalizeModels(payload, "openai");
   return { ok: true, models };
 }
 
