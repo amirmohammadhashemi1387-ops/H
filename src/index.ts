@@ -169,7 +169,11 @@ function useCaseLabel(value: string, fa: boolean): string {
     "document-understanding": ["درک اسناد", "Document understanding"],
     "agentic-coding": ["برنامه‌نویسی عامل‌محور", "Agentic coding"],
     "tool-use": ["فراخوانی ابزار", "Tool use"],
-    "structured-generation": ["تولید ساختاریافته", "Structured generation"]
+    "structured-generation": ["تولید ساختاریافته", "Structured generation"],
+    "math-reasoning": ["حل مسائل ریاضی", "Math reasoning"],
+    "creative-writing": ["نویسندگی خلاق", "Creative writing"],
+    "decision-support": ["برنامه‌ریزی و پشتیبانی تصمیم", "Planning and decision support"],
+    "multilingual-generation": ["تولید محتوای چندزبانه", "Multilingual generation"]
   };
   return labels[value]?.[fa ? 0 : 1] ?? value;
 }
@@ -255,7 +259,13 @@ function buildModelCatalogMessage(
       : caps.confidence === "inferred"
         ? (fa ? "تخمینی" : "Inferred")
         : (fa ? "نامشخص" : "Unknown");
-    const description = caps.description ? "\n" + caps.description.slice(0, 220) : "";
+    const isQwenGroq = row.provider_name === "groq" && /qwen3\.8-27b/i.test(row.model_id);
+    const modelDescription = isQwenGroq
+      ? (fa
+        ? "مدل چندوجهی ۲۷ میلیارد پارامتری Qwen از Alibaba با حالت تفکر و دستور."
+        : "Alibaba Qwen multimodal 27B model with thinking and instruct modes.")
+      : caps.description;
+    const description = modelDescription ? "\n" + modelDescription.slice(0, 220) : "";
     const rowCells: Record<string, unknown>[] = [];
     if (includeProvider) {
       rowCells.push({ text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" });
