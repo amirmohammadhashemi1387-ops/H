@@ -498,7 +498,7 @@ async function testDiscoveredModels(
           supportsLowReasoning ? "low" : undefined
         );
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 20000);
+          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 12000);
         });
         let response: Awaited<ReturnType<typeof generateTextReply>>;
         try {
