@@ -173,13 +173,19 @@ function buildModelCatalogMessage(
   includeProgress = false
 ): Record<string, unknown> {
   const fa = language === "fa";
-  const cells: Record<string, unknown>[][] = [[
+  const includeProvider = rows.some((row) => !!row.provider_name);
+  const headers: Record<string, unknown>[] = [];
+  if (includeProvider) {
+    headers.push({ text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" });
+  }
+  headers.push(
     { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ورودی" : "Input", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "خروجی" : "Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "کاربرد" : "Use cases", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "منبع" : "Source", is_header: true, align: "center", valign: "middle" }
-  ]];
+  );
+  const cells: Record<string, unknown>[][] = [headers];
 
   for (const row of rows) {
     const caps = readCapabilities(row.capabilities_json);
@@ -189,13 +195,18 @@ function buildModelCatalogMessage(
       : caps.confidence === "inferred"
         ? (fa ? "تخمینی" : "Inferred")
         : (fa ? "نامشخص" : "Unknown");
-    cells.push([
+    const rowCells: Record<string, unknown>[] = [];
+    if (includeProvider) {
+      rowCells.push({ text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" });
+    }
+    rowCells.push(
       { text: (row.display_name || row.model_id).slice(0, 80) + "\n" + row.model_id.slice(0, 90), align: fa ? "right" : "left", valign: "middle" },
       { text: joinLabels(caps.inputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
       { text: joinLabels(caps.outputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
       { text: uses.length ? uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"), align: fa ? "right" : "left", valign: "middle" },
       { text: confidence, align: "center", valign: "middle" }
-    ]);
+    );
+    cells.push(rowCells);
   }
 
   const blocks: Record<string, unknown>[] = [
