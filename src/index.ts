@@ -452,7 +452,10 @@ async function testDiscoveredModels(
       let status = "failed";
       let errorCode: string | null = null;
       try {
-        const tokenBudget = provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 16;
+        // Gemini Flash/Thinking models may spend tokens on internal reasoning before
+        // emitting visible text; a 16-token smoke test can falsely mark them unavailable.
+        const tokenBudget = provider === "gemini" ? 512 :
+          provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 32;
         const response = await generateTextReply(
           provider,
           baseUrl,
