@@ -2,7 +2,7 @@ import { detectLanguage, languageKeyboard, languageName, tr, type Language } fro
 import type { Env, TelegramMessage, TelegramUpdate, TelegramUser } from "./types";
 import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
-import { checkProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
+import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
@@ -539,6 +539,7 @@ async function verifyKeyAndReport(
   userId: number,
   keyId: string,
   provider: string,
+  baseUrl: string,
   apiKey: string,
   language: Language
 ): Promise<void> {
@@ -551,7 +552,7 @@ async function verifyKeyAndReport(
       buildLiveReport(
         language,
         "done",
-        provider === "custom" ? "skipped" : "running",
+        "running",
         "waiting",
         fa
           ? "کلید رمزنگاری و ذخیره شد. در حال بررسی اتصال به ارائه‌دهنده..."
@@ -567,18 +568,9 @@ async function verifyKeyAndReport(
     return;
   }
 
-  if (provider === "custom") {
-    await updateLiveReport(
-      tg, chatId, progressMessageId, language,
-      "done", "skipped", "skipped",
-      fa
-        ? "آدرس سفارشی ذخیره شد؛ بررسی خودکار آن تا زمان تکمیل محافظت از درخواست‌های خروجی غیرفعال است."
-        : "The custom URL was saved. Automatic checks are disabled until outbound URL security is hardened."
-    );
-    return;
-  }
-
-  const check = await checkProviderAndDiscoverModels(provider, apiKey);
+  const check = provider === "custom"
+    ? await checkCustomProviderAndDiscoverModels(baseUrl, apiKey)
+    : await checkProviderAndDiscoverModels(provider, apiKey);
   if (!check.ok) {
     if (check.issue === "invalid_key") {
       await env.DB.prepare(
@@ -653,7 +645,8 @@ async function verifyKeyAndReport(
       const smokeTest = await testDiscoveredModels(
         env,
         provider,
-        provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta/openai" :
+        provider === "custom" ? baseUrl :
+          provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta/openai" :
           provider === "openai" ? "https://api.openai.com/v1" :
           provider === "anthropic" ? "https://api.anthropic.com/v1" :
           provider === "deepseek" ? "https://api.deepseek.com/v1" :
@@ -1157,10 +1150,11 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
   } else if (data.startsWith("key:test:") && user) {
     const id = data.slice("key:test:".length);
     const savedKey = await env.DB.prepare(
-      "SELECT id, provider_name, api_key_ciphertext, api_key_iv FROM user_api_keys WHERE id=? AND user_id=?"
+      "SELECT id, provider_name, base_url, api_key_ciphertext, api_key_iv FROM user_api_keys WHERE id=? AND user_id=?"
     ).bind(id, user.id).first<{
       id: string;
       provider_name: string;
+      base_url: string;
       api_key_ciphertext: string;
       api_key_iv: string;
     }>();
@@ -1179,7 +1173,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
         env.ENCRYPTION_MASTER_KEY
       );
       ctx.waitUntil(verifyKeyAndReport(
-        env, tg, chatId, user.id, savedKey.id, savedKey.provider_name, apiKey, lang
+        env, tg, chatId, user.id, savedKey.id, savedKey.provider_name, savedKey.base_url, apiKey, lang
       ));
     } catch (error) {
       console.error("Saved API key could not be decrypted:", error instanceof Error ? error.message : "unknown error");
@@ -1359,7 +1353,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
     }
 
     ctx.waitUntil(verifyKeyAndReport(
-      env, tg, message.chat.id, user!.id, keyId, session.provider, apiKey, lang
+      env, tg, message.chat.id, user!.id, keyId, session.provider, session.baseUrl ?? PROVIDERS[session.provider]?.baseUrl ?? "", apiKey, lang
     ));
     return;
   }
