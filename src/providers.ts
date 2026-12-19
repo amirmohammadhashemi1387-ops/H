@@ -99,7 +99,7 @@ export async function checkProviderAndDiscoverModels(
     method: "GET",
     headers,
     redirect: "manual",
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.timeout(10000)
   };
 
   // OpenRouter's model catalogue is public, so authenticate against its key
