@@ -552,8 +552,8 @@ async function testDiscoveredModels(
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
   const remaining = Math.max(0, chatModels.length - batchCompleted);
   await onProgress(language === "fa"
-    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\\nموفق: ${passed} | ناموفق: ${failed}\\n${remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
-    : `Tested: ${completed}/${allChatModels.length}\\nPassed: ${passed} | Failed: ${failed}\\n${remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
+    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed}\n${remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
+    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed}\n${remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
   return {
     tested: completed,
     passed,
