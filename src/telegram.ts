@@ -32,18 +32,18 @@ export class TelegramApi {
     return this.call<{ message_id: number }>("sendMessage", body);
   }
 
-  editMessageText(
-    chatId: number,
-    messageId: number,
-    text: string,
-    parseMode: "HTML" | "MarkdownV2" = "HTML"
-  ) {
+  sendRichMessage(chatId: number, richMessage: Record<string, unknown>) {
+    return this.call<{ message_id: number }>("sendRichMessage", {
+      chat_id: chatId,
+      rich_message: richMessage
+    });
+  }
+
+  editRichMessage(chatId: number, messageId: number, richMessage: Record<string, unknown>) {
     return this.call("editMessageText", {
       chat_id: chatId,
       message_id: messageId,
-      text,
-      parse_mode: parseMode,
-      disable_web_page_preview: true
+      rich_message: richMessage
     });
   }
 
