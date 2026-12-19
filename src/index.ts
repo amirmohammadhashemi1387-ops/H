@@ -466,7 +466,7 @@ async function testDiscoveredModels(
           [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
           "en",
           tokenBudget,
-          60000,
+          30000,
           supportsLowReasoning ? "low" : undefined
         );
         if (!response.text.trim()) throw new Error("empty_response");
