@@ -239,6 +239,7 @@ async function sendModelCatalogPage(
   env: Env,
   tg: TelegramApi,
   chatId: number,
+  messageId: number,
   userId: number,
   language: "fa" | "en",
   page: number
@@ -254,8 +255,9 @@ async function sendModelCatalogPage(
   const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, pageCount - 1));
   const pageRows = result.results.slice(safePage * MODEL_PAGE_SIZE, (safePage + 1) * MODEL_PAGE_SIZE);
-  await tg.sendRichMessage(
+  await tg.editRichMessage(
     chatId,
+    messageId,
     buildModelCatalogMessage(pageRows, language, false, totalCount, safePage),
     getModelKeyboard(pageRows, language === "fa", safePage, totalCount)
   );
@@ -328,12 +330,6 @@ function buildModelCatalogMessage(
       is_compact: true,
       cells
     },
-    {
-      type: "paragraph",
-      text: fa
-        ? "در حال حاضر ربات تصویر را برای مدل‌های دارای قابلیت بینایی ارسال می‌کند. ورودی صوت، ویدئو و فایل‌های غیرتصویری هنوز به مسیر پردازش جداگانه نیاز دارند. قابلیت ابزار و خروجی ساختاریافته، توانایی API مدل را نشان می‌دهد و به معنی فعال بودن ابزار خارجی در ربات نیست."
-        : "The bot currently forwards images to vision-capable models. Audio, video, and non-image files still need dedicated handling. Tool and structured-output entries describe the model API and do not mean external bot tools are configured."
-    }
   ];
   if (includeProgress) {
     blocks.unshift({
@@ -1005,14 +1001,14 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
         ? "هنوز مدلی شناسایی نشده است. ابتدا یک API معتبر از بخش «اتصال ارائه‌دهنده» ثبت کن."
         : "No models have been discovered yet. Add a provider with a valid API key first.");
     } else {
-      await sendModelCatalogPage(env, tg, chatId, user.id, lang, 0);
+      await sendModelCatalogPage(env, tg, chatId, callback.message!.message_id, user.id, lang, 0);
     }
   } else if (data.startsWith("models:page:") && user) {
     const requestedPage = data.slice("models:page:".length);
     if (requestedPage !== "noop") {
       const page = Number(requestedPage);
       if (Number.isSafeInteger(page) && page >= 0) {
-        await sendModelCatalogPage(env, tg, chatId, user.id, lang, page);
+        await sendModelCatalogPage(env, tg, chatId, callback.message!.message_id, user.id, lang, page);
       }
     }
   } else if (data === "help") {
