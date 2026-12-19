@@ -469,7 +469,14 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
     const isVideo = /video generation|text.to.video|veo|sora|kling/i.test(taskText + " " + id);
     const isClassification = /classification|classifier|sentiment|toxicity/i.test(taskText + " " + id);
     const isModeration = /moderation|safety classifier|content safety/i.test(taskText + " " + id);
-    const isText = /text[ -]generation|chat|conversational/i.test(taskText) && !isImage &&
+    // Catalog metadata is incomplete for some instruction-tuned models (for example
+    // Gemma-based chat models). Use task metadata first, then conservative model-family
+    // and instruction/chat suffix signals as a fallback.
+    const chatFamily = /(?:^|[\\/@_-])(gemma|llama|qwen|deepseek|mistral|mixtral|phi|command-r|granite|falcon|aya|sea-lion)(?:[\\/@_-]|$)/i.test(id);
+    const instructionTuned = /(?:^|[-_.])(it|instruct|instruction|chat)(?:$|[-_.])/i.test(id);
+    const explicitlyNonChat = /embedding|embed|rerank|translation|indictrans|nllb|m2m100|seamless|whisper|transcri|speech-to-text|\\basr\\b|text-to-speech|\\btts\\b|flux|stable[ -]diffusion|dall-e|imagen|video-generation|classifier|sentiment|toxicity|moderation/i.test(taskText + " " + id);
+    const isText = (/text[ -]generation|chat|conversational/i.test(taskText) ||
+      ((chatFamily || instructionTuned) && !explicitlyNonChat)) && !isImage &&
       !isEmbedding && !isRerank && !isTranslation && !isTranscription && !isSpeechOutput &&
       !isVideo && !isClassification && !isModeration;
     const inputModalities = isTranscription ? ["audio"] : ["text"];
