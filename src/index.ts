@@ -927,8 +927,8 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
   } else if (data === "language:toggle" && user) {
     await tg.sendMessage(
       chatId,
-      fa ? "زبان موردنظرت را انتخاب کن:" : "Choose your language:",
-      languageKeyboard()
+      tr(lang, "chooseLanguage"),
+      languageKeyboard(lang)
     );
   } else if (data.startsWith("language:set:") && user) {
     const selected = data.slice("language:set:".length) as Language;
