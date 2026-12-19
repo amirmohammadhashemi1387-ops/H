@@ -1,3 +1,4 @@
+import { detectLanguage, languageKeyboard, languageName, tr, type Language } from "./i18n";
 import type { Env, TelegramMessage, TelegramUpdate, TelegramUser } from "./types";
 import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
@@ -20,7 +21,7 @@ function isAdmin(env: Env, telegramId: number): boolean {
 }
 
 function buildLiveReport(
-  language: "fa" | "en",
+  language: Language,
   save: ReportStatus,
   provider: ReportStatus,
   models: ReportStatus,
@@ -241,7 +242,7 @@ async function sendModelCatalogPage(
   chatId: number,
   messageId: number,
   userId: number,
-  language: "fa" | "en",
+  language: Language,
   page: number
 ): Promise<void> {
   const result = await env.DB.prepare(
@@ -265,7 +266,7 @@ async function sendModelCatalogPage(
 
 function buildModelCatalogMessage(
   rows: StoredModelRow[],
-  language: "fa" | "en",
+  language: Language,
   includeProgress = false,
   totalCount = rows.length,
   page = 0
@@ -370,7 +371,7 @@ async function updateLiveReport(
   tg: TelegramApi,
   chatId: number,
   messageId: number,
-  language: "fa" | "en",
+  language: Language,
   save: ReportStatus,
   provider: ReportStatus,
   models: ReportStatus,
@@ -396,7 +397,7 @@ async function verifyKeyAndReport(
   keyId: string,
   provider: string,
   apiKey: string,
-  language: "fa" | "en"
+  language: Language
 ): Promise<void> {
   const fa = language === "fa";
   let progressMessageId: number;
@@ -567,7 +568,7 @@ async function startModelChat(
   chatId: number,
   userId: number,
   modelRowId: number,
-  language: "fa" | "en"
+  language: Language
 ): Promise<void> {
   const fa = language === "fa";
   const model = await env.DB.prepare(
@@ -656,7 +657,7 @@ async function handleActiveChatMessage(
   chatId: number,
   userId: number,
   message: TelegramMessage,
-  language: "fa" | "en"
+  language: Language
 ): Promise<boolean> {
   let textValue = message.text ?? message.caption ?? "";
   const conversation = await env.DB.prepare(
@@ -857,20 +858,29 @@ async function handleActiveChatMessage(
 }
 
 async function ensureUser(env: Env, from: TelegramUser) {
-  const language = from.language_code?.startsWith("en") ? "en" : "fa";
+  const detectedLanguage = detectLanguage(from.language_code);
+  const language = detectedLanguage === "en" ? "en" : "fa";
   const role = isAdmin(env, from.id) ? "admin" : "user";
   await env.DB.prepare(
     "INSERT INTO users (telegram_id, username, first_name, language, role) VALUES (?, ?, ?, ?, ?) " +
     "ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name, " +
     "role=excluded.role, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
   ).bind(String(from.id), from.username ?? null, from.first_name ?? null, language, role).run();
-  return env.DB.prepare("SELECT id, language, role FROM users WHERE telegram_id = ?")
-    .bind(String(from.id)).first<{ id: number; language: "fa" | "en"; role: string }>();
+  const created = await env.DB.prepare("SELECT id FROM users WHERE telegram_id = ?")
+    .bind(String(from.id)).first<{ id: number }>();
+  if (created) {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO user_language_preferences (user_id, language) VALUES (?, ?)"
+    ).bind(created.id, detectedLanguage).run();
+  }
+  return getUser(env, from.id);
 }
 
 async function getUser(env: Env, telegramId: number) {
-  return env.DB.prepare("SELECT id, language, role FROM users WHERE telegram_id = ?")
-    .bind(String(telegramId)).first<{ id: number; language: "fa" | "en"; role: string }>();
+  return env.DB.prepare(
+    "SELECT u.id, COALESCE(p.language, u.language) AS language, u.role " +
+    "FROM users u LEFT JOIN user_language_preferences p ON p.user_id=u.id WHERE u.telegram_id=?"
+  ).bind(String(telegramId)).first<{ id: number; language: Language; role: string }>();
 }
 
 async function replyHome(tg: TelegramApi, env: Env, chatId: number, telegramId: number) {
@@ -915,10 +925,24 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
         : "Send your " + PROVIDERS[provider].label + " API key in this private chat.");
     }
   } else if (data === "language:toggle" && user) {
-    const next = user.language === "fa" ? "en" : "fa";
-    await env.DB.prepare("UPDATE users SET language=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?")
-      .bind(next, user.id).run();
-    await tg.sendMessage(chatId, next === "fa" ? "زبان فارسی فعال شد." : "English enabled.", mainKeyboard(next, user.role === "admin"));
+    await tg.sendMessage(
+      chatId,
+      fa ? "زبان موردنظرت را انتخاب کن:" : "Choose your language:",
+      languageKeyboard()
+    );
+  } else if (data.startsWith("language:set:") && user) {
+    const selected = data.slice("language:set:".length) as Language;
+    const validLanguages: Language[] = ["fa", "en", "ar", "de", "fr", "es", "ru", "tr"];
+    if (!validLanguages.includes(selected)) return;
+    await env.DB.prepare(
+      "INSERT INTO user_language_preferences (user_id, language, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+      "ON CONFLICT(user_id) DO UPDATE SET language=excluded.language, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+    ).bind(user.id, selected).run();
+    await tg.sendMessage(
+      chatId,
+      tr(selected, "changed") + " (" + languageName(selected) + ")",
+      mainKeyboard(selected, user.role === "admin")
+    );
   } else if (data === "keys:list" && user) {
     const result = await env.DB.prepare(
       "SELECT id, provider_name, base_url, status FROM user_api_keys WHERE user_id=? ORDER BY created_at DESC"
