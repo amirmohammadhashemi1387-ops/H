@@ -270,71 +270,33 @@ function buildModelCatalogMessage(
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
-    { text: fa ? "مدل / ارائه‌دهنده" : "Model / Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ورودی / خروجی" : "Input / Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "قابلیت‌ها و محدودیت‌ها" : "Capabilities & limits", is_header: true, align: fa ? "right" : "left", valign: "middle" }
+    { text: fa ? "قابلیت‌ها و محدودیت‌های اصلی" : "Key capabilities & limits", is_header: true, align: fa ? "right" : "left", valign: "middle" }
   ];
   const cells: Record<string, unknown>[][] = [headers];
 
   for (const row of rows) {
     const caps = readCapabilities(row.capabilities_json);
-    const uses = caps.useCases.map((value) => useCaseLabel(value, fa));
-    const features = caps.features.map((value) => featureLabel(value, fa));
-    if (caps.technicalDetails?.length) features.push(...caps.technicalDetails);
-    if (caps.supportedParameters.length) {
-      features.push((fa ? "پارامترها: " : "Parameters: ") + caps.supportedParameters.join(", "));
-    }
-    const limits = [
-      caps.contextWindow ? (fa ? "زمینه: " : "Context: ") + caps.contextWindow.toLocaleString() : "",
-      caps.maxOutputTokens ? (fa ? "حداکثر خروجی: " : "Max output: ") + caps.maxOutputTokens.toLocaleString() : "",
-      caps.maxImagesPerRequest ? (fa ? "تصویر در هر درخواست: " : "Images/request: ") + caps.maxImagesPerRequest : "",
-      caps.maxImageBytes ? (fa ? "حداکثر حجم تصویر: " : "Max image size: ") + Math.round(caps.maxImageBytes / (1024 * 1024)) + " MB" : "",
-      caps.createdAt ? (fa ? "تاریخ ثبت: " : "Created: ") + new Date(caps.createdAt * 1000).toISOString().slice(0, 10) : "",
-      caps.promptPrice || caps.completionPrice
-        ? (fa ? "قیمت ورودی/خروجی: " : "Input/output price: ") + (caps.promptPrice || "—") + " / " + (caps.completionPrice || "—")
-        : "",
-      caps.owner ? (fa ? "سازنده: " : "Owner: ") + caps.owner : ""
-    ].filter(Boolean);
-    const confidence = caps.confidence === "provider"
-      ? (fa ? "رسمی" : "Provider")
-      : caps.confidence === "inferred"
-        ? (fa ? "تخمینی" : "Inferred")
-        : (fa ? "نامشخص" : "Unknown");
-    const isQwenGroq = row.provider_name === "groq" && /qwen3\.8-27b/i.test(row.model_id);
-    const modelDescription = isQwenGroq
-      ? (fa
-        ? "مدل چندوجهی ۲۷ میلیارد پارامتری Qwen از Alibaba با حالت تفکر و دستور."
-        : "Alibaba Qwen multimodal 27B model with thinking and instruct modes.")
-      : caps.description;
-    const description = modelDescription ? "\n" + modelDescription.slice(0, 220) : "";
+    const uses = caps.useCases.slice(0, 3).map((value) => useCaseLabel(value, fa));
     const inputOutput = (fa ? "ورودی: " : "In: ") + joinLabels(caps.inputModalities, fa) +
       "\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
-    const capabilityLines = [
-      uses.length ? (fa ? "کاربرد: " : "Use: ") + uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"),
-      features.length ? (fa ? "ویژگی: " : "Features: ") + features.join("، ") : ""
+    const keyDetails = [
+      uses.length ? (fa ? "کاربرد: " : "Use: ") + uses.join("، ") : "",
+      caps.contextWindow ? (fa ? "زمینه: " : "Context: ") + caps.contextWindow.toLocaleString() : "",
+      caps.maxOutputTokens ? (fa ? "حداکثر خروجی: " : "Max output: ") + caps.maxOutputTokens.toLocaleString() : "",
+      caps.confidence === "provider"
+        ? (fa ? "منبع رسمی" : "Official")
+        : caps.confidence === "inferred"
+          ? (fa ? "تخمینی" : "Estimated")
+          : ""
     ].filter(Boolean);
-    const compactLimits = [
-      caps.contextWindow ? (fa ? "زمینه " : "Ctx ") + caps.contextWindow.toLocaleString() : "",
-      caps.maxOutputTokens ? (fa ? "خروجی " : "Out ") + caps.maxOutputTokens.toLocaleString() : "",
-      caps.maxImagesPerRequest ? (fa ? "تصویر " : "Img ") + caps.maxImagesPerRequest : "",
-      caps.maxImageBytes ? (fa ? "حجم تصویر " : "Img size ") + Math.round(caps.maxImageBytes / (1024 * 1024)) + "MB" : "",
-      caps.promptPrice || caps.completionPrice
-        ? (fa ? "قیمت ورودی/خروجی " : "Price in/out ") + (caps.promptPrice || "—") + "/" + (caps.completionPrice || "—")
-        : "",
-      caps.owner ? (fa ? "سازنده " : "By ") + caps.owner : "",
-      (fa ? "منبع: " : "Source: ") + confidence
-    ].filter(Boolean);
-    const modelCell = [
-      row.provider_name || "—",
-      row.display_name || row.model_id,
-      row.model_id,
-      modelDescription || ""
-    ].filter(Boolean).join("\n");
-    const detailCell = [...capabilityLines, ...compactLimits].join("\n") || "—";
     cells.push([
-      { text: modelCell, align: fa ? "right" : "left", valign: "middle" },
+      { text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" },
+      { text: (row.display_name || row.model_id) + "\n" + row.model_id, align: fa ? "right" : "left", valign: "middle" },
       { text: inputOutput, align: fa ? "right" : "left", valign: "middle" },
-      { text: detailCell, align: fa ? "right" : "left", valign: "middle" }
+      { text: keyDetails.join("\n") || (fa ? "اطلاعات ثبت نشده" : "Not specified"), align: fa ? "right" : "left", valign: "middle" }
     ]);
   }
 
