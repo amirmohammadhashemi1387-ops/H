@@ -61,7 +61,9 @@ export async function generateTextReply(
   apiKey: string,
   modelId: string,
   history: ChatTurn[],
-  language: Language
+  language: Language,
+  maxOutputTokens = 1200,
+  timeoutMs = 45000
 ): Promise<ChatCompletionResult> {
   const systemPrompt = language === "fa"
     ? "دستیار مفید و دقیق باش و فقط به زبان فارسی پاسخ بده. اگر تصویر به پیام ضمیمه شده، آن را بررسی کن و بر اساس محتوای واقعی تصویر پاسخ بده. قابلیت دیدن تصویر به معنی توانایی ساخت یا ارسال تصویر نیست؛ درباره توانایی‌های خود ادعای نادرست نکن. اگر ورودی یا کاری توسط مدل پشتیبانی نمی‌شود، محدودیت را کوتاه و روشن توضیح بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
@@ -80,7 +82,7 @@ export async function generateTextReply(
     };
     body = {
       model: modelId,
-      max_tokens: 1200,
+      max_tokens: maxOutputTokens,
       system: systemPrompt,
       messages: history.map((turn) => ({
         role: turn.role,
@@ -149,10 +151,10 @@ export async function generateTextReply(
       model: modelId,
       messages,
       ...(supportsGroqReasoning
-        ? { max_completion_tokens: 16384 }
+        ? { max_completion_tokens: Math.max(maxOutputTokens, 256) }
         : usesNewTokenLimit
-          ? { max_completion_tokens: 1200 }
-          : { max_tokens: 1200 }),
+          ? { max_completion_tokens: maxOutputTokens }
+          : { max_tokens: maxOutputTokens }),
       ...(supportsGroqReasoning ? { reasoning_effort: "medium", reasoning_format: "hidden" } : {}),
       ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
     };
@@ -165,7 +167,7 @@ export async function generateTextReply(
       headers,
       body: JSON.stringify(body),
       redirect: "manual",
-      signal: AbortSignal.timeout(45000)
+      signal: AbortSignal.timeout(timeoutMs)
     });
   } catch {
     throw new Error("The provider could not be reached. Please try again.");
