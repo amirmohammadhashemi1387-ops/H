@@ -301,7 +301,11 @@ function buildModelCatalogMessage(
     ].filter(Boolean);
     cells.push([
       { text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" },
-      { text: (row.display_name || row.model_id) + "\n" + row.model_id, align: fa ? "right" : "left", valign: "middle" },
+      { text: (row.display_name || row.model_id) + "\n" + row.model_id + "\n" +
+        (row.status === "available" ? (fa ? "🟢 تست پاسخ: موفق" : "🟢 Reply test: passed") :
+          row.status === "unavailable" ? (fa ? "🔴 تست پاسخ: ناموفق" : "🔴 Reply test: failed") :
+          row.status === "not_chat" ? (fa ? "⚪ غیرچتی" : "⚪ Non-chat") :
+          (fa ? "🟡 تست‌نشده" : "🟡 Not tested")), align: fa ? "right" : "left", valign: "middle" },
       { text: inputOutput, align: fa ? "right" : "left", valign: "middle" },
       { text: keyDetails.join("\n") || (fa ? "اطلاعات ثبت نشده" : "Not specified"), align: fa ? "right" : "left", valign: "middle" }
     ]);
@@ -314,6 +318,16 @@ function buildModelCatalogMessage(
       text: (fa ? "تعداد مدل‌ها: " : "Total models: ") + String(totalCount) +
         " · " + (fa ? "صفحه " : "Page ") + (page + 1) + "/" + Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE)) +
         " · " + (fa ? "نمایش " : "Showing ") + String(rows.length)
+    },
+    {
+      type: "paragraph",
+      text: (fa ? "آزمون پاسخ واقعی: " : "Live response test: ") +
+        String(rows.filter((row) => row.status === "available").length) +
+        (fa ? " موفق، " : " passed, ") +
+        String(rows.filter((row) => row.status === "unavailable").length) +
+        (fa ? " ناموفق، " : " failed, ") +
+        String(rows.filter((row) => row.status === "not_chat").length) +
+        (fa ? " مدل غیرچتی" : " non-chat models")
     },
     {
       type: "paragraph",
@@ -391,6 +405,97 @@ async function updateLiveReport(
   } catch (error) {
     console.error("Live report update failed:", error instanceof Error ? error.message : "unknown error");
   }
+}
+
+interface ModelSmokeTestRow {
+  id: number;
+  model_id: string;
+  capabilities_json: string | null;
+}
+
+interface ModelSmokeTestSummary {
+  tested: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+}
+
+async function testDiscoveredModels(
+  env: Env,
+  provider: string,
+  baseUrl: string,
+  apiKey: string,
+  keyId: string
+): Promise<ModelSmokeTestSummary> {
+  const result = await env.DB.prepare(
+    "SELECT m.id, m.model_id, c.capabilities_json FROM models m " +
+    "LEFT JOIN model_capabilities c ON c.model_id=m.id WHERE m.provider_key_id=?"
+  ).bind(keyId).all<ModelSmokeTestRow>();
+
+  const chatModels = result.results.filter((model) => readCapabilities(model.capabilities_json).canChat);
+  const nonChatModels = result.results.filter((model) => !readCapabilities(model.capabilities_json).canChat);
+
+  if (nonChatModels.length) {
+    await env.DB.batch(nonChatModels.map((model) => env.DB.prepare(
+      "UPDATE models SET status='not_chat' WHERE id=?"
+    ).bind(model.id)));
+  }
+
+  let nextIndex = 0;
+  let passed = 0;
+  let failed = 0;
+  const worker = async (): Promise<void> => {
+    while (nextIndex < chatModels.length) {
+      const model = chatModels[nextIndex++];
+      if (!model) continue;
+      const startedAt = Date.now();
+      let status = "failed";
+      let errorCode: string | null = null;
+      try {
+        const tokenBudget = provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 16;
+        const response = await generateTextReply(
+          provider,
+          baseUrl,
+          apiKey,
+          model.model_id,
+          [{ role: "user", content: "Reply with exactly: OK" }],
+          "en",
+          tokenBudget,
+          15000
+        );
+        if (!response.text.trim()) throw new Error("empty_response");
+        status = "passed";
+        passed++;
+      } catch (error) {
+        failed++;
+        const message = error instanceof Error ? error.message : "unknown_error";
+        errorCode = /HTTP 401|HTTP 403/i.test(message) ? "auth_error"
+          : /HTTP 404/i.test(message) ? "model_not_found"
+          : /HTTP 429|rate.?limit/i.test(message) ? "rate_limited"
+          : /timed out|timeout|could not be reached/i.test(message) ? "timeout_or_network"
+          : /no text|empty_response/i.test(message) ? "empty_response"
+          : "request_failed";
+      }
+
+      const latency = Math.max(0, Date.now() - startedAt);
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE models SET status=? WHERE id=?"
+        ).bind(status === "passed" ? "available" : "unavailable", model.id),
+        env.DB.prepare(
+          "INSERT INTO model_tests (model_id, status, latency_ms, error_code) VALUES (?, ?, ?, ?)"
+        ).bind(model.id, status, latency, errorCode)
+      ]);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
+  return {
+    tested: chatModels.length,
+    passed,
+    failed,
+    skipped: nonChatModels.length
+  };
 }
 
 async function verifyKeyAndReport(
@@ -510,6 +615,26 @@ async function verifyKeyAndReport(
         )];
       });
       if (capabilityStatements.length) await env.DB.batch(capabilityStatements);
+
+      const smokeTest = await testDiscoveredModels(
+        env,
+        provider,
+        provider === "gemini" ? "https://generativelanguage.googleapis.com/v1beta/openai" :
+          provider === "openai" ? "https://api.openai.com/v1" :
+          provider === "anthropic" ? "https://api.anthropic.com/v1" :
+          provider === "deepseek" ? "https://api.deepseek.com/v1" :
+          provider === "openrouter" ? "https://openrouter.ai/api/v1" :
+          "https://api.groq.com/openai/v1",
+        apiKey,
+        keyId
+      );
+      console.log("Model smoke tests:", {
+        provider,
+        tested: smokeTest.tested,
+        passed: smokeTest.passed,
+        failed: smokeTest.failed,
+        skipped: smokeTest.skipped
+      });
     } else {
       await env.DB.prepare(
         "DELETE FROM models WHERE provider_key_id=?"
