@@ -59,7 +59,7 @@ function endpointFor(provider: string): { url: string; headers: Record<string, s
     case "anthropic":
       return {
         url: "https://api.anthropic.com/v1/models",
-        headers: { "anthropic-version": "2026-10-21" }
+        headers: { "anthropic-version": "2023-06-01" }
       };
     case "gemini":
       return {
