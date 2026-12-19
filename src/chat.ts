@@ -1,3 +1,4 @@
+import { validateBaseUrl } from "./security";
 import { languageName, type Language } from "./i18n";
 export interface ChatAttachment {
   mimeType: string;
@@ -103,12 +104,14 @@ export async function generateTextReply(
       }))
     };
   } else {
-    // All non-custom providers use their fixed, first-party or documented
-    // OpenAI-compatible base URL recorded at the time the API key was added.
-    if (!["openai", "gemini", "deepseek", "openrouter", "groq"].includes(provider)) {
+    // Built-in providers use fixed endpoints. Custom providers must pass the same
+    // public-HTTPS URL validation used when their Base URL is registered.
+    if (!["openai", "gemini", "deepseek", "openrouter", "groq", "custom"].includes(provider)) {
       throw new Error("Chat is not enabled for this provider.");
     }
-    const normalizedBase = baseUrl.replace(/\/+$/, "");
+    const normalizedBase = provider === "custom"
+      ? validateBaseUrl(baseUrl)
+      : baseUrl.replace(/\\/+$/, "");
     const allowedBases: Record<string, string[]> = {
       openai: ["https://api.openai.com/v1"],
       gemini: ["https://generativelanguage.googleapis.com/v1beta/openai"],
@@ -116,7 +119,7 @@ export async function generateTextReply(
       openrouter: ["https://openrouter.ai/api/v1"],
       groq: ["https://api.groq.com/openai/v1"]
     };
-    if (!allowedBases[provider]?.includes(normalizedBase)) {
+    if (provider !== "custom" && !allowedBases[provider]?.includes(normalizedBase)) {
       throw new Error("The configured provider URL does not match the supported endpoint.");
     }
     url = provider === "deepseek"
