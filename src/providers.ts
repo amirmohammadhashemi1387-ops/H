@@ -317,6 +317,67 @@ function endpointFor(provider: string): { url: string; headers: Record<string, s
  * Checks credentials and discovers model capabilities using fixed, official provider hosts.
  * Custom URLs are intentionally excluded until a hardened outbound-URL policy exists.
  */
+export async function checkCustomProviderAndDiscoverModels(
+  baseUrl: string,
+  apiKey: string
+): Promise<ProviderCheckResult> {
+  const normalizedBase = baseUrl.replace(/\\/+$/, "");
+  const requestOptions: RequestInit = {
+    method: "GET",
+    headers: {
+      accept: "application/json",
+      authorization: "Bearer " + apiKey
+    },
+    redirect: "manual",
+    signal: AbortSignal.timeout(10000)
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(normalizedBase + "/models", requestOptions);
+  } catch {
+    return { ok: false, issue: "provider_error" };
+  }
+
+  if (response.status === 401 || response.status === 403) {
+    return { ok: false, issue: "invalid_key", httpStatus: response.status };
+  }
+  if (response.status === 429) {
+    return { ok: false, issue: "rate_limited", httpStatus: response.status };
+  }
+  if (!response.ok) {
+    return { ok: false, issue: "provider_error", httpStatus: response.status };
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return { ok: false, issue: "invalid_response", httpStatus: response.status };
+  }
+
+  const root = getObject(payload);
+  if (!Array.isArray(root?.data)) {
+    return { ok: false, issue: "invalid_response", httpStatus: response.status };
+  }
+
+  const models = normalizeModels(payload, "openai").map((model) => {
+    const name = (model.id + " " + model.displayName).toLowerCase();
+    const specialTask = /embed|embedding|rerank|re-rank|moderation|classifier/.test(name);
+    if (!specialTask && !model.capabilities.canChat) {
+      model.capabilities = {
+        ...model.capabilities,
+        inputModalities: ["text"],
+        outputModalities: ["text"],
+        canChat: true,
+        confidence: "unknown"
+      };
+    }
+    return model;
+  });
+  return { ok: true, models };
+}
+
 export async function checkProviderAndDiscoverModels(
   provider: string,
   apiKey: string
