@@ -1026,7 +1026,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       "SELECT id, provider_name, base_url, status FROM user_api_keys WHERE user_id=? ORDER BY created_at DESC"
     ).bind(user.id).all<{ id: string; provider_name: string; base_url: string; status: string }>();
     const rows = remaining.results.map((item) =>
-      item.provider_name + " — " + item.status + "\\n" + item.base_url
+      item.provider_name + " — " + item.status + "\n" + item.base_url
     );
     const keyboard = remaining.results.map((item) => ([
       { text: "🧪 " + item.provider_name, callback_data: "key:test:" + item.id },
@@ -1034,7 +1034,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
     ]));
     keyboard.push([{ text: tr(lang, "back"), callback_data: "home" }]);
     await tg.editMessageText(chatId, messageId,
-      (fa ? "API حذف شد.\\n\\n" : "API deleted.\\n\\n") + (rows.join("\\n\\n") || (fa ? "API دیگری ذخیره نشده است." : "No other APIs are saved.")),
+      (fa ? "API حذف شد.\n\n" : "API deleted.\n\n") + (rows.join("\n\n") || (fa ? "API دیگری ذخیره نشده است." : "No other APIs are saved.")),
       { inline_keyboard: keyboard }
     );
   } else if (data === "admin:panel") {
