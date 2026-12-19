@@ -883,10 +883,18 @@ async function getUser(env: Env, telegramId: number) {
   ).bind(String(telegramId)).first<{ id: number; language: Language; role: string }>();
 }
 
-async function replyHome(tg: TelegramApi, env: Env, chatId: number, telegramId: number) {
+async function replyHome(
+  tg: TelegramApi, env: Env, chatId: number, telegramId: number, messageId?: number
+) {
   const user = await getUser(env, telegramId);
   const lang = user?.language ?? "fa";
-  await tg.sendMessage(chatId, tr(lang, "choose"), mainKeyboard(lang, user?.role === "admin"));
+  const text = tr(lang, "choose");
+  const keyboard = mainKeyboard(lang, user?.role === "admin");
+  if (messageId !== undefined) {
+    await tg.editMessageText(chatId, messageId, text, keyboard);
+  } else {
+    await tg.sendMessage(chatId, text, keyboard);
+  }
 }
 
 async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi): Promise<void> {
@@ -896,15 +904,18 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
   const chatId = callback.message?.chat.id;
   if (!chatId) return;
 
+  const messageId = callback.message?.message_id;
+  if (messageId === undefined) return;
   const data = callback.data ?? "";
   const user = await getUser(env, callback.from.id);
   const lang = user?.language ?? "fa";
   const fa = lang === "fa";
 
   if (data === "home") {
-    await replyHome(tg, env, chatId, callback.from.id);
+    await env.DB.prepare("DELETE FROM user_sessions WHERE telegram_id=?").bind(String(callback.from.id)).run();
+    await replyHome(tg, env, chatId, callback.from.id, messageId);
   } else if (data === "provider:add") {
-    await tg.sendMessage(chatId, tr(lang, "provider"), providerKeyboard(lang));
+    await tg.editMessageText(chatId, messageId, tr(lang, "provider"), providerKeyboard(lang));
   } else if (data.startsWith("provider:")) {
     const provider = data.split(":")[1] ?? "";
     if (provider === "custom") {
@@ -912,21 +923,26 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
         "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_base_url', 'custom', NULL) " +
         "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_base_url', provider='custom', base_url=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
       ).bind(String(callback.from.id)).run();
-      await tg.sendMessage(chatId, fa
+      await tg.editMessageText(chatId, messageId, fa
         ? "Base URL را با https:// ارسال کن. آدرس‌های داخلی و localhost پذیرفته نمی‌شوند."
-        : "Send the HTTPS Base URL. Local and private network hosts are blocked.");
+        : "Send the HTTPS Base URL. Local and private network hosts are blocked.", {
+          inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+        });
     } else if (PROVIDERS[provider]) {
       await env.DB.prepare(
         "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_key', ?, ?) " +
         "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_key', provider=excluded.provider, base_url=excluded.base_url, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
       ).bind(String(callback.from.id), provider, PROVIDERS[provider].baseUrl).run();
-      await tg.sendMessage(chatId, fa
+      await tg.editMessageText(chatId, messageId, fa
         ? "API Key مربوط به " + PROVIDERS[provider].label + " را در همین گفت‌وگوی خصوصی بفرست."
-        : "Send your " + PROVIDERS[provider].label + " API key in this private chat.");
+        : "Send your " + PROVIDERS[provider].label + " API key in this private chat.", {
+          inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+        });
     }
   } else if (data === "language:toggle" && user) {
-    await tg.sendMessage(
+    await tg.editMessageText(
       chatId,
+      messageId,
       tr(lang, "chooseLanguage"),
       languageKeyboard(lang)
     );
@@ -938,31 +954,34 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       "INSERT INTO user_language_preferences (user_id, language, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
       "ON CONFLICT(user_id) DO UPDATE SET language=excluded.language, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
     ).bind(user.id, selected).run();
-    await tg.sendMessage(
+    await tg.editMessageText(
       chatId,
-      tr(selected, "changed") + " (" + languageName(selected) + ")",
+      messageId,
+      tr(selected, "changed") + "\n" + tr(selected, "choose"),
       mainKeyboard(selected, user.role === "admin")
     );
   } else if (data === "keys:list" && user) {
     const result = await env.DB.prepare(
       "SELECT id, provider_name, base_url, status FROM user_api_keys WHERE user_id=? ORDER BY created_at DESC"
     ).bind(user.id).all<{ id: string; provider_name: string; base_url: string; status: string }>();
-    if (!result.results.length) {
-      await tg.sendMessage(chatId, fa ? "هنوز API ثبت نکرده‌ای." : "You have not saved an API key yet.");
-    } else {
-      for (const item of result.results) {
-        const statusLabel = item.status === "saved"
-          ? (fa ? "ذخیره‌شده" : "Saved")
-          : item.status === "invalid"
-            ? (fa ? "کلید نامعتبر" : "Invalid key")
-            : item.status;
-        const label = item.provider_name + " — " + statusLabel + "\n" + item.base_url;
-        await tg.sendMessage(chatId, label, { inline_keyboard: [[
-          { text: fa ? "🧪 تست مجدد" : "🧪 Test again", callback_data: "key:test:" + item.id },
-          { text: fa ? "حذف این API" : "Delete this API", callback_data: "key:delete:" + item.id }
-        ]] });
-      }
-    }
+    const rows = result.results.map((item) => {
+      const statusLabel = item.status === "saved"
+        ? (fa ? "ذخیره‌شده" : "Saved")
+        : item.status === "invalid"
+          ? (fa ? "کلید نامعتبر" : "Invalid key")
+          : item.status;
+      return item.provider_name + " — " + statusLabel + "\n" + item.base_url;
+    });
+    const keyboard = result.results.map((item) => ([
+      { text: "🧪 " + item.provider_name, callback_data: "key:test:" + item.id },
+      { text: fa ? "حذف" : "Delete", callback_data: "key:delete:" + item.id }
+    ]));
+    keyboard.push([{ text: tr(lang, "back"), callback_data: "home" }]);
+    await tg.editMessageText(
+      chatId, messageId,
+      rows.length ? rows.join("\n\n") : (fa ? "هنوز API ثبت نکرده‌ای." : "You have not saved an API key yet."),
+      { inline_keyboard: keyboard }
+    );
   } else if (data.startsWith("key:test:") && user) {
     const id = data.slice("key:test:".length);
     const savedKey = await env.DB.prepare(
@@ -975,7 +994,9 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
     }>();
 
     if (!savedKey) {
-      await tg.sendMessage(chatId, fa ? "این API پیدا نشد یا قبلاً حذف شده است." : "This API key was not found or was already deleted.");
+      await tg.editMessageText(chatId, messageId, fa ? "این API پیدا نشد یا قبلاً حذف شده است." : "This API key was not found or was already deleted.", {
+        inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "keys:list" }]]
+      });
       return;
     }
 
@@ -997,12 +1018,28 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
   } else if (data.startsWith("key:delete:") && user) {
     const id = data.slice("key:delete:".length);
     await env.DB.prepare("DELETE FROM user_api_keys WHERE id=? AND user_id=?").bind(id, user.id).run();
-    await tg.sendMessage(chatId, fa ? "در صورت تعلق API به حساب تو، حذف شد." : "The API key was deleted if it belonged to your account.");
+    const remaining = await env.DB.prepare(
+      "SELECT id, provider_name, base_url, status FROM user_api_keys WHERE user_id=? ORDER BY created_at DESC"
+    ).bind(user.id).all<{ id: string; provider_name: string; base_url: string; status: string }>();
+    const rows = remaining.results.map((item) =>
+      item.provider_name + " — " + item.status + "\\n" + item.base_url
+    );
+    const keyboard = remaining.results.map((item) => ([
+      { text: "🧪 " + item.provider_name, callback_data: "key:test:" + item.id },
+      { text: fa ? "حذف" : "Delete", callback_data: "key:delete:" + item.id }
+    ]));
+    keyboard.push([{ text: tr(lang, "back"), callback_data: "home" }]);
+    await tg.editMessageText(chatId, messageId,
+      (fa ? "API حذف شد.\\n\\n" : "API deleted.\\n\\n") + (rows.join("\\n\\n") || (fa ? "API دیگری ذخیره نشده است." : "No other APIs are saved.")),
+      { inline_keyboard: keyboard }
+    );
   } else if (data === "admin:panel") {
     if (!isAdmin(env, callback.from.id)) return;
-    await tg.sendMessage(chatId, fa
+    await tg.editMessageText(chatId, messageId, fa
       ? "پنل مدیریت فعال است. ابزارهای آمار و مدیریت کاربران در مرحله بعد اضافه می‌شوند."
-      : "Admin access confirmed. User and usage management tools will be added in a later phase.");
+      : "Admin access confirmed. User and usage management tools will be added in a later phase.", {
+        inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+      });
   } else if (data.startsWith("model:chat:") && user) {
     const modelRowId = Number(data.slice("model:chat:".length));
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) {
@@ -1021,24 +1058,28 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       "SELECT COUNT(*) AS count FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id WHERE k.user_id=?"
     ).bind(user.id).first<{ count: number }>();
     if (!result?.count) {
-      await tg.sendMessage(chatId, fa
+      await tg.editMessageText(chatId, messageId, fa
         ? "هنوز مدلی شناسایی نشده است. ابتدا یک API معتبر از بخش «اتصال ارائه‌دهنده» ثبت کن."
-        : "No models have been discovered yet. Add a provider with a valid API key first.");
+        : "No models have been discovered yet. Add a provider with a valid API key first.", {
+          inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+        });
     } else {
-      await sendModelCatalogPage(env, tg, chatId, callback.message!.message_id, user.id, lang, 0);
+      await sendModelCatalogPage(env, tg, chatId, messageId, user.id, lang, 0);
     }
   } else if (data.startsWith("models:page:") && user) {
     const requestedPage = data.slice("models:page:".length);
     if (requestedPage !== "noop") {
       const page = Number(requestedPage);
       if (Number.isSafeInteger(page) && page >= 0) {
-        await sendModelCatalogPage(env, tg, chatId, callback.message!.message_id, user.id, lang, page);
+        await sendModelCatalogPage(env, tg, chatId, messageId, user.id, lang, page);
       }
     }
   } else if (data === "help") {
-    await tg.sendMessage(chatId, "API getaway\n" + (fa
+    await tg.editMessageText(chatId, messageId, "API getaway\n" + (fa
       ? "برای شروع، ابتدا یک ارائه‌دهنده را متصل کن. کلید API فقط در گفت‌وگوی خصوصی ارسال شود."
-      : "Connect a provider to begin. Send API keys only in a private chat."));
+      : "Connect a provider to begin. Send API keys only in a private chat."), {
+        inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+      });
   }
 }
 
