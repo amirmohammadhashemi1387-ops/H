@@ -51,7 +51,7 @@ function endpointFor(provider: string): { url: string; headers: Record<string, s
     case "openai":
       return { url: "https://api.openai.com/v1/models", headers: {} };
     case "deepseek":
-      return { url: "https://api.deepseek.com/v1/models", headers: {} };
+      return { url: "https://api.deepseek.com/models", headers: {} };
     case "openrouter":
       return { url: "https://openrouter.ai/api/v1/models", headers: {} };
     case "groq":
@@ -59,7 +59,7 @@ function endpointFor(provider: string): { url: string; headers: Record<string, s
     case "anthropic":
       return {
         url: "https://api.anthropic.com/v1/models",
-        headers: { "anthropic-version": "2023-06-01" }
+        headers: { "anthropic-version": "2026-10-21" }
       };
     case "gemini":
       return {
