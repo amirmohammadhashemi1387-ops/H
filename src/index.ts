@@ -205,7 +205,8 @@ function getModelKeyboard(
   rows: StoredModelRow[],
   fa: boolean,
   page = 0,
-  totalCount = rows.length
+  totalCount = rows.length,
+  providerKeyId?: string
 ): Record<string, unknown> | undefined {
   const inlineKeyboard: Record<string, unknown>[][] = rows
     .filter((row) => {
@@ -219,10 +220,13 @@ function getModelKeyboard(
       style: "primary"
     }]);
   const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
+  const pageCallbackPrefix = providerKeyId
+    ? "models:keypage:" + providerKeyId + ":"
+    : "models:page:";
   const navigation: Record<string, unknown>[] = [];
   if (page > 0) navigation.push({
     text: fa ? "⬅️ قبلی" : "⬅️ Previous",
-    callback_data: "models:page:" + String(page - 1)
+    callback_data: pageCallbackPrefix + String(page - 1)
   });
   navigation.push({
     text: (fa ? "صفحه " : "Page ") + (page + 1) + "/" + pageCount,
@@ -230,7 +234,7 @@ function getModelKeyboard(
   });
   if (page + 1 < pageCount) navigation.push({
     text: fa ? "بعدی ➡️" : "Next ➡️",
-    callback_data: "models:page:" + String(page + 1)
+    callback_data: pageCallbackPrefix + String(page + 1)
   });
   inlineKeyboard.push(navigation);
   inlineKeyboard.push([{
@@ -247,25 +251,44 @@ async function sendModelCatalogPage(
   messageId: number,
   userId: number,
   language: Language,
-  page: number
+  page: number,
+  providerKeyId?: string
 ): Promise<void> {
-  const result = await env.DB.prepare(
-    "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
-    "k.status AS key_status, c.capabilities_json, c.confidence " +
-    "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
-    "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-    "WHERE k.user_id=? AND m.status='available' " +
-    "ORDER BY k.created_at DESC, m.model_id"
-  ).bind(userId).all<StoredModelRow>();
+  const result = providerKeyId
+    ? await env.DB.prepare(
+      "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
+      "k.status AS key_status, c.capabilities_json, c.confidence " +
+      "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+      "WHERE k.user_id=? AND m.provider_key_id=? " +
+      "ORDER BY CASE WHEN m.status='available' THEN 0 WHEN m.status='unavailable' THEN 1 ELSE 2 END, m.model_id"
+    ).bind(userId, providerKeyId).all<StoredModelRow>()
+    : await env.DB.prepare(
+      "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
+      "k.status AS key_status, c.capabilities_json, c.confidence " +
+      "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+      "WHERE k.user_id=? AND m.status='available' " +
+      "ORDER BY k.created_at DESC, m.model_id"
+    ).bind(userId).all<StoredModelRow>();
   const totalCount = result.results.length;
   const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, pageCount - 1));
   const pageRows = result.results.slice(safePage * MODEL_PAGE_SIZE, (safePage + 1) * MODEL_PAGE_SIZE);
+  const apiChatRows = providerKeyId
+    ? result.results.filter((row) => readCapabilities(row.capabilities_json).canChat)
+    : [];
+  const testSummary = providerKeyId ? {
+    passed: apiChatRows.filter((row) => row.status === "available").length,
+    totalChat: apiChatRows.length,
+    failed: apiChatRows.filter((row) => row.status === "unavailable").length,
+    nonChat: result.results.length - apiChatRows.length
+  } : undefined;
   await tg.editRichMessage(
     chatId,
     messageId,
-    buildModelCatalogMessage(pageRows, language, false, totalCount, safePage),
-    getModelKeyboard(pageRows, language === "fa", safePage, totalCount)
+    buildModelCatalogMessage(pageRows, language, false, totalCount, safePage, testSummary),
+    getModelKeyboard(pageRows, language === "fa", safePage, totalCount, providerKeyId)
   );
 }
 
@@ -615,11 +638,12 @@ async function finalizeModelCatalog(
       failed: chatModels.filter((row) => row.status === "unavailable").length,
       nonChat: modelRows.results.length - chatModels.length
     };
+    const firstPageRows = modelRows.results.slice(0, MODEL_PAGE_SIZE);
     await tg.editRichMessage(
       chatId,
       progressMessageId,
-      buildModelCatalogMessage(modelRows.results, language, true, modelRows.results.length, 0, testSummary),
-      getModelKeyboard(modelRows.results, fa)
+      buildModelCatalogMessage(firstPageRows, language, true, modelRows.results.length, 0, testSummary),
+      getModelKeyboard(firstPageRows, fa, 0, modelRows.results.length, keyId)
     );
   } else {
     await updateLiveReport(
@@ -1354,6 +1378,13 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
         });
     } else {
       await sendModelCatalogPage(env, tg, chatId, messageId, user.id, lang, 0);
+    }
+  } else if (data.startsWith("models:keypage:") && user) {
+    const [, , providerKeyId, requestedPage] = data.split(":");
+    const page = Number(requestedPage);
+    if (providerKeyId && /^[a-zA-Z0-9-]{1,64}$/.test(providerKeyId) &&
+        Number.isSafeInteger(page) && page >= 0) {
+      await sendModelCatalogPage(env, tg, chatId, messageId, user.id, lang, page, providerKeyId);
     }
   } else if (data.startsWith("models:page:") && user) {
     const requestedPage = data.slice("models:page:".length);
