@@ -2,8 +2,10 @@ import type { TelegramApiResult } from "./types";
 
 export class TelegramApi {
   private readonly base: string;
+  private readonly token: string;
 
   constructor(token: string) {
+    this.token = token;
     this.base = "https://api.telegram.org/bot" + token;
   }
 
@@ -18,6 +20,36 @@ export class TelegramApi {
       throw new Error("Telegram API error: " + (data.description ?? response.statusText));
     }
     return data.result as T;
+  }
+
+  async downloadFileAsBase64(
+    fileId: string,
+    maximumBytes = 19 * 1024 * 1024
+  ): Promise<{ dataBase64: string; size: number }> {
+    const file = await this.call<{ file_path?: string; file_size?: number }>("getFile", { file_id: fileId });
+    if (!file.file_path) throw new Error("Telegram did not return a file path.");
+    if (typeof file.file_size === "number" && file.file_size > maximumBytes) {
+      throw new Error("The image is larger than the supported upload limit.");
+    }
+
+    const response = await fetch("https://api.telegram.org/file/bot" + this.token + "/" + file.file_path, {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(20000)
+    });
+    if (!response.ok) throw new Error("Could not download the image from Telegram.");
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength > maximumBytes) {
+      throw new Error("The image is larger than the supported upload limit.");
+    }
+
+    const bytes = new Uint8Array(buffer);
+    const chunks: string[] = [];
+    const chunkSize = 0x8000;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+      chunks.push(String.fromCharCode(...bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length))));
+    }
+    return { dataBase64: btoa(chunks.join("")), size: bytes.byteLength };
   }
 
   sendMessage(
