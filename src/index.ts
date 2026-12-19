@@ -198,7 +198,14 @@ function featureLabel(value: string, fa: boolean): string {
   return labels[value]?.[fa ? 0 : 1] ?? value;
 }
 
-function getModelKeyboard(rows: StoredModelRow[], fa: boolean): Record<string, unknown> | undefined {
+const MODEL_PAGE_SIZE = 8;
+
+function getModelKeyboard(
+  rows: StoredModelRow[],
+  fa: boolean,
+  page = 0,
+  totalCount = rows.length
+): Record<string, unknown> | undefined {
   const inlineKeyboard = rows
     .filter((row) => {
       const caps = readCapabilities(row.capabilities_json);
@@ -210,13 +217,56 @@ function getModelKeyboard(rows: StoredModelRow[], fa: boolean): Record<string, u
       callback_data: "model:chat:" + String(row.id),
       style: "primary"
     }]);
-  return inlineKeyboard.length ? { inline_keyboard: inlineKeyboard } : undefined;
+  const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
+  const navigation: Record<string, unknown>[] = [];
+  if (page > 0) navigation.push({
+    text: fa ? "⬅️ قبلی" : "⬅️ Previous",
+    callback_data: "models:page:" + String(page - 1)
+  });
+  navigation.push({
+    text: (fa ? "صفحه " : "Page ") + (page + 1) + "/" + pageCount,
+    callback_data: "models:page:noop"
+  });
+  if (page + 1 < pageCount) navigation.push({
+    text: fa ? "بعدی ➡️" : "Next ➡️",
+    callback_data: "models:page:" + String(page + 1)
+  });
+  inlineKeyboard.push(navigation);
+  return { inline_keyboard: inlineKeyboard };
+}
+
+async function sendModelCatalogPage(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  userId: number,
+  language: "fa" | "en",
+  page: number
+): Promise<void> {
+  const result = await env.DB.prepare(
+    "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
+    "k.status AS key_status, c.capabilities_json, c.confidence " +
+    "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+    "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+    "WHERE k.user_id=? ORDER BY k.created_at DESC, m.model_id"
+  ).bind(userId).all<StoredModelRow>();
+  const totalCount = result.results.length;
+  const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
+  const safePage = Math.max(0, Math.min(page, pageCount - 1));
+  const pageRows = result.results.slice(safePage * MODEL_PAGE_SIZE, (safePage + 1) * MODEL_PAGE_SIZE);
+  await tg.sendRichMessage(
+    chatId,
+    buildModelCatalogMessage(pageRows, language, false, totalCount, safePage),
+    getModelKeyboard(pageRows, language === "fa", safePage, totalCount)
+  );
 }
 
 function buildModelCatalogMessage(
   rows: StoredModelRow[],
   language: "fa" | "en",
-  includeProgress = false
+  includeProgress = false,
+  totalCount = rows.length,
+  page = 0
 ): Record<string, unknown> {
   const fa = language === "fa";
   const includeProvider = rows.some((row) => !!row.provider_name);
@@ -299,7 +349,9 @@ function buildModelCatalogMessage(
     { type: "heading", size: 2, text: fa ? "مدل‌های شناسایی‌شده" : "Discovered models" },
     {
       type: "paragraph",
-      text: (fa ? "تعداد مدل‌های شناسایی‌شده: " : "Models discovered: ") + String(rows.length)
+      text: (fa ? "تعداد مدل‌ها: " : "Total models: ") + String(totalCount) +
+        " · " + (fa ? "صفحه " : "Page ") + (page + 1) + "/" + Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE)) +
+        " · " + (fa ? "نمایش " : "Showing ") + String(rows.length)
     },
     {
       type: "paragraph",
@@ -307,7 +359,7 @@ function buildModelCatalogMessage(
         ? "مشخصات و قابلیت‌ها تا جایی که از API یا مستندات رسمی ارائه‌دهنده قابل دریافت باشند نمایش داده می‌شوند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
         : "Capabilities are shown from provider metadata and official model data where available; inferred details are labeled."
     },
-    ...(rows.length >= 150 ? [{
+    ...(totalCount >= 150 ? [{
       type: "paragraph",
       text: fa
         ? "این فهرست به سقف فعلی ۱۵۰ مدل رسیده است؛ ممکن است مدل‌های بیشتری در کاتالوگ ارائه‌دهنده وجود داشته باشند."
@@ -991,22 +1043,22 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
     await tg.sendMessage(chatId, fa ? "گفتگو پایان یافت." : "Chat ended.");
   } else if ((data === "models:list" || data === "chat:start") && user) {
     const result = await env.DB.prepare(
-      "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
-      "k.status AS key_status, c.capabilities_json, c.confidence " +
-      "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
-      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-      "WHERE k.user_id=? ORDER BY k.created_at DESC, m.model_id"
-    ).bind(user.id).all<StoredModelRow>();
-    if (!result.results.length) {
+      "SELECT COUNT(*) AS count FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id WHERE k.user_id=?"
+    ).bind(user.id).first<{ count: number }>();
+    if (!result?.count) {
       await tg.sendMessage(chatId, fa
         ? "هنوز مدلی شناسایی نشده است. ابتدا یک API معتبر از بخش «اتصال ارائه‌دهنده» ثبت کن."
         : "No models have been discovered yet. Add a provider with a valid API key first.");
     } else {
-      await tg.sendRichMessage(
-        chatId,
-        buildModelCatalogMessage(result.results, lang),
-        getModelKeyboard(result.results, fa)
-      );
+      await sendModelCatalogPage(env, tg, chatId, user.id, lang, 0);
+    }
+  } else if (data.startsWith("models:page:") && user) {
+    const requestedPage = data.slice("models:page:".length);
+    if (requestedPage !== "noop") {
+      const page = Number(requestedPage);
+      if (Number.isSafeInteger(page) && page >= 0) {
+        await sendModelCatalogPage(env, tg, chatId, user.id, lang, page);
+      }
     }
   } else if (data === "help") {
     await tg.sendMessage(chatId, "API getaway\n" + (fa
