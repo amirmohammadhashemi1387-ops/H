@@ -1,6 +1,6 @@
 import type { Env, TelegramUpdate, TelegramUser } from "./types";
 import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
-import { encryptSecret, validateBaseUrl } from "./security";
+import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkProviderAndDiscoverModels } from "./providers";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
@@ -98,6 +98,117 @@ async function updateLiveReport(
   }
 }
 
+async function verifyKeyAndReport(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  userId: number,
+  keyId: string,
+  provider: string,
+  apiKey: string,
+  language: "fa" | "en"
+): Promise<void> {
+  const fa = language === "fa";
+  let progressMessageId: number;
+
+  try {
+    const report = await tg.sendRichMessage(
+      chatId,
+      buildLiveReport(
+        language,
+        "done",
+        provider === "custom" ? "skipped" : "running",
+        "waiting",
+        fa
+          ? "کلید رمزنگاری و ذخیره شد. در حال بررسی اتصال به ارائه‌دهنده..."
+          : "The key is encrypted and stored. Checking the provider endpoint..."
+      )
+    );
+    progressMessageId = report.message_id;
+  } catch (error) {
+    console.error("Could not start live API report:", error instanceof Error ? error.message : "unknown error");
+    await tg.sendMessage(chatId, fa
+      ? "کلید API ذخیره شد، اما نمایش گزارش زنده ممکن نشد."
+      : "The API key was saved, but the live report could not be displayed.");
+    return;
+  }
+
+  if (provider === "custom") {
+    await updateLiveReport(
+      tg, chatId, progressMessageId, language,
+      "done", "skipped", "skipped",
+      fa
+        ? "آدرس سفارشی ذخیره شد؛ بررسی خودکار آن تا زمان تکمیل محافظت از درخواست‌های خروجی غیرفعال است."
+        : "The custom URL was saved. Automatic checks are disabled until outbound URL security is hardened."
+    );
+    return;
+  }
+
+  const check = await checkProviderAndDiscoverModels(provider, apiKey);
+  if (!check.ok) {
+    if (check.issue === "invalid_key") {
+      await env.DB.prepare(
+        "UPDATE user_api_keys SET status='invalid', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=?"
+      ).bind(keyId, userId).run();
+    }
+
+    const detail = check.issue === "invalid_key"
+      ? (fa ? "ارائه‌دهنده این کلید را نپذیرفت (خطای 401 یا 403)." : "The provider rejected this API key (HTTP 401/403).")
+      : check.issue === "rate_limited"
+        ? (fa ? "ارائه‌دهنده محدودیت درخواست اعمال کرد (خطای 429). کلید ذخیره شده است؛ بعداً دوباره امتحان کن." : "The provider rate-limited the check (HTTP 429). The key remains saved; retry later.")
+        : check.issue === "invalid_response"
+          ? (fa ? "پاسخ فهرست مدل‌های ارائه‌دهنده قابل شناسایی نبود." : "The provider returned an unsupported model-list response.")
+          : (fa ? "ارتباط با مسیر فهرست مدل‌های ارائه‌دهنده برقرار نشد. کلید برای تلاش دوباره ذخیره باقی ماند." : "Could not reach the provider model endpoint. The key remains saved for retry.");
+
+    await updateLiveReport(
+      tg, chatId, progressMessageId, language,
+      "done", "failed", "skipped", detail
+    );
+    return;
+  }
+
+  await updateLiveReport(
+    tg, chatId, progressMessageId, language,
+    "done", "done", "running",
+    fa
+      ? "ارائه‌دهنده کلید را پذیرفت. در حال ذخیره فهرست مدل‌های شناسایی‌شده..."
+      : "Provider accepted the credentials. Saving the discovered model list..."
+  );
+
+  try {
+    if (check.models.length) {
+      const statements = check.models.map((model) =>
+        env.DB.prepare(
+          "INSERT INTO models (provider_key_id, model_id, display_name, status, last_discovered_at) " +
+          "VALUES (?, ?, ?, 'available', strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+          "ON CONFLICT(provider_key_id, model_id) DO UPDATE SET display_name=excluded.display_name, " +
+          "status='available', last_discovered_at=excluded.last_discovered_at"
+        ).bind(keyId, model.id, model.displayName)
+      );
+      await env.DB.batch(statements);
+    }
+
+    await updateLiveReport(
+      tg, chatId, progressMessageId, language,
+      "done", "done", "done",
+      check.models.length
+        ? (fa ? "اتصال تأیید شد و شناسایی مدل‌ها با موفقیت پایان یافت." : "Connection verified and model discovery completed.")
+        : (fa ? "اتصال تأیید شد، اما ارائه‌دهنده مدلی در فهرست خود برنگرداند." : "Connection verified, but the provider returned no models in its model list."),
+      check.models.length
+    );
+  } catch (error) {
+    console.error("Saving discovered models failed:", error instanceof Error ? error.message : "unknown error");
+    await updateLiveReport(
+      tg, chatId, progressMessageId, language,
+      "done", "done", "failed",
+      fa
+        ? "اتصال به ارائه‌دهنده معتبر است، اما ذخیره فهرست مدل‌ها در دیتابیس ناموفق بود."
+        : "The provider connection is valid, but saving its model list to the database failed.",
+      check.models.length
+    );
+  }
+}
+
 async function ensureUser(env: Env, from: TelegramUser) {
   const language = from.language_code?.startsWith("en") ? "en" : "fa";
   const role = isAdmin(env, from.id) ? "admin" : "user";
@@ -176,9 +287,41 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
             : item.status;
         const label = item.provider_name + " — " + statusLabel + "\n" + item.base_url;
         await tg.sendMessage(chatId, label, { inline_keyboard: [[
+          { text: fa ? "🧪 تست مجدد" : "🧪 Test again", callback_data: "key:test:" + item.id },
           { text: fa ? "حذف این API" : "Delete this API", callback_data: "key:delete:" + item.id }
         ]] });
       }
+    }
+  } else if (data.startsWith("key:test:") && user) {
+    const id = data.slice("key:test:".length);
+    const savedKey = await env.DB.prepare(
+      "SELECT id, provider_name, api_key_ciphertext, api_key_iv FROM user_api_keys WHERE id=? AND user_id=?"
+    ).bind(id, user.id).first<{
+      id: string;
+      provider_name: string;
+      api_key_ciphertext: string;
+      api_key_iv: string;
+    }>();
+
+    if (!savedKey) {
+      await tg.sendMessage(chatId, fa ? "این API پیدا نشد یا قبلاً حذف شده است." : "This API key was not found or was already deleted.");
+      return;
+    }
+
+    try {
+      const apiKey = await decryptSecret(
+        savedKey.api_key_ciphertext,
+        savedKey.api_key_iv,
+        env.ENCRYPTION_MASTER_KEY
+      );
+      await verifyKeyAndReport(
+        env, tg, chatId, user.id, savedKey.id, savedKey.provider_name, apiKey, lang
+      );
+    } catch (error) {
+      console.error("Saved API key could not be decrypted:", error instanceof Error ? error.message : "unknown error");
+      await tg.sendMessage(chatId, fa
+        ? "رمزگشایی کلید ذخیره‌شده انجام نشد. تنظیم ENCRYPTION_MASTER_KEY را بررسی کن."
+        : "Could not decrypt the saved key. Check ENCRYPTION_MASTER_KEY.");
     }
   } else if (data.startsWith("key:delete:") && user) {
     const id = data.slice("key:delete:".length);
@@ -306,101 +449,9 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi):
       return;
     }
 
-    let progressMessageId: number;
-    try {
-      const report = await tg.sendRichMessage(
-        message.chat.id,
-        buildLiveReport(
-          lang,
-          "done",
-          session.provider === "custom" ? "skipped" : "running",
-          "waiting",
-          lang === "en" ? "The key is encrypted and stored. Checking the provider endpoint..." : "کلید رمزنگاری و ذخیره شد. در حال بررسی اتصال به ارائه‌دهنده..."
-        )
-      );
-      progressMessageId = report.message_id;
-    } catch (error) {
-      console.error("Could not start live API report:", error instanceof Error ? error.message : "unknown error");
-      await tg.sendMessage(message.chat.id, lang === "en"
-        ? "The API key was saved, but the live report could not be displayed."
-        : "کلید API ذخیره شد، اما نمایش گزارش زنده ممکن نشد.");
-      return;
-    }
-
-    if (session.provider === "custom") {
-      await updateLiveReport(
-        tg, message.chat.id, progressMessageId, lang,
-        "done", "skipped", "skipped",
-        lang === "en"
-          ? "The custom URL was saved. Automatic checks are disabled for custom hosts until outbound URL security is hardened."
-          : "آدرس سفارشی ذخیره شد؛ بررسی خودکار آن تا زمان تکمیل محافظت از درخواست‌های خروجی غیرفعال است."
-      );
-      return;
-    }
-
-    const check = await checkProviderAndDiscoverModels(session.provider, apiKey);
-    if (!check.ok) {
-      if (check.issue === "invalid_key") {
-        await env.DB.prepare(
-          "UPDATE user_api_keys SET status='invalid', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=?"
-        ).bind(keyId, user!.id).run();
-      }
-
-      const detail = check.issue === "invalid_key"
-        ? (lang === "en" ? "The provider rejected this API key (HTTP 401/403)." : "ارائه‌دهنده این کلید را نپذیرفت (خطای 401 یا 403).")
-        : check.issue === "rate_limited"
-          ? (lang === "en" ? "The provider rate-limited the check (HTTP 429). The key remains saved; retry later." : "ارائه‌دهنده محدودیت درخواست اعمال کرد (خطای 429). کلید ذخیره شده است؛ بعداً دوباره امتحان کن.")
-          : check.issue === "invalid_response"
-            ? (lang === "en" ? "The provider returned an unsupported model-list response." : "پاسخ فهرست مدل‌های ارائه‌دهنده قابل شناسایی نبود.")
-            : (lang === "en" ? "Could not reach the provider model endpoint. The key remains saved for retry." : "ارتباط با مسیر فهرست مدل‌های ارائه‌دهنده برقرار نشد. کلید برای تلاش دوباره ذخیره باقی ماند.");
-
-      await updateLiveReport(
-        tg, message.chat.id, progressMessageId, lang,
-        "done", "failed", "skipped", detail
-      );
-      return;
-    }
-
-    await updateLiveReport(
-      tg, message.chat.id, progressMessageId, lang,
-      "done", "done", "running",
-      lang === "en"
-        ? "Provider accepted the credentials. Saving the discovered model list..."
-        : "ارائه‌دهنده کلید را پذیرفت. در حال ذخیره فهرست مدل‌های شناسایی‌شده..."
+    await verifyKeyAndReport(
+      env, tg, message.chat.id, user!.id, keyId, session.provider, apiKey, lang
     );
-
-    try {
-      if (check.models.length) {
-        const statements = check.models.map((model) =>
-          env.DB.prepare(
-            "INSERT INTO models (provider_key_id, model_id, display_name, status, last_discovered_at) " +
-            "VALUES (?, ?, ?, 'available', strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
-            "ON CONFLICT(provider_key_id, model_id) DO UPDATE SET display_name=excluded.display_name, " +
-            "status='available', last_discovered_at=excluded.last_discovered_at"
-          ).bind(keyId, model.id, model.displayName)
-        );
-        await env.DB.batch(statements);
-      }
-
-      await updateLiveReport(
-        tg, message.chat.id, progressMessageId, lang,
-        "done", "done", "done",
-        check.models.length
-          ? (lang === "en" ? "Connection verified and model discovery completed." : "اتصال تأیید شد و شناسایی مدل‌ها با موفقیت پایان یافت.")
-          : (lang === "en" ? "Connection verified, but the provider returned no models in its model list." : "اتصال تأیید شد، اما ارائه‌دهنده مدلی در فهرست خود برنگرداند."),
-        check.models.length
-      );
-    } catch (error) {
-      console.error("Saving discovered models failed:", error instanceof Error ? error.message : "unknown error");
-      await updateLiveReport(
-        tg, message.chat.id, progressMessageId, lang,
-        "done", "done", "failed",
-        lang === "en"
-          ? "The provider connection is valid, but saving its model list to the database failed."
-          : "اتصال به ارائه‌دهنده معتبر است، اما ذخیره فهرست مدل‌ها در دیتابیس ناموفق بود.",
-        check.models.length
-      );
-    }
     return;
   }
 
