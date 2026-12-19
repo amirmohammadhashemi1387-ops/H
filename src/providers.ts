@@ -483,24 +483,24 @@ export async function generateCloudflareImage(
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
   let normalizedAccountUrl = accountBaseUrl.trim();
   while (normalizedAccountUrl.endsWith("/")) normalizedAccountUrl = normalizedAccountUrl.slice(0, -1);
-  const rawModelId = modelId.trim().replace(/^models\\//i, "");
+  const rawModelId = modelId.trim().replace(/^models\//i, "");
   const normalizedModelId = rawModelId.startsWith("@cf/")
     ? rawModelId
     : rawModelId.startsWith("cf/")
       ? "@" + rawModelId
-      : /^[a-z0-9-]+\\/[a-z0-9._-]+$/i.test(rawModelId)
+      : /^[a-z0-9-]+\/[a-z0-9._-]+$/i.test(rawModelId)
         ? "@cf/" + rawModelId
         : rawModelId;
-  if (!/^https:\\/\\/api\\.cloudflare\\.com\\/client\\/v4\\/accounts\\/[a-f0-9]{32}$/i.test(normalizedAccountUrl)) {
+  if (!/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[a-f0-9]{32}$/i.test(normalizedAccountUrl)) {
     throw new Error("Cloudflare Account ID or saved account URL is invalid. Reconnect Workers AI and verify the 32-character Account ID.");
   }
-  if (!/^@cf\\/[a-z0-9-]+\\/[a-z0-9._-]+$/i.test(normalizedModelId)) {
+  if (!/^@cf\/[a-z0-9-]+\/[a-z0-9._-]+$/i.test(normalizedModelId)) {
     throw new Error("The selected model ID is not a valid Cloudflare Workers AI model ID.");
   }
 
   // FLUX.2 models require multipart/form-data, even for text-only prompts.
   // Other Workers AI image models continue to use their JSON input schema.
-  const requiresMultipart = /^@cf\\/black-forest-labs\\/flux-2-(?:dev|klein-4b|klein-9b)$/i.test(normalizedModelId);
+  const requiresMultipart = /^@cf\/black-forest-labs\/flux-2-(?:dev|klein-4b|klein-9b)$/i.test(normalizedModelId);
   const headers: Record<string, string> = {
     authorization: "Bearer " + apiKey,
     accept: "image/png, application/json"
