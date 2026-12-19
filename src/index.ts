@@ -426,6 +426,7 @@ async function testDiscoveredModels(
   baseUrl: string,
   apiKey: string,
   keyId: string,
+  language: Language,
   onProgress: (detail: string) => Promise<void>
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
@@ -450,10 +451,13 @@ async function testDiscoveredModels(
   let progressQueue = Promise.resolve();
   const publishProgress = (): Promise<void> => {
     const active = [...activeModels];
+    const fa = language === "fa";
     const detail = [
-      `Tested: ${completed}/${chatModels.length}`,
-      `Passed: ${passed} | Failed: ${failed}`,
-      active.length ? `Currently testing: ${active.join(", ")}` : "Preparing next models..."
+      fa ? `آزمایش‌شده: ${completed}/${chatModels.length}` : `Tested: ${completed}/${chatModels.length}`,
+      fa ? `موفق: ${passed} | ناموفق: ${failed}` : `Passed: ${passed} | Failed: ${failed}`,
+      active.length
+        ? (fa ? `مدل‌های در حال آزمایش: ${active.join(", ")}` : `Currently testing: ${active.join(", ")}`)
+        : (fa ? "در حال آماده‌سازی مدل‌های بعدی..." : "Preparing next models...")
     ].join("\\n");
     progressQueue = progressQueue.then(() => onProgress(detail)).catch((error) => {
       console.error("Model discovery progress update failed:", error instanceof Error ? error.message : "unknown error");
@@ -516,7 +520,9 @@ async function testDiscoveredModels(
     }
   };
 
-  await onProgress(`Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
+  await onProgress(language === "fa"
+    ? `${chatModels.length} مدل گفت‌وگویی و ${nonChatModels.length} مدل غیرگفت‌وگویی پیدا شد. بررسی حداکثر ۳ مدل به‌صورت هم‌زمان آغاز شد.`
+    : `Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
   await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
   return {
     tested: chatModels.length,
@@ -655,6 +661,7 @@ async function verifyKeyAndReport(
           "https://api.groq.com/openai/v1",
         apiKey,
         keyId,
+        language,
         async (detail) => {
           await updateLiveReport(
             tg, chatId, progressMessageId, language,
