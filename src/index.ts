@@ -750,9 +750,12 @@ async function handleActiveChatMessage(
   let remainingImages = capabilities.maxImagesPerRequest ?? 3;
   for (let i = imageReferences.length - 1; i >= 0 && remainingImages > 0; i--) {
     const reference = imageReferences[i];
+    if (!reference) continue;
+    const turn = history[reference.turnIndex];
+    if (!turn) continue;
     if (imageReference && reference.turnIndex === history.length - 1 &&
         reference.fileId === imageReference.fileId && attachments.length) {
-      history[reference.turnIndex].attachments = attachments;
+      turn.attachments = attachments;
       remainingImages--;
       continue;
     }
@@ -761,7 +764,6 @@ async function handleActiveChatMessage(
         reference.fileId,
         Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), 19 * 1024 * 1024)
       );
-      const turn = history[reference.turnIndex];
       turn.attachments = [...(turn.attachments ?? []), {
         mimeType: reference.mimeType,
         dataBase64: previousImage.dataBase64
