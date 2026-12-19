@@ -76,7 +76,27 @@ export async function generateTextReply(
   let headers: Record<string, string>;
   let body: Record<string, unknown>;
 
-  if (provider === "anthropic") {
+  if (provider === "cloudflare") {
+    const normalizedAccount = baseUrl.replace(/\\/+$/, "");
+    if (!/^https:\\/\\/api\\.cloudflare\\.com\\/client\\/v4\\/accounts\\/[a-f0-9]{32}$/i.test(normalizedAccount)) {
+      throw new Error("The configured Cloudflare account URL is invalid.");
+    }
+    if (!/^@?cf\\/[a-z0-9-]+\\/[a-z0-9._-]+$/i.test(modelId)) {
+      throw new Error("The selected Cloudflare model ID is invalid.");
+    }
+    url = normalizedAccount + "/ai/run/" + (modelId.startsWith("@") ? modelId : "@" + modelId);
+    headers = {
+      "content-type": "application/json",
+      authorization: "Bearer " + apiKey
+    };
+    body = {
+      messages: [
+        { role: "system", content: systemPrompt },
+        ...history.map((turn) => ({ role: turn.role, content: turn.content }))
+      ],
+      max_tokens: maxOutputTokens
+    };
+  } else if (provider === "anthropic") {
     url = "https://api.anthropic.com/v1/messages";
     headers = {
       "content-type": "application/json",
@@ -194,6 +214,9 @@ export async function generateTextReply(
   let text = "";
   if (provider === "anthropic") {
     text = getText(root.content);
+  } else if (provider === "cloudflare") {
+    const result = getObject(root.result);
+    text = typeof result?.response === "string" ? result.response : "";
   } else {
     const choices = Array.isArray(root.choices) ? root.choices : [];
     const first = getObject(choices[0]);
