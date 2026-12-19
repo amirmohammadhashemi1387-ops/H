@@ -206,7 +206,7 @@ function getModelKeyboard(
   page = 0,
   totalCount = rows.length
 ): Record<string, unknown> | undefined {
-  const inlineKeyboard = rows
+  const inlineKeyboard: Record<string, unknown>[][] = rows
     .filter((row) => {
       const caps = readCapabilities(row.capabilities_json);
       return caps.canChat && row.status === "available" &&
