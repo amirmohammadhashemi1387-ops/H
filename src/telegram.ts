@@ -105,7 +105,6 @@ export class TelegramApi {
 }
 
 export function mainKeyboard(language: Language, admin: boolean) {
-  const fa = language === "fa";
   const rows = [
     [
       { text: tr(language, "connect"), callback_data: "provider:add" },
@@ -125,7 +124,6 @@ export function mainKeyboard(language: Language, admin: boolean) {
 }
 
 export function providerKeyboard(language: Language) {
-  const fa = language === "fa";
   return {
     inline_keyboard: [
       [
