@@ -1,6 +1,12 @@
+export interface ChatAttachment {
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface ChatTurn {
   role: "user" | "assistant";
   content: string;
+  attachments?: ChatAttachment[];
 }
 
 export interface ChatCompletionResult {
@@ -57,8 +63,8 @@ export async function generateTextReply(
   language: "fa" | "en"
 ): Promise<ChatCompletionResult> {
   const systemPrompt = language === "fa"
-    ? "دستیار مفید و دقیق باش. به زبان پیام کاربر پاسخ بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
-    : "Be a helpful and accurate assistant. Reply in the user's language. Be honest when uncertain.";
+    ? "دستیار مفید و دقیق باش و به زبان پیام کاربر پاسخ بده. اگر تصویر به پیام ضمیمه شده، آن را بررسی کن و بر اساس محتوای واقعی تصویر پاسخ بده. قابلیت دیدن تصویر به معنی توانایی ساخت یا ارسال تصویر نیست؛ درباره توانایی‌های خود ادعای نادرست نکن. اگر ورودی یا کاری توسط مدل پشتیبانی نمی‌شود، محدودیت را کوتاه و روشن توضیح بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
+    : "Be a helpful and accurate assistant and reply in the user's language. When an image is attached, inspect it and answer based on its actual contents. Image understanding does not mean image generation; never claim unsupported abilities. Briefly explain unsupported inputs or tasks. Be honest when uncertain.";
 
   let url: string;
   let headers: Record<string, string>;
@@ -75,7 +81,22 @@ export async function generateTextReply(
       model: modelId,
       max_tokens: 1200,
       system: systemPrompt,
-      messages: history.map((turn) => ({ role: turn.role, content: turn.content }))
+      messages: history.map((turn) => ({
+        role: turn.role,
+        content: turn.attachments?.length
+          ? [
+              ...(turn.content ? [{ type: "text", text: turn.content }] : []),
+              ...turn.attachments.map((attachment) => ({
+                type: "image",
+                source: {
+                  type: "base64",
+                  media_type: attachment.mimeType,
+                  data: attachment.dataBase64
+                }
+              }))
+            ]
+          : turn.content
+      }))
     };
   } else {
     // All non-custom providers use their fixed, first-party or documented
@@ -102,15 +123,34 @@ export async function generateTextReply(
       authorization: "Bearer " + apiKey
     };
     const usesNewTokenLimit = provider === "openai" && /^(gpt-5|gpt-6|o1|o3|o4)/i.test(modelId);
+    const supportsGroqReasoning = provider === "groq" && /qwen3\\.8-27b/i.test(modelId);
+    const wantsJson = history.length > 0 &&
+      /(?:\\bjson\\b|جیسون|خروجی\\s+ساختاریافته)/i.test(history[history.length - 1].content);
+    const messages = [
+      { role: "system", content: systemPrompt },
+      ...history.map((turn) => ({
+        role: turn.role,
+        content: turn.attachments?.length
+          ? [
+              ...(turn.content ? [{ type: "text", text: turn.content }] : []),
+              ...turn.attachments.map((attachment) => ({
+                type: "image_url",
+                image_url: {
+                  url: "data:" + attachment.mimeType + ";base64," + attachment.dataBase64
+                }
+              }))
+            ]
+          : turn.content
+      }))
+    ];
     body = {
       model: modelId,
-      messages: [
-        { role: "system", content: systemPrompt },
-        ...history.map((turn) => ({ role: turn.role, content: turn.content }))
-      ],
+      messages,
       ...(usesNewTokenLimit
         ? { max_completion_tokens: 1200 }
-        : { max_tokens: 1200 })
+        : { max_tokens: 1200 }),
+      ...(supportsGroqReasoning ? { reasoning_effort: "default", reasoning_format: "hidden" } : {}),
+      ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
     };
   }
 
