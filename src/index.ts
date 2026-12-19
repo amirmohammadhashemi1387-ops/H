@@ -189,7 +189,7 @@ function buildModelCatalogMessage(
 
   for (const row of rows) {
     const caps = readCapabilities(row.capabilities_json);
-    const uses = caps.useCases.slice(0, 5).map((value) => useCaseLabel(value, fa));
+    const uses = caps.useCases.map((value) => useCaseLabel(value, fa));
     const confidence = caps.confidence === "provider"
       ? (fa ? "رسمی" : "Provider")
       : caps.confidence === "inferred"
