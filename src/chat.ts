@@ -63,7 +63,8 @@ export async function generateTextReply(
   history: ChatTurn[],
   language: Language,
   maxOutputTokens = 1200,
-  timeoutMs = 45000
+  timeoutMs = 45000,
+  reasoningEffort?: "low"
 ): Promise<ChatCompletionResult> {
   const systemPrompt = language === "fa"
     ? "دستیار مفید و دقیق باش و فقط به زبان فارسی پاسخ بده. اگر تصویر به پیام ضمیمه شده، آن را بررسی کن و بر اساس محتوای واقعی تصویر پاسخ بده. قابلیت دیدن تصویر به معنی توانایی ساخت یا ارسال تصویر نیست؛ درباره توانایی‌های خود ادعای نادرست نکن. اگر ورودی یا کاری توسط مدل پشتیبانی نمی‌شود، محدودیت را کوتاه و روشن توضیح بده. اگر چیزی را نمی‌دانی، صادقانه بگو."
@@ -155,7 +156,8 @@ export async function generateTextReply(
         : usesNewTokenLimit
           ? { max_completion_tokens: maxOutputTokens }
           : { max_tokens: maxOutputTokens }),
-      ...(supportsGroqReasoning ? { reasoning_effort: "medium", reasoning_format: "hidden" } : {}),
+      ...(supportsGroqReasoning ? { reasoning_effort: reasoningEffort ?? "medium", reasoning_format: "hidden" } : {}),
+      ...(reasoningEffort === "low" && usesNewTokenLimit ? { reasoning_effort: "low" } : {}),
       ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
     };
   }
