@@ -17,6 +17,7 @@ export interface ModelCapabilities {
   maxOutputTokens?: number;
   maxImagesPerRequest?: number;
   maxImageBytes?: number;
+  technicalDetails?: string[];
 }
 
 export interface DiscoveredModel {
@@ -242,7 +243,15 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     contextWindow: qwenGroq ? 131072 : contextWindow,
     maxOutputTokens: qwenGroq ? 16384 : maxOutputTokens,
     maxImagesPerRequest: qwenGroq ? 3 : undefined,
-    maxImageBytes: qwenGroq ? 20 * 1024 * 1024 : undefined
+    maxImageBytes: qwenGroq ? 20 * 1024 * 1024 : undefined,
+    technicalDetails: qwenGroq ? [
+      "27B parameters",
+      "Dense architecture, 64 layers",
+      "Hybrid Gated DeltaNet + Gated Attention",
+      "Groq TruePoint Numerics"
+    ] : undefined,
+    promptPrice: qwenGroq ? "$0.80 / 1M tokens" : getString(pricing?.prompt),
+    completionPrice: qwenGroq ? "$4.00 / 1M tokens" : getString(pricing?.completion)
   };
 }
 
