@@ -124,8 +124,9 @@ export async function generateTextReply(
     };
     const usesNewTokenLimit = provider === "openai" && /^(gpt-5|gpt-6|o1|o3|o4)/i.test(modelId);
     const supportsGroqReasoning = provider === "groq" && /qwen3\.8-27b/i.test(modelId);
-    const wantsJson = history.length > 0 &&
-      /(?:\bjson\b|جیسون|خروجی\s+ساختاریافته)/i.test(history[history.length - 1].content);
+    const lastTurn = history.at(-1);
+    const wantsJson = !!lastTurn &&
+      /(?:\bjson\b|جیسون|خروجی\s+ساختاریافته)/i.test(lastTurn.content);
     const messages = [
       { role: "system", content: systemPrompt },
       ...history.map((turn) => ({
