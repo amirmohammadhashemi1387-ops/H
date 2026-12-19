@@ -1,5 +1,6 @@
 export interface Env {
   DB: D1Database;
+  SELF: Fetcher;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
   ENCRYPTION_MASTER_KEY: string;
