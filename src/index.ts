@@ -2,7 +2,7 @@ import { detectLanguage, languageKeyboard, languageName, tr, type Language } fro
 import type { Env, TelegramMessage, TelegramUpdate, TelegramUser } from "./types";
 import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
-import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
+import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, generateCloudflareImage, type ModelCapabilities } from "./providers";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
@@ -743,7 +743,9 @@ async function verifyKeyAndReport(
 
   const check = provider === "custom"
     ? await checkCustomProviderAndDiscoverModels(baseUrl, apiKey)
-    : await checkProviderAndDiscoverModels(provider, apiKey);
+    : provider === "cloudflare"
+      ? await checkCloudflareProviderAndDiscoverModels(baseUrl, apiKey)
+      : await checkProviderAndDiscoverModels(provider, apiKey);
   if (!check.ok) {
     if (check.issue === "invalid_key") {
       await env.DB.prepare(
@@ -1151,6 +1153,64 @@ async function handleActiveChatMessage(
   return true;
 }
 
+async function handleImageGenerationCommand(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  userId: number,
+  language: Language,
+  prompt: string
+): Promise<void> {
+  const fa = language === "fa";
+  if (!prompt.trim()) {
+    await tg.sendMessage(chatId, fa
+      ? "برای ساخت تصویر بنویس: /image یک شهر آینده‌نگر در شب"
+      : "To generate an image, send: /image a futuristic city at night");
+    return;
+  }
+  if (prompt.length > 2000) {
+    await tg.sendMessage(chatId, fa ? "متن درخواست تصویر بیش از حد طولانی است." : "The image prompt is too long.");
+    return;
+  }
+  const result = await env.DB.prepare(
+    "SELECT k.id AS key_id, k.base_url, k.api_key_ciphertext, k.api_key_iv, m.model_id, c.capabilities_json " +
+    "FROM user_api_keys k INNER JOIN models m ON m.provider_key_id=k.id " +
+    "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+    "WHERE k.user_id=? AND k.provider_name='cloudflare' AND k.status='saved' " +
+    "ORDER BY k.created_at DESC"
+  ).bind(userId).all<{
+    key_id: string;
+    base_url: string;
+    api_key_ciphertext: string;
+    api_key_iv: string;
+    model_id: string;
+    capabilities_json: string | null;
+  }>();
+  const selected = result.results.find((row) =>
+    readCapabilities(row.capabilities_json).outputModalities.includes("image")
+  );
+  if (!selected) {
+    await tg.sendMessage(chatId, fa
+      ? "مدل تصویرسازی پیدا نشد. ابتدا Cloudflare Workers AI را از بخش اتصال ارائه‌دهنده اضافه و بررسی کن."
+      : "No image model was found. Connect and verify Cloudflare Workers AI first.");
+    return;
+  }
+  const progress = await tg.sendMessage(chatId, fa ? "🎨 در حال ساخت تصویر..." : "🎨 Generating your image...");
+  try {
+    const apiKey = await decryptSecret(selected.api_key_ciphertext, selected.api_key_iv, env.ENCRYPTION_MASTER_KEY);
+    const generated = await generateCloudflareImage(selected.base_url, apiKey, selected.model_id, prompt.trim());
+    if (!generated.bytes.length || generated.bytes.byteLength > 9 * 1024 * 1024) {
+      throw new Error(fa ? "حجم تصویر خروجی برای ارسال در تلگرام مناسب نیست." : "The generated image is too large to send through Telegram.");
+    }
+    await tg.sendPhoto(chatId, generated.bytes, generated.contentType, prompt.trim());
+    await tg.deleteMessage(chatId, progress.message_id).catch(() => undefined);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.slice(0, 300) : "Unknown image generation error.";
+    await tg.editMessageText(chatId, progress.message_id,
+      (fa ? "❌ ساخت تصویر ناموفق بود: " : "❌ Image generation failed: ") + detail);
+  }
+}
+
 async function ensureUser(env: Env, from: TelegramUser) {
   const detectedLanguage = detectLanguage(from.language_code);
   const language = detectedLanguage === "en" ? "en" : "fa";
@@ -1212,7 +1272,17 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
     await tg.editMessageText(chatId, messageId, tr(lang, "provider"), providerKeyboard(lang));
   } else if (data.startsWith("provider:")) {
     const provider = data.split(":")[1] ?? "";
-    if (provider === "custom") {
+    if (provider === "cloudflare") {
+      await env.DB.prepare(
+        "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_base_url', 'cloudflare', NULL) " +
+        "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_base_url', provider='cloudflare', base_url=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+      ).bind(String(callback.from.id)).run();
+      await tg.editMessageText(chatId, messageId, fa
+        ? "Account ID سی‌ودورقمی Cloudflare را ارسال کن."
+        : "Send your 32-character Cloudflare Account ID.", {
+          inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+        });
+    } else if (provider === "custom") {
       await env.DB.prepare(
         "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_base_url', 'custom', NULL) " +
         "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_base_url', provider='custom', base_url=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
@@ -1430,17 +1500,28 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
 
   if (session?.step === "awaiting_base_url") {
     if (!messageText) {
-      await tg.sendMessage(message.chat.id, lang === "en" ? "Send the HTTPS Base URL as text." : "آدرس Base URL را به‌صورت متن ارسال کن.");
+      await tg.sendMessage(message.chat.id, lang === "en"
+        ? (session.provider === "cloudflare" ? "Send the Cloudflare Account ID as text." : "Send the HTTPS Base URL as text.")
+        : (session.provider === "cloudflare" ? "Account ID را به‌صورت متن ارسال کن." : "آدرس Base URL را به‌صورت متن ارسال کن."));
       return;
     }
     try {
-      const baseUrl = validateBaseUrl(messageText.trim());
+      let baseUrl: string;
+      if (session.provider === "cloudflare") {
+        const accountId = messageText.trim();
+        if (!/^[a-f0-9]{32}$/i.test(accountId)) throw new Error(lang === "en" ? "Cloudflare Account ID must contain exactly 32 hexadecimal characters." : "Account ID باید دقیقاً ۳۲ کاراکتر هگزادسیمال باشد.");
+        baseUrl = "https://api.cloudflare.com/client/v4/accounts/" + accountId.toLowerCase();
+      } else {
+        baseUrl = validateBaseUrl(messageText.trim());
+      }
       await env.DB.prepare(
         "UPDATE user_sessions SET step='awaiting_key', base_url=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE telegram_id=?"
       ).bind(baseUrl, sessionKey).run();
-      await tg.sendMessage(message.chat.id, lang === "en" ? "Base URL accepted. Now send the API key." : "Base URL پذیرفته شد. حالا API Key را ارسال کن.");
+      await tg.sendMessage(message.chat.id, lang === "en"
+        ? (session.provider === "cloudflare" ? "Account ID accepted. Now send your Workers AI API token." : "Base URL accepted. Now send the API key.")
+        : (session.provider === "cloudflare" ? "Account ID پذیرفته شد. حالا Workers AI API Token را بفرست." : "Base URL پذیرفته شد. حالا API Key را ارسال کن."));
     } catch (error) {
-      await tg.sendMessage(message.chat.id, error instanceof Error ? error.message : "Invalid Base URL.");
+      await tg.sendMessage(message.chat.id, error instanceof Error ? error.message : "Invalid value.");
     }
     return;
   }
@@ -1491,6 +1572,12 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
     ctx.waitUntil(verifyKeyAndReport(
       env, tg, message.chat.id, user!.id, keyId, session.provider, session.baseUrl ?? PROVIDERS[session.provider]?.baseUrl ?? "", apiKey, lang, origin
     ));
+    return;
+  }
+
+  if (messageText.trim().toLowerCase().startsWith("/image")) {
+    const prompt = messageText.trim().replace(/^\/image(?:@\w+)?\s*/i, "");
+    await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, prompt);
     return;
   }
 
