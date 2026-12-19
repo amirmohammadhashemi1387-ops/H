@@ -661,7 +661,7 @@ async function handleActiveChatMessage(
   const documentName = (document?.file_name ?? "").toLowerCase();
   const imageDocument = !!document && (
     documentMime.startsWith("image/") ||
-    /\\.(png|jpe?g|webp)$/i.test(documentName)
+    /\.(png|jpe?g|webp)$/i.test(documentName)
   );
   const hasImage = !!photo || imageDocument;
   const attachments: ChatAttachment[] = [];
