@@ -103,7 +103,6 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   if (outputModalities.includes("image")) useCases.push("image-generation");
   if (outputModalities.includes("audio")) useCases.push("speech-generation");
   if (outputModalities.includes("video")) useCases.push("video-generation");
-  if (outputModalities.includes("embeddings")) useCases.push("semantic-search");
   if (outputModalities.includes("rerank")) useCases.push("reranking");
   if (isModeration) useCases.push("content-moderation");
 
@@ -135,7 +134,7 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
   const isEmbeddingOnly = provider === "gemini" && methods.includes("embedContent") && !methods.includes("generateContent");
   const inputModalities = input ?? (isEmbeddingOnly ? ["text"] : inferred.inputModalities);
   const outputModalities = output ?? (isEmbeddingOnly ? ["embeddings"] : inferred.outputModalities);
-  const hasProviderModalities = !!input || !!output || methods.length > 0;
+  const hasProviderModalities = !!input || !!output;
 
   const canChat = inputModalities.includes("text") &&
     outputModalities.includes("text") &&
@@ -159,9 +158,11 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     outputModalities,
     useCases: hasProviderModalities ? useCases : inferred.useCases,
     canChat: hasProviderModalities ? (isEmbeddingOnly ? false : canChat) : inferred.canChat,
-    confidence: hasProviderModalities ? "provider" : inferred.confidence,
-    contextWindow: getNumber(item.context_window) ?? getNumber(item.inputTokenLimit),
-    maxOutputTokens: getNumber(item.max_output_tokens) ?? getNumber(item.outputTokenLimit) ?? getNumber(item.max_tokens)
+    confidence: input && output ? "provider" : inferred.confidence,
+    contextWindow: getNumber(item.context_window) ?? getNumber(item.context_length) ??
+      getNumber(item.contextLength) ?? getNumber(item.inputTokenLimit),
+    maxOutputTokens: getNumber(item.max_output_tokens) ?? getNumber(item.max_completion_tokens) ??
+      getNumber(item.outputTokenLimit) ?? getNumber(item.max_tokens)
   };
 }
 
