@@ -233,6 +233,10 @@ function getModelKeyboard(
     callback_data: "models:page:" + String(page + 1)
   });
   inlineKeyboard.push(navigation);
+  inlineKeyboard.push([{
+    text: fa ? "↩️ بازگشت به منوی اصلی" : "↩️ Back to main menu",
+    callback_data: "home"
+  }]);
   return { inline_keyboard: inlineKeyboard };
 }
 
