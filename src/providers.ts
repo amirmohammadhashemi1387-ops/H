@@ -376,8 +376,18 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
   for (const raw of items) {
     const item = getObject(raw);
     if (!item) continue;
-    const id = getString(item.model_id) ?? getString(item.id);
-    if (!id) continue;
+    const rawId = getString(item.model_id) ?? getString(item.id);
+    if (!rawId) continue;
+    // Cloudflare's run endpoint expects the canonical @cf/ namespace.
+    // Some catalog responses or previously stored entries may omit the leading @.
+    const withoutModelsPrefix = rawId.replace(/^models\//i, "");
+    const id = withoutModelsPrefix.startsWith("@cf/")
+      ? withoutModelsPrefix
+      : withoutModelsPrefix.startsWith("cf/")
+        ? "@" + withoutModelsPrefix
+        : /^[a-z0-9-]+\/[a-z0-9._-]+$/i.test(withoutModelsPrefix)
+          ? "@cf/" + withoutModelsPrefix
+          : withoutModelsPrefix;
     const displayName = getString(item.name) ?? id;
     const modality = getString(item.modality) ?? "";
     const task = getString(item.task) ?? "";
@@ -463,7 +473,14 @@ export async function generateCloudflareImage(
 ): Promise<{ bytes: Uint8Array; contentType: string }> {
   let normalizedAccountUrl = accountBaseUrl.trim();
   while (normalizedAccountUrl.endsWith("/")) normalizedAccountUrl = normalizedAccountUrl.slice(0, -1);
-  const normalizedModelId = modelId.trim();
+  const rawModelId = modelId.trim().replace(/^models\//i, "");
+  const normalizedModelId = rawModelId.startsWith("@cf/")
+    ? rawModelId
+    : rawModelId.startsWith("cf/")
+      ? "@" + rawModelId
+      : /^[a-z0-9-]+\/[a-z0-9._-]+$/i.test(rawModelId)
+        ? "@cf/" + rawModelId
+        : rawModelId;
   if (!/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[a-f0-9]{32}$/i.test(normalizedAccountUrl)) {
     throw new Error("Cloudflare Account ID or saved account URL is invalid. Reconnect Workers AI and verify the 32-character Account ID.");
   }
