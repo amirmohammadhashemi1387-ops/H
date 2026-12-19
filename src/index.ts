@@ -410,6 +410,7 @@ async function updateLiveReport(
 interface ModelSmokeTestRow {
   id: number;
   model_id: string;
+  status: string;
   capabilities_json: string | null;
 }
 
@@ -418,6 +419,7 @@ interface ModelSmokeTestSummary {
   passed: number;
   failed: number;
   skipped: number;
+  remaining: number;
 }
 
 async function testDiscoveredModels(
@@ -430,12 +432,17 @@ async function testDiscoveredModels(
   onProgress: (detail: string) => Promise<void>
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
-    "SELECT m.id, m.model_id, c.capabilities_json FROM models m " +
+    "SELECT m.id, m.model_id, m.status, c.capabilities_json FROM models m " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id WHERE m.provider_key_id=?"
   ).bind(keyId).all<ModelSmokeTestRow>();
 
-  const chatModels = result.results.filter((model) => readCapabilities(model.capabilities_json).canChat);
+  const allChatModels = result.results.filter((model) => readCapabilities(model.capabilities_json).canChat);
+  const chatModels = allChatModels.filter((model) => model.status === "untested");
   const nonChatModels = result.results.filter((model) => !readCapabilities(model.capabilities_json).canChat);
+  let passed = allChatModels.filter((model) => model.status === "available").length;
+  let failed = allChatModels.filter((model) => model.status === "unavailable").length;
+  let completed = passed + failed;
+  let persistenceFailed = false;
 
   if (nonChatModels.length) {
     await env.DB.batch(nonChatModels.map((model) => env.DB.prepare(
@@ -444,16 +451,13 @@ async function testDiscoveredModels(
   }
 
   let nextIndex = 0;
-  let passed = 0;
-  let failed = 0;
-  let completed = 0;
   const activeModels = new Set<string>();
   let progressQueue = Promise.resolve();
   const publishProgress = (): Promise<void> => {
     const active = [...activeModels];
     const fa = language === "fa";
     const detail = [
-      fa ? `آزمایش‌شده: ${completed}/${chatModels.length}` : `Tested: ${completed}/${chatModels.length}`,
+      fa ? `آزمایش‌شده: ${completed}/${allChatModels.length}` : `Tested: ${completed}/${allChatModels.length}`,
       fa ? `موفق: ${passed} | ناموفق: ${failed}` : `Passed: ${passed} | Failed: ${failed}`,
       active.length
         ? (fa ? `مدل‌های در حال آزمایش: ${active.join(", ")}` : `Currently testing: ${active.join(", ")}`)
@@ -465,7 +469,7 @@ async function testDiscoveredModels(
     return progressQueue;
   };
   const worker = async (): Promise<void> => {
-    while (nextIndex < chatModels.length) {
+    while (nextIndex < Math.min(chatModels.length, 3)) {
       const model = chatModels[nextIndex++];
       if (!model) continue;
       const startedAt = Date.now();
@@ -478,7 +482,7 @@ async function testDiscoveredModels(
         // The fetch itself is also aborted slightly earlier by generateTextReply.
         const capabilities = readCapabilities(model.capabilities_json);
         const tokenBudget = provider === "gemini" ? 128 :
-          provider === "groq" && /qwen3\\.8-27b/i.test(model.model_id) ? 256 : 64;
+          provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 64;
         const supportsLowReasoning = capabilities.supportedParameters.includes("reasoning_effort");
         let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
         const testPromise = generateTextReply(
@@ -489,13 +493,13 @@ async function testDiscoveredModels(
           [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
           "en",
           tokenBudget,
-          24000,
+          18000,
           supportsLowReasoning ? "low" : undefined
         );
         const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 25000);
+          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 20000);
         });
-        let response;
+        let response: Awaited<ReturnType<typeof generateTextReply>>;
         try {
           response = await Promise.race([testPromise, timeoutPromise]);
         } finally {
@@ -530,6 +534,7 @@ async function testDiscoveredModels(
           ).bind(model.id, status, latency, errorCode)
         ]);
       } catch (error) {
+        persistenceFailed = true;
         console.error("Could not save model test result:", model.model_id,
           error instanceof Error ? error.message : "unknown error");
       }
@@ -540,11 +545,14 @@ async function testDiscoveredModels(
     ? `${chatModels.length} مدل گفت‌وگویی و ${nonChatModels.length} مدل غیرگفت‌وگویی پیدا شد. بررسی حداکثر ۳ مدل به‌صورت هم‌زمان آغاز شد.`
     : `Found ${chatModels.length} chat models and ${nonChatModels.length} non-chat models. Starting checks (up to 3 at a time)...`);
   await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
+  if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
+  const remaining = Math.max(0, chatModels.length - completed + (allChatModels.length - completed - chatModels.length));
   return {
-    tested: chatModels.length,
+    tested: completed,
     passed,
     failed,
-    skipped: nonChatModels.length
+    skipped: nonChatModels.length,
+    remaining
   };
 }
 
