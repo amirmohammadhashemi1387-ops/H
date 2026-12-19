@@ -735,7 +735,7 @@ async function handleActiveChatMessage(
   const imageReferences: Array<{ turnIndex: number; fileId: string; mimeType: string }> = [];
   const history: ChatTurn[] = historyResult.results.reverse().map((row, turnIndex) => ({
     role: row.role,
-    content: row.content.replace(/\\[TG_IMAGE\\|([^|]+)\\|([^\\]]+)\\]/g, (_match, mimeType: string, encodedFileId: string) => {
+    content: row.content.replace(/\[TG_IMAGE\|([^|]+)\|([^\]]+)\]/g, (_match, mimeType: string, encodedFileId: string) => {
       imageReferences.push({ turnIndex, mimeType, fileId: decodeURIComponent(encodedFileId) });
       return "";
     }).trim()
