@@ -146,6 +146,9 @@ function inferStoredCategories(value: Partial<ModelCapabilities>): string[] {
   if (uses.has("reranking") || outputs.has("rerank")) categories.add("reranking");
   if (outputs.has("embeddings")) categories.add("embeddings");
   if (uses.has("transcription")) categories.add("transcription");
+  if (inputs.has("audio")) categories.add("audio-understanding");
+  if (inputs.has("video")) categories.add("video-understanding");
+  if (outputs.has("decisions")) categories.add("decisions");
   if (uses.has("speech-generation") || outputs.has("audio")) categories.add("audio-generation");
   if (uses.has("image-generation") || outputs.has("image")) categories.add("image-generation");
   if (uses.has("image-editing")) categories.add("image-editing");
@@ -168,6 +171,9 @@ function modelCategoryLabel(value: string, fa: boolean): string {
     "image-understanding": ["تحلیل تصویر", "Image understanding"],
     "video-generation": ["تولید ویدئو", "Video generation"],
     "audio-generation": ["تولید صوت", "Audio generation"],
+    "audio-understanding": ["تحلیل صوت", "Audio understanding"],
+    "video-understanding": ["تحلیل ویدئو", "Video understanding"],
+    decisions: ["مدل‌های تصمیم‌گیری", "Decision models"],
     transcription: ["تبدیل گفتار به متن", "Transcription"],
     embeddings: ["بردارسازی", "Embeddings"],
     reranking: ["رتبه‌بندی", "Reranking"],
@@ -327,10 +333,22 @@ async function sendModelCatalogPage(
       "WHERE k.user_id=? AND m.status='available' " +
       "ORDER BY k.created_at DESC, m.model_id"
     ).bind(userId).all<StoredModelRow>();
-  const totalCount = result.results.length;
+  const categoryOrder = [
+    "chat", "reasoning", "coding", "image-generation", "image-editing", "image-understanding",
+    "video-generation", "video-understanding", "audio-generation", "audio-understanding",
+    "transcription", "embeddings", "reranking", "translation", "classification", "moderation",
+    "ocr", "decisions", "other"
+  ];
+  const sortedRows = [...result.results].sort((a, b) => {
+    const aCategory = readCapabilities(a.capabilities_json).categories[0] ?? "other";
+    const bCategory = readCapabilities(b.capabilities_json).categories[0] ?? "other";
+    const categoryDiff = categoryOrder.indexOf(aCategory) - categoryOrder.indexOf(bCategory);
+    return categoryDiff || a.model_id.localeCompare(b.model_id);
+  });
+  const totalCount = sortedRows.length;
   const pageCount = Math.max(1, Math.ceil(totalCount / MODEL_PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, pageCount - 1));
-  const pageRows = result.results.slice(safePage * MODEL_PAGE_SIZE, (safePage + 1) * MODEL_PAGE_SIZE);
+  const pageRows = sortedRows.slice(safePage * MODEL_PAGE_SIZE, (safePage + 1) * MODEL_PAGE_SIZE);
   const apiChatRows = providerKeyId
     ? result.results.filter((row) => readCapabilities(row.capabilities_json).canChat)
     : [];
