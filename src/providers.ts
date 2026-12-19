@@ -382,9 +382,11 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
     const modality = getString(item.modality) ?? "";
     const task = getString(item.task) ?? "";
     const tags = getTextArray(item.tags);
-    const classification = [modality, task, id, displayName, ...tags].join(" ").toLowerCase();
-    const isImage = /image|text[ -]to[ -]image|image[ -]generation|flux|stable[ -]diffusion/.test(classification);
-    const isText = /text[ -]generation|chat|conversational/.test(classification) && !isImage;
+    const imageTask = [modality, task, ...tags].some((value) =>
+      /^(image|image generation|image-generation|text to image|text-to-image|text2image)$/i.test(value)
+    );
+    const isImage = imageTask || /flux|stable[ -]diffusion/i.test(id + " " + displayName);
+    const isText = /text[ -]generation|chat|conversational/i.test(modality + " " + task + " " + tags.join(" ")) && !isImage;
     const inputModalities = ["text"];
     const outputModalities = isImage ? ["image"] : isText ? ["text"] : [];
     const useCases = isImage ? ["image-generation"] : isText
