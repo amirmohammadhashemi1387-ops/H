@@ -469,7 +469,7 @@ export async function generateCloudflareImage(
   if (!/^@cf\/[a-z0-9-]+\/[a-z0-9._-]+$/i.test(normalizedModelId)) {
     throw new Error("The selected model ID is not a valid Cloudflare Workers AI model ID.");
   }
-  const modelPath = normalizedModelId.split("/").map(encodeURIComponent).join("/");
+  const modelPath = normalizedModelId;
   const response = await fetch(normalizedAccountUrl + "/ai/run/" + modelPath, {
     method: "POST",
     headers: {
