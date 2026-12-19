@@ -97,12 +97,21 @@ function readCapabilities(json: string | null): ModelCapabilities {
           inputModalities: parsed.inputModalities,
           outputModalities: parsed.outputModalities,
           useCases: Array.isArray(parsed.useCases) ? parsed.useCases : [],
+          features: Array.isArray(parsed.features) ? parsed.features : [],
+          supportedParameters: Array.isArray(parsed.supportedParameters) ? parsed.supportedParameters : [],
           canChat: parsed.canChat === true,
           confidence: parsed.confidence === "provider" || parsed.confidence === "inferred"
             ? parsed.confidence
             : "unknown",
+          description: typeof parsed.description === "string" ? parsed.description : undefined,
+          owner: typeof parsed.owner === "string" ? parsed.owner : undefined,
+          createdAt: typeof parsed.createdAt === "number" ? parsed.createdAt : undefined,
+          promptPrice: typeof parsed.promptPrice === "string" ? parsed.promptPrice : undefined,
+          completionPrice: typeof parsed.completionPrice === "string" ? parsed.completionPrice : undefined,
           contextWindow: parsed.contextWindow,
-          maxOutputTokens: parsed.maxOutputTokens
+          maxOutputTokens: parsed.maxOutputTokens,
+          maxImagesPerRequest: parsed.maxImagesPerRequest,
+          maxImageBytes: parsed.maxImageBytes
         };
       }
     } catch { /* Older model rows may not have capability metadata yet. */ }
@@ -111,6 +120,8 @@ function readCapabilities(json: string | null): ModelCapabilities {
     inputModalities: [],
     outputModalities: [],
     useCases: [],
+    features: [],
+    supportedParameters: [],
     canChat: false,
     confidence: "unknown"
   };
@@ -144,7 +155,14 @@ function useCaseLabel(value: string, fa: boolean): string {
     "video-generation": ["ساخت ویدئو", "Video generation"],
     "semantic-search": ["جست‌وجوی معنایی", "Semantic search"],
     reranking: ["مرتب‌سازی نتایج", "Reranking"],
-    "content-moderation": ["بررسی محتوا", "Content moderation"]
+    "content-moderation": ["بررسی محتوا", "Content moderation"],
+    reasoning: ["استدلال پیشرفته", "Reasoning"],
+    ocr: ["استخراج متن از تصویر (OCR)", "OCR"],
+    "visual-question-answering": ["پاسخ‌گویی تصویری", "Visual Q&A"],
+    "document-understanding": ["درک اسناد", "Document understanding"],
+    "agentic-coding": ["برنامه‌نویسی عامل‌محور", "Agentic coding"],
+    "tool-use": ["فراخوانی ابزار", "Tool use"],
+    "structured-generation": ["تولید ساختاریافته", "Structured generation"]
   };
   return labels[value]?.[fa ? 0 : 1] ?? value;
 }
@@ -153,21 +171,35 @@ function joinLabels(values: string[], fa: boolean): string {
   return values.length ? values.map((value) => modalityLabel(value, fa)).join("، ") : (fa ? "نامشخص" : "Unknown");
 }
 
-function getModelKeyboard(rows: StoredModelRow[], fa: boolean) {
-  const inlineKeyboard = rows.map((row) => {
-    const caps = readCapabilities(row.capabilities_json);
-    const modelName = (row.display_name || row.model_id).slice(0, 42);
-    const canStartChat = caps.canChat && row.status === "available" &&
-      (!row.key_status || row.key_status === "saved");
-    return [{
-      text: canStartChat
-        ? (fa ? "💬 شروع چت · " : "💬 Chat · ") + modelName
-        : (fa ? "ℹ️ کاربرد · " : "ℹ️ Details · ") + modelName,
-      callback_data: (canStartChat ? "model:chat:" : "model:info:") + String(row.id),
-      style: canStartChat ? "primary" : "success"
-    }];
-  });
-  return { inline_keyboard: inlineKeyboard };
+function featureLabel(value: string, fa: boolean): string {
+  const labels: Record<string, [string, string]> = {
+    vision: ["بینایی و تحلیل تصویر", "Vision"],
+    "tool-use": ["فراخوانی ابزار", "Tool use"],
+    "structured-outputs": ["خروجی ساختاریافته", "Structured outputs"],
+    "json-mode": ["حالت JSON", "JSON mode"],
+    "json-object-mode": ["خروجی JSON Object", "JSON Object mode"],
+    "json-schema-mode": ["خروجی بر اساس JSON Schema", "JSON Schema mode"],
+    reasoning: ["استدلال پیشرفته", "Reasoning"],
+    streaming: ["پاسخ جریانی", "Streaming"],
+    "generation-controls": ["کنترل پارامترهای تولید", "Generation controls"],
+    multilingual: ["چندزبانه", "Multilingual"]
+  };
+  return labels[value]?.[fa ? 0 : 1] ?? value;
+}
+
+function getModelKeyboard(rows: StoredModelRow[], fa: boolean): Record<string, unknown> | undefined {
+  const inlineKeyboard = rows
+    .filter((row) => {
+      const caps = readCapabilities(row.capabilities_json);
+      return caps.canChat && row.status === "available" &&
+        (!row.key_status || row.key_status === "saved");
+    })
+    .map((row) => [{
+      text: (fa ? "💬 شروع چت · " : "💬 Chat · ") + (row.display_name || row.model_id).slice(0, 42),
+      callback_data: "model:chat:" + String(row.id),
+      style: "primary"
+    }]);
+  return inlineKeyboard.length ? { inline_keyboard: inlineKeyboard } : undefined;
 }
 
 function buildModelCatalogMessage(
@@ -185,7 +217,9 @@ function buildModelCatalogMessage(
     { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ورودی" : "Input", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "خروجی" : "Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
-    { text: fa ? "کاربرد" : "Use cases", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "کاربردها" : "Use cases", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "قابلیت‌های پیشرفته" : "Advanced features", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "ظرفیت و محدودیت‌ها" : "Limits", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "منبع" : "Source", is_header: true, align: "center", valign: "middle" }
   );
   const cells: Record<string, unknown>[][] = [headers];
@@ -193,20 +227,37 @@ function buildModelCatalogMessage(
   for (const row of rows) {
     const caps = readCapabilities(row.capabilities_json);
     const uses = caps.useCases.map((value) => useCaseLabel(value, fa));
+    const features = caps.features.map((value) => featureLabel(value, fa));
+    if (caps.supportedParameters.length) {
+      features.push((fa ? "پارامترها: " : "Parameters: ") + caps.supportedParameters.join(", "));
+    }
+    const limits = [
+      caps.contextWindow ? (fa ? "زمینه: " : "Context: ") + caps.contextWindow.toLocaleString() : "",
+      caps.maxOutputTokens ? (fa ? "حداکثر خروجی: " : "Max output: ") + caps.maxOutputTokens.toLocaleString() : "",
+      caps.maxImagesPerRequest ? (fa ? "تصویر در هر درخواست: " : "Images/request: ") + caps.maxImagesPerRequest : "",
+      caps.maxImageBytes ? (fa ? "حداکثر حجم تصویر: " : "Max image size: ") + Math.round(caps.maxImageBytes / (1024 * 1024)) + " MB" : "",
+      caps.promptPrice || caps.completionPrice
+        ? (fa ? "قیمت ورودی/خروجی: " : "Input/output price: ") + (caps.promptPrice || "—") + " / " + (caps.completionPrice || "—")
+        : "",
+      caps.owner ? (fa ? "سازنده: " : "Owner: ") + caps.owner : ""
+    ].filter(Boolean);
     const confidence = caps.confidence === "provider"
       ? (fa ? "رسمی" : "Provider")
       : caps.confidence === "inferred"
         ? (fa ? "تخمینی" : "Inferred")
         : (fa ? "نامشخص" : "Unknown");
+    const description = caps.description ? "\n" + caps.description.slice(0, 220) : "";
     const rowCells: Record<string, unknown>[] = [];
     if (includeProvider) {
       rowCells.push({ text: row.provider_name || "—", align: fa ? "right" : "left", valign: "middle" });
     }
     rowCells.push(
-      { text: (row.display_name || row.model_id).slice(0, 80) + "\n" + row.model_id.slice(0, 90), align: fa ? "right" : "left", valign: "middle" },
+      { text: (row.display_name || row.model_id).slice(0, 80) + "\n" + row.model_id.slice(0, 90) + description, align: fa ? "right" : "left", valign: "middle" },
       { text: joinLabels(caps.inputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
       { text: joinLabels(caps.outputModalities, fa), align: fa ? "right" : "left", valign: "middle" },
       { text: uses.length ? uses.join("، ") : (fa ? "کاربرد نامشخص" : "Unknown use"), align: fa ? "right" : "left", valign: "middle" },
+      { text: features.length ? features.join("، ") : (fa ? "قابلیت ثبت‌شده‌ای نیست" : "No feature metadata"), align: fa ? "right" : "left", valign: "middle" },
+      { text: limits.length ? limits.join("\n") : "—", align: fa ? "right" : "left", valign: "middle" },
       { text: confidence, align: "center", valign: "middle" }
     );
     cells.push(rowCells);
@@ -221,8 +272,8 @@ function buildModelCatalogMessage(
     {
       type: "paragraph",
       text: fa
-        ? "قابلیت‌ها از متادیتای ارائه‌دهنده خوانده شده‌اند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
-        : "Capabilities are read from provider metadata; estimated details are marked as inferred."
+        ? "مشخصات و قابلیت‌ها تا جایی که از API یا مستندات رسمی ارائه‌دهنده قابل دریافت باشند نمایش داده می‌شوند؛ موارد تخمینی با برچسب «تخمینی» مشخص‌اند."
+        : "Capabilities are shown from provider metadata and official model data where available; inferred details are labeled."
     },
     ...(rows.length >= 150 ? [{
       type: "paragraph",
@@ -241,8 +292,8 @@ function buildModelCatalogMessage(
     {
       type: "paragraph",
       text: fa
-        ? "در این نسخه، رابط چت ربات ورودی متنی را پردازش می‌کند. پشتیبانی مدل از تصویر/صوت/ویدئو لزوماً به معنی فعال بودن ارسال همان رسانه در چت ربات نیست."
-        : "The bot chat interface currently accepts text input. A model's image/audio/video capability does not mean those media inputs are already enabled in this bot."
+        ? "در چت، رسانه فقط وقتی به مدل فرستاده می‌شود که نوع ورودی آن در مشخصات مدل پشتیبانی شود. قابلیت‌های ابزار و خروجی ساختاریافته در جدول، توانایی API مدل را نشان می‌دهند و الزاماً به معنی فعال بودن ابزار خارجی در ربات نیست."
+        : "Media is forwarded only when the model declares support for that input. Tool and structured-output capabilities describe the model API; they do not imply external tools are already configured in this bot."
     }
   ];
   if (includeProgress) {
@@ -798,43 +849,6 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi)
       return;
     }
     await startModelChat(env, tg, chatId, user.id, modelRowId, lang);
-  } else if (data.startsWith("model:info:") && user) {
-    const modelRowId = Number(data.slice("model:info:".length));
-    if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) {
-      await tg.sendMessage(chatId, fa ? "شناسه مدل معتبر نیست." : "Invalid model identifier.");
-      return;
-    }
-    const model = await env.DB.prepare(
-      "SELECT m.model_id, m.display_name, k.provider_name, k.status AS key_status, " +
-      "c.capabilities_json FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
-      "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
-      "WHERE m.id=? AND k.user_id=?"
-    ).bind(modelRowId, user.id).first<{
-      model_id: string;
-      display_name: string | null;
-      provider_name: string;
-      key_status: string;
-      capabilities_json: string | null;
-    }>();
-    if (!model) {
-      await tg.sendMessage(chatId, fa ? "این مدل پیدا نشد." : "This model was not found.");
-      return;
-    }
-    const caps = readCapabilities(model.capabilities_json);
-    await tg.sendMessage(chatId,
-      (fa ? "ℹ️ اطلاعات مدل\n" : "ℹ️ Model details\n") +
-      (model.display_name || model.model_id) + "\n" +
-      (fa ? "ارائه‌دهنده: " : "Provider: ") + model.provider_name + "\n" +
-      (fa ? "ورودی: " : "Input: ") + joinLabels(caps.inputModalities, fa) + "\n" +
-      (fa ? "خروجی: " : "Output: ") + joinLabels(caps.outputModalities, fa) + "\n" +
-      (fa ? "کاربردها: " : "Use cases: ") +
-      (caps.useCases.length ? caps.useCases.map((item) => useCaseLabel(item, fa)).join("، ") : (fa ? "نامشخص" : "Unknown")) + "\n" +
-      (fa ? "اطمینان اطلاعات: " : "Metadata confidence: ") + caps.confidence + "\n" +
-      (fa ? "محدوده زمینه: " : "Context window: ") +
-      (caps.contextWindow ? caps.contextWindow.toLocaleString() : (fa ? "نامشخص" : "Unknown")) + "\n" +
-      (fa ? "حداکثر خروجی: " : "Max output: ") +
-      (caps.maxOutputTokens ? caps.maxOutputTokens.toLocaleString() : (fa ? "نامشخص" : "Unknown")) + "\n" +
-      (fa ? "وضعیت کلید: " : "API key status: ") + model.key_status);
   } else if (data === "chat:stop" && user) {
     await env.DB.prepare(
       "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
