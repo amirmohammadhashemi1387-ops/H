@@ -125,7 +125,7 @@ export async function generateTextReply(
     const usesNewTokenLimit = provider === "openai" && /^(gpt-5|gpt-6|o1|o3|o4)/i.test(modelId);
     const supportsGroqReasoning = provider === "groq" && /qwen3\.8-27b/i.test(modelId);
     const wantsJson = history.length > 0 &&
-      /(?:\bjson\b|جیسون|خروجی\\s+ساختاریافته)/i.test(history[history.length - 1].content);
+      /(?:\bjson\b|جیسون|خروجی\s+ساختاریافته)/i.test(history[history.length - 1].content);
     const messages = [
       { role: "system", content: systemPrompt },
       ...history.map((turn) => ({
@@ -146,10 +146,12 @@ export async function generateTextReply(
     body = {
       model: modelId,
       messages,
-      ...(usesNewTokenLimit
-        ? { max_completion_tokens: 1200 }
-        : { max_tokens: 1200 }),
-      ...(supportsGroqReasoning ? { reasoning_effort: "default", reasoning_format: "hidden" } : {}),
+      ...(supportsGroqReasoning
+        ? { max_completion_tokens: 16384 }
+        : usesNewTokenLimit
+          ? { max_completion_tokens: 1200 }
+          : { max_tokens: 1200 }),
+      ...(supportsGroqReasoning ? { reasoning_effort: "medium", reasoning_format: "hidden" } : {}),
       ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
     };
   }
