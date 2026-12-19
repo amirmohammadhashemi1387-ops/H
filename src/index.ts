@@ -844,10 +844,12 @@ async function handleActiveChatMessage(
       ).run();
     }
 
-    const chunks = splitTelegramText(result.text);
-    await tg.editMessageText(chatId, progress.message_id, chunks[0]);
-    for (let i = 1; i < chunks.length; i++) {
-      await tg.sendMessage(chatId, chunks[i]);
+    const [firstChunk, ...remainingChunks] = splitTelegramText(result.text);
+    if (firstChunk !== undefined) {
+      await tg.editMessageText(chatId, progress.message_id, firstChunk);
+      for (const chunk of remainingChunks) {
+        await tg.sendMessage(chatId, chunk);
+      }
     }
   } catch (error) {
     console.error("Model chat request failed:", error instanceof Error ? error.message : "unknown error");
