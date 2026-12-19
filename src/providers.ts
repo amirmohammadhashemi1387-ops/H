@@ -376,7 +376,17 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
   for (const raw of items) {
     const item = getObject(raw);
     if (!item) continue;
-    const rawId = getString(item.model_id) ?? getString(item.id);
+    // Prefer a runnable model path. Some account-catalog responses expose
+    // a UUID in model_id while the canonical @cf/author/name path is in name or id.
+    const candidates = [item.model_id, item.id, item.name]
+      .map((value) => getString(value)?.trim())
+      .filter((value): value is string => Boolean(value));
+    const canonicalId = candidates.find((value) => {
+      const candidate = value.replace(/^models\//i, "");
+      return /^@?cf\/[a-z0-9-]+\/[a-z0-9._-]+$/i.test(candidate) ||
+        /^[a-z0-9-]+\/[a-z0-9._-]+$/i.test(candidate);
+    });
+    const rawId = canonicalId ?? candidates[0];
     if (!rawId) continue;
     // Cloudflare's run endpoint expects the canonical @cf/ namespace.
     // Some catalog responses or previously stored entries may omit the leading @.
