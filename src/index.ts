@@ -2033,11 +2033,16 @@ async function sendAdminOptimization(
   };
   const lines = [
     (fa ? "📉 گزارش بهینه‌سازی — " : "📉 Optimization report — ") + periodLabel[period], "",
-    fa ? "خلاصه کل:" : "Overall summary:",
-    (fa ? "مصرف API: " : "API usage: ") + n(usage?.requests) + (fa ? " درخواست، " : " requests, ") +
-      n(usage?.tokens) + (fa ? " توکن" : " tokens"),
-    (fa ? "هزینه تخمینی مصرف: $" : "Estimated API cost: $") + (usage?.estimated_cost ?? 0).toFixed(6),
-    (fa ? "Cache Hit / Miss: " : "Cache Hit / Miss: ") + n(optimization?.cache_hits) + " / " + n(optimization?.cache_misses),
+    fa ? "📊 مصرف و آمار کلی:" : "📊 Overall usage & statistics:",
+    "",
+    (fa ? "مصرف API" : "API usage"),
+    (fa ? "تعداد درخواست: " : "Requests: ") + n(usage?.requests),
+    (fa ? "توکن مصرف‌شده: " : "Used tokens: ") + n(usage?.tokens),
+    (fa ? "هزینه تخمینی: $" : "Estimated cost: $") + (usage?.estimated_cost ?? 0).toFixed(6),
+    "",
+    (fa ? "آمار بهینه‌سازی" : "Optimization stats"),
+    "Cache Hit: " + n(optimization?.cache_hits),
+    "Cache Miss: " + n(optimization?.cache_misses),
     (fa ? "توکن ذخیره‌شده با Cache: " : "Tokens saved by cache: ") + n(optimization?.cached_tokens),
     (fa ? "توکن فشرده‌شده از تاریخچه: " : "History tokens compacted: ") + n(optimization?.compacted_tokens),
     (fa ? "صرفه‌جویی تخمینی Cache: $" : "Estimated cache savings: $") + (optimization?.estimated_saved_cost ?? 0).toFixed(6),
