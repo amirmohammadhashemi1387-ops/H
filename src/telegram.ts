@@ -1,6 +1,114 @@
 import { tr, type Language } from "./i18n";
 import type { TelegramApiResult } from "./types";
 
+export class TelegramApiError extends Error {
+  readonly method: string;
+  readonly statusCode: number;
+  readonly description: string;
+  readonly retryAfter?: number;
+
+  constructor(method: string, description: string, statusCode: number, retryAfter?: number) {
+    super("Telegram API error: " + description);
+    this.name = "TelegramApiError";
+    this.method = method;
+    this.description = description;
+    this.statusCode = statusCode;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export function isMessageNotModifiedError(error: unknown): boolean {
+  return error instanceof Error && error.message.toLowerCase().includes("message is not modified");
+}
+
+export function isExpiredCallbackQueryError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message.toLowerCase() : "";
+  return message.includes("query is too old") ||
+    message.includes("query id is invalid") ||
+    message.includes("response timeout expired");
+}
+
+export function isTelegramRateLimitError(error: unknown): boolean {
+  if (error instanceof TelegramApiError) {
+    return error.statusCode === 429 || error.retryAfter !== undefined ||
+      error.description.toLowerCase().includes("too many requests");
+  }
+  return error instanceof Error && /too many requests: retry after/i.test(error.message);
+}
+
+export interface TelegramEditOptions {
+  /** Skip a progress edit when the previous edit to this message happened less than this many milliseconds ago. */
+  minIntervalMs?: number;
+  /** Wait out an active rate-limit cooldown (up to maxCooldownWaitMs) instead of skipping this edit. */
+  waitForCooldown?: boolean;
+  /** When Telegram answers 429, wait retry_after milliseconds and retry the edit once. */
+  retryOnceAfterRateLimit?: boolean;
+  maxCooldownWaitMs?: number;
+}
+
+export interface TelegramEditState {
+  fingerprint: string;
+  at: number;
+}
+
+const EDIT_STATE_TTL_MS = 5 * 60_000;
+const DEFAULT_MAX_COOLDOWN_WAIT_MS = 12000;
+const editStates = new Map<string, TelegramEditState>();
+const chatCooldowns = new Map<string, number>();
+
+function editStateKey(chatId: number, messageId: number): string {
+  return chatId + ":" + messageId;
+}
+
+export function getTelegramEditState(chatId: number, messageId: number): TelegramEditState | undefined {
+  const key = editStateKey(chatId, messageId);
+  const state = editStates.get(key);
+  if (!state) return undefined;
+  if (Date.now() - state.at > EDIT_STATE_TTL_MS) {
+    editStates.delete(key);
+    return undefined;
+  }
+  return state;
+}
+
+export function seedTelegramEditState(
+  chatId: number,
+  messageId: number,
+  state: TelegramEditState | undefined
+): void {
+  if (!state || typeof state.fingerprint !== "string" || !Number.isFinite(state.at)) return;
+  editStates.set(editStateKey(chatId, messageId), {
+    fingerprint: state.fingerprint,
+    at: state.at
+  });
+}
+
+function rememberEditState(chatId: number, messageId: number, fingerprint: string): void {
+  editStates.set(editStateKey(chatId, messageId), { fingerprint, at: Date.now() });
+  if (editStates.size > 500) {
+    const cutoff = Date.now() - EDIT_STATE_TTL_MS;
+    for (const [key, state] of editStates) {
+      if (state.at < cutoff) editStates.delete(key);
+    }
+  }
+}
+
+function fingerprintPayload(method: string, body: Record<string, unknown>): string {
+  const serialized = method + "\n" + JSON.stringify(body);
+  let hashA = 0x811c9dc5;
+  let hashB = 0x9e3779b9;
+  for (let index = 0; index < serialized.length; index++) {
+    const code = serialized.charCodeAt(index);
+    hashA = Math.imul(hashA ^ code, 16777619) >>> 0;
+    hashB = (Math.imul(hashB ^ code, 2246822519) + 0x9e3779b9) >>> 0;
+  }
+  return serialized.length.toString(36) + ":" + hashA.toString(36) + ":" + hashB.toString(36);
+}
+
+function sleep(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
 export class TelegramApi {
   private readonly base: string;
   private readonly token: string;
@@ -18,9 +126,19 @@ export class TelegramApi {
       // Telegram calls must not hold up background model testing indefinitely.
       signal: AbortSignal.timeout(8000)
     });
-    const data = await response.json() as TelegramApiResult<T>;
+    let data: TelegramApiResult<T>;
+    try {
+      data = await response.json() as TelegramApiResult<T>;
+    } catch {
+      throw new TelegramApiError(method, response.statusText || "Invalid Telegram response", response.status);
+    }
     if (!response.ok || !data.ok) {
-      throw new Error("Telegram API error: " + (data.description ?? response.statusText));
+      const description = data.description ?? response.statusText ?? "Telegram request failed.";
+      const statusCode = typeof data.error_code === "number" ? data.error_code : response.status;
+      const retryAfter = typeof data.parameters?.retry_after === "number"
+        ? data.parameters.retry_after
+        : undefined;
+      throw new TelegramApiError(method, description, statusCode, retryAfter);
     }
     return data.result as T;
   }
@@ -66,9 +184,22 @@ export class TelegramApi {
       body: form,
       signal: AbortSignal.timeout(30000)
     });
-    const data = await response.json() as TelegramApiResult<{ message_id: number }>;
+    let data: TelegramApiResult<{ message_id: number }>;
+    try {
+      data = await response.json() as TelegramApiResult<{ message_id: number }>;
+    } catch {
+      throw new TelegramApiError("sendPhoto", response.statusText || "Invalid Telegram response", response.status);
+    }
     if (!response.ok || !data.ok) {
-      throw new Error("Telegram photo upload failed: " + (data.description ?? response.statusText));
+      const retryAfter = typeof data.parameters?.retry_after === "number"
+        ? data.parameters.retry_after
+        : undefined;
+      throw new TelegramApiError(
+        "sendPhoto",
+        data.description ?? response.statusText ?? "Telegram photo upload failed",
+        typeof data.error_code === "number" ? data.error_code : response.status,
+        retryAfter
+      );
     }
     return data.result as { message_id: number };
   }
@@ -98,7 +229,8 @@ export class TelegramApi {
     chatId: number,
     messageId: number,
     richMessage: Record<string, unknown>,
-    replyMarkup?: unknown
+    replyMarkup?: unknown,
+    options?: TelegramEditOptions
   ) {
     const body: Record<string, unknown> = {
       chat_id: chatId,
@@ -106,18 +238,88 @@ export class TelegramApi {
       rich_message: richMessage
     };
     if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
-    return this.call("editMessageText", body);
+    return this.performEdit("editMessageText", body, options);
   }
 
-  async editMessageText(chatId: number, messageId: number, text: string, replyMarkup?: unknown) {
+  async editMessageText(
+    chatId: number,
+    messageId: number,
+    text: string,
+    replyMarkup?: unknown,
+    options?: TelegramEditOptions
+  ) {
     const body: Record<string, unknown> = { chat_id: chatId, message_id: messageId, text };
     if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
+    return this.performEdit("editMessageText", body, options);
+  }
+
+  private async performEdit(
+    method: string,
+    body: Record<string, unknown>,
+    options: TelegramEditOptions = {}
+  ): Promise<unknown> {
+    const chatId = typeof body.chat_id === "number" ? body.chat_id : 0;
+    const messageId = typeof body.message_id === "number" ? body.message_id : 0;
+    const fingerprint = fingerprintPayload(method, body);
+    const previous = getTelegramEditState(chatId, messageId);
+    // The same content and keyboard are already shown on this message: skip the API call.
+    if (previous && previous.fingerprint === fingerprint) return undefined;
+    const minIntervalMs = options.minIntervalMs ?? 0;
+    if (previous && minIntervalMs > 0 && Date.now() - previous.at < minIntervalMs) {
+      return undefined;
+    }
+
+    const maxCooldownWaitMs = options.maxCooldownWaitMs ?? DEFAULT_MAX_COOLDOWN_WAIT_MS;
+    const cooldownKey = String(chatId);
+    const cooldownUntil = chatCooldowns.get(cooldownKey) ?? 0;
+    if (cooldownUntil > Date.now()) {
+      const remaining = cooldownUntil - Date.now();
+      if (options.waitForCooldown && remaining <= maxCooldownWaitMs) {
+        await sleep(remaining);
+      } else {
+        return undefined;
+      }
+    }
+
     try {
-      return await this.call("editMessageText", body);
+      const result = await this.call(method, body);
+      rememberEditState(chatId, messageId, fingerprint);
+      chatCooldowns.delete(cooldownKey);
+      return result;
     } catch (error) {
-      // Telegram returns 400 when the requested text and keyboard are already identical.
-      // Treat this idempotent edit as success so repeated button clicks don't show an error.
-      if (error instanceof Error && error.message.toLowerCase().includes("message is not modified")) {
+      if (isMessageNotModifiedError(error)) {
+        rememberEditState(chatId, messageId, fingerprint);
+        return undefined;
+      }
+      if (isTelegramRateLimitError(error)) {
+        const retryAfterSeconds = error instanceof TelegramApiError &&
+          typeof error.retryAfter === "number" && error.retryAfter > 0
+          ? error.retryAfter
+          : 5;
+        chatCooldowns.set(cooldownKey, Date.now() + retryAfterSeconds * 1000);
+        if (options.retryOnceAfterRateLimit && retryAfterSeconds * 1000 <= maxCooldownWaitMs) {
+          await sleep(retryAfterSeconds * 1000);
+          try {
+            const result = await this.call(method, body);
+            rememberEditState(chatId, messageId, fingerprint);
+            chatCooldowns.delete(cooldownKey);
+            return result;
+          } catch (retryError) {
+            if (isMessageNotModifiedError(retryError)) {
+              rememberEditState(chatId, messageId, fingerprint);
+              return undefined;
+            }
+            if (isTelegramRateLimitError(retryError)) {
+              const nextRetryAfter = retryError instanceof TelegramApiError &&
+                typeof retryError.retryAfter === "number" && retryError.retryAfter > 0
+                ? retryError.retryAfter
+                : retryAfterSeconds;
+              chatCooldowns.set(cooldownKey, Date.now() + nextRetryAfter * 1000);
+              return undefined;
+            }
+            throw retryError;
+          }
+        }
         return undefined;
       }
       throw error;
