@@ -13,6 +13,16 @@ database_name = "api-getaway-db"
 database_id = "b32bad6d-615b-409b-9c98-0bfe19905955"
 migrations_dir = "migrations"
 
+[previews.vars]
+APP_NAME = "API getaway"
+DEFAULT_LANGUAGE = "both"
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "api-getaway-preview"
+database_id = "57947dc8-25ac-44d5-997a-df7d13f00cf3"
+migrations_dir = "migrations"
+
 [observability]
 enabled = true
 
