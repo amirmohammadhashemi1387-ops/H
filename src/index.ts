@@ -347,7 +347,17 @@ async function sendModelCatalogPage(
     "transcription", "embeddings", "reranking", "translation", "classification", "moderation",
     "ocr", "decisions", "other"
   ];
+  const statusOrder: Record<string, number> = {
+    available: 0,
+    unavailable: 1,
+    untested: 2,
+    not_chat: 3
+  };
   const sortedRows = [...result.results].sort((a, b) => {
+    // Keep verified healthy models ahead of failed and not-yet-tested models.
+    // Category grouping is applied only within each health/status group.
+    const statusDiff = (statusOrder[a.status] ?? 4) - (statusOrder[b.status] ?? 4);
+    if (statusDiff !== 0) return statusDiff;
     const aCategory = readCapabilities(a.capabilities_json).categories[0] ?? "other";
     const bCategory = readCapabilities(b.capabilities_json).categories[0] ?? "other";
     const categoryDiff = categoryOrder.indexOf(aCategory) - categoryOrder.indexOf(bCategory);
