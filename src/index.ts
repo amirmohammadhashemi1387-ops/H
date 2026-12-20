@@ -2458,101 +2458,75 @@ async function sendAdminOptimization(
   });
   const percentLabel = (value: number | null | undefined) =>
     value == null ? (fa ? "نامشخص" : "N/A") : value.toFixed(1) + "%";
-  const savingsCells: Record<string, unknown>[][] = [[
-    { text: fa ? "شاخص" : "Metric", is_header: true, align, valign: "middle" },
-    { text: fa ? "مقدار" : "Value", is_header: true, align: "center", valign: "middle" }
-  ]];
-  if (!tokenSavings.hasTrackingData) {
-    savingsCells.push([
-      { text: fa
-        ? "هنوز داده‌ای برای محاسبه صرفه‌جویی توکن در این بازه ثبت نشده است."
-        : "No token-saving data has been recorded for this period yet.",
-        align, valign: "middle", colspan: 2 }
-    ]);
-  } else {
-    savingsCells.push(
-      [
-        { text: fa ? "کل توکن‌های صرفه‌جویی‌شده" : "Total tokens saved", align, valign: "middle" },
-        { text: n(tokenSavings.totalTokensSaved), align: "center", valign: "middle" }
-      ],
-      [
-        { text: fa
-            ? "صرفه‌جویی با پاسخ Cache (" + n(optimization?.cache_hits) + " مورد)"
-            : "Saved by response cache (" + n(optimization?.cache_hits) + " hits)",
-          align, valign: "middle" },
-        { text: n(tokenSavings.cachedTokensSaved), align: "center", valign: "middle" }
-      ],
-      [
-        { text: fa ? "صرفه‌جویی با فشرده‌سازی تاریخچه (تخمینی)" : "Saved by history compaction (estimated)", align, valign: "middle" },
-        { text: n(tokenSavings.compactedTokensSaved), align: "center", valign: "middle" }
-      ],
-      [
-        { text: fa ? "توکن مصرفی واقعی API" : "Actual API tokens used", align, valign: "middle" },
-        { text: n(tokenSavings.actualTokensUsed), align: "center", valign: "middle" }
-      ],
-      [
-        { text: fa ? "مبنای تخمینی (مصرفی + صرفه‌جویی)" : "Estimated baseline (used + saved)", align, valign: "middle" },
-        { text: n(tokenSavings.baselineTokens), align: "center", valign: "middle" }
-      ],
-      [
-        { text: fa ? "درصد صرفه‌جویی از مبنا" : "Saved vs. baseline", align, valign: "middle" },
-        { text: percentLabel(tokenSavings.savedPercent), align: "center", valign: "middle" }
-      ]
-    );
-  }
-  const overallCells: Record<string, unknown>[][] = [
+  const bypassCount = Number(optimization?.thinking_bypasses ?? 0) + Number(optimization?.attachment_bypasses ?? 0);
+  const bypassNote = bypassCount > 0
+    ? " · " + (fa ? "مستثنا: " : "bypass: ") + n(optimization?.thinking_bypasses) + (fa ? " Thinking / " : " thinking / ") +
+      n(optimization?.attachment_bypasses) + (fa ? " پیوست" : " attach")
+    : "";
+  const savingsBreakdown = tokenSavings.hasTrackingData
+    ? n(tokenSavings.totalTokensSaved) + " (" + (fa ? "Cache " : "cache ") + n(tokenSavings.cachedTokensSaved) +
+      " · " + (fa ? "فشرده‌سازی " : "compaction ") + n(tokenSavings.compactedTokensSaved) + ")"
+    : "— (" + (fa ? "ثبت نشده" : "not tracked yet") + ")";
+  const summaryCells: Record<string, unknown>[][] = [
     [
       { text: fa ? "شاخص" : "Metric", is_header: true, align, valign: "middle" },
       { text: fa ? "مقدار" : "Value", is_header: true, align: "center", valign: "middle" }
     ],
-    [{ text: fa ? "درخواست‌های واقعی API" : "Actual API requests", align, valign: "middle" }, { text: n(usage?.requests), align: "center", valign: "middle" }],
-    [{ text: fa ? "توکن مصرف‌شده" : "Used tokens", align, valign: "middle" }, { text: n(usage?.tokens), align: "center", valign: "middle" }],
-    [{ text: fa ? "هزینه تخمینی API (قیمت‌های معتبر)" : "Estimated API cost (known prices)", align, valign: "middle" }, { text: knownMoney(usage?.estimated_cost, Number(usage?.priced_requests ?? 0)), align: "center", valign: "middle" }],
-    [{ text: fa ? "درخواست‌های دارای قیمت معتبر" : "Requests with known pricing", align, valign: "middle" }, { text: n(usage?.priced_requests) + " / " + n(usage?.requests), align: "center", valign: "middle" }],
-    [{ text: "Cache Hit", align, valign: "middle" }, { text: n(optimization?.cache_hits), align: "center", valign: "middle" }],
-    [{ text: "Cache Miss", align, valign: "middle" }, { text: n(optimization?.cache_misses), align: "center", valign: "middle" }],
-    [{ text: fa ? "توکن ذخیره‌شده با Cache" : "Tokens saved by cache", align, valign: "middle" }, { text: n(optimization?.cached_tokens), align: "center", valign: "middle" }],
-    [{ text: fa ? "درخواست‌های مستثنا به‌دلیل Thinking" : "Cache bypassed by Thinking", align, valign: "middle" }, { text: n(optimization?.thinking_bypasses), align: "center", valign: "middle" }],
-    [{ text: fa ? "درخواست‌های مستثنا به‌دلیل پیوست" : "Cache bypassed by attachments", align, valign: "middle" }, { text: n(optimization?.attachment_bypasses), align: "center", valign: "middle" }],
-    [{ text: fa ? "توکن فشرده‌شده از تاریخچه" : "History tokens compacted", align, valign: "middle" }, { text: n(optimization?.compacted_tokens), align: "center", valign: "middle" }],
-    [{ text: fa ? "صرفه‌جویی تخمینی هزینه Cache" : "Estimated cache cost savings", align, valign: "middle" }, { text: money(optimization?.estimated_saved_cost), align: "center", valign: "middle" }]
+    [
+      { text: fa ? "درخواست‌ها" : "Requests", align, valign: "middle" },
+      { text: n(usage?.requests) + " (" + n(usage?.priced_requests) + (fa ? " قیمت‌دار)" : " priced)"), align: "center", valign: "middle" }
+    ],
+    [
+      { text: fa ? "توکن مصرف‌شده" : "Tokens used", align, valign: "middle" },
+      { text: n(usage?.tokens), align: "center", valign: "middle" }
+    ],
+    [
+      { text: fa ? "توکن‌های صرفه‌جویی‌شده" : "Tokens saved", align, valign: "middle" },
+      { text: savingsBreakdown, align: "center", valign: "middle" }
+    ],
+    [
+      { text: fa ? "صرفه‌جویی از مبنا" : "Saved vs. baseline", align, valign: "middle" },
+      { text: percentLabel(tokenSavings.savedPercent), align: "center", valign: "middle" }
+    ],
+    [
+      { text: fa ? "Cache (موفق / ناموفق)" : "Cache (Hit / Miss)", align, valign: "middle" },
+      { text: n(optimization?.cache_hits) + " / " + n(optimization?.cache_misses) + bypassNote, align: "center", valign: "middle" }
+    ],
+    [
+      { text: fa ? "هزینه تخمینی (قیمت‌های معتبر)" : "Est. cost (known prices)", align, valign: "middle" },
+      { text: knownMoney(usage?.estimated_cost, Number(usage?.priced_requests ?? 0)), align: "center", valign: "middle" }
+    ],
+    [
+      { text: fa ? "صرفه‌جویی تخمینی هزینه Cache" : "Est. cache cost saved", align, valign: "middle" },
+      { text: money(optimization?.estimated_saved_cost), align: "center", valign: "middle" }
+    ]
   ];
   const modelCells: Record<string, unknown>[][] = [[
     { text: fa ? "مدل" : "Model", is_header: true, align, valign: "middle" },
-    { text: fa ? "درخواست" : "Requests", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "توکن مصرفی" : "Used tokens", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "هزینه تخمینی" : "Est. API cost", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "قیمت‌گذاری" : "Priced", is_header: true, align: "center", valign: "middle" },
-    { text: "Hit / Miss", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "توکن Cache" : "Cached tokens", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "توکن فشرده‌شده" : "Compacted tokens", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "کل صرفه‌جویی" : "Total saved", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "هزینه ذخیره‌شده (تخمینی)" : "Est. cost saved", is_header: true, align: "center", valign: "middle" }
+    { text: fa ? "درخواست / توکن" : "Req / Used", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "صرفه‌جویی" : "Saved", is_header: true, align: "center", valign: "middle" },
+    { text: "Cache H/M", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "هزینه" : "Cost", is_header: true, align: "center", valign: "middle" }
   ]];
   for (const row of rows.results) {
     modelCells.push([
       { text: row.model_id || (fa ? "نامشخص" : "Unknown"), align, valign: "middle" },
-      { text: n(row.requests), align: "center", valign: "middle" },
-      { text: n(row.tokens), align: "center", valign: "middle" },
-      { text: knownMoney(row.cost, row.priced_requests), align: "center", valign: "middle" },
-      { text: n(row.priced_requests) + " / " + n(row.requests), align: "center", valign: "middle" },
-      { text: n(row.hits) + " / " + n(row.misses), align: "center", valign: "middle" },
-      { text: n(row.cached_tokens), align: "center", valign: "middle" },
-      { text: n(row.compacted_tokens), align: "center", valign: "middle" },
+      { text: n(row.requests) + " / " + n(row.tokens), align: "center", valign: "middle" },
       { text: n(row.saved_tokens), align: "center", valign: "middle" },
-      { text: money(row.saved_cost), align: "center", valign: "middle" }
+      { text: n(row.hits) + " / " + n(row.misses), align: "center", valign: "middle" },
+      { text: knownMoney(row.cost, row.priced_requests), align: "center", valign: "middle" }
     ]);
   }
   if (!rows.results.length) {
     modelCells.push([
       { text: fa ? "هنوز داده‌ای ثبت نشده است." : "No metrics recorded yet.", align, valign: "middle" },
-      { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
+      { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
     ]);
   }
   const comparisonCells: Record<string, unknown>[][] = [[
     { text: fa ? "شاخص" : "Metric", is_header: true, align, valign: "middle" },
-    { text: fa ? "قبل از بهینه‌سازی" : "Before", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "بعد از بهینه‌سازی" : "After", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "قبل" : "Before", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "بعد" : "After", is_header: true, align: "center", valign: "middle" },
     { text: fa ? "تغییر" : "Change", is_header: true, align: "center", valign: "middle" }
   ]];
   const comparisonNumber = (value: number | null | undefined) => value ?? 0;
@@ -2579,49 +2553,14 @@ async function sendAdminOptimization(
     const afterRequests = comparisonNumber(afterUsage.requests);
     const beforeTokens = comparisonNumber(beforeUsage.tokens);
     const afterTokens = comparisonNumber(afterUsage.tokens);
-    const beforeCost = comparisonNumber(beforeUsage.estimated_cost);
-    const afterCost = comparisonNumber(afterUsage.estimated_cost);
-    const beforePriced = comparisonNumber(beforeUsage.priced_requests);
-    const afterPriced = comparisonNumber(afterUsage.priced_requests);
     addComparisonRow(fa ? "درخواست‌های API" : "API requests", beforeRequests, afterRequests, n);
     addComparisonRow(fa ? "مجموع توکن مصرفی" : "Total tokens used", beforeTokens, afterTokens, n);
     addComparisonRow(
-      fa ? "میانگین توکن به‌ازای درخواست" : "Average tokens per request",
+      fa ? "میانگین توکن به‌ازای درخواست" : "Avg tokens/request",
       beforeRequests ? beforeTokens / beforeRequests : 0,
       afterRequests ? afterTokens / afterRequests : 0,
       (value) => n(Math.round(value))
     );
-    comparisonCells.push([
-      { text: fa ? "هزینه تخمینی (قیمت‌های معتبر)" : "Estimated cost (known prices)", align, valign: "middle" },
-      { text: knownMoney(beforeCost, beforePriced), align: "center", valign: "middle" },
-      { text: knownMoney(afterCost, afterPriced), align: "center", valign: "middle" },
-      { text: beforePriced > 0 && afterPriced > 0
-        ? comparisonChange(beforeCost, afterCost)
-        : (fa ? "داده قیمت کافی نیست" : "Insufficient pricing data"), align: "center", valign: "middle" }
-    ]);
-    comparisonCells.push([
-      { text: fa ? "میانگین هزینه هر درخواست قیمت‌گذاری‌شده" : "Average cost per priced request", align, valign: "middle" },
-      { text: beforePriced > 0 ? money(beforeCost / beforePriced) : (fa ? "نامشخص" : "N/A"), align: "center", valign: "middle" },
-      { text: afterPriced > 0 ? money(afterCost / afterPriced) : (fa ? "نامشخص" : "N/A"), align: "center", valign: "middle" },
-      { text: beforePriced > 0 && afterPriced > 0
-        ? comparisonChange(beforeCost / beforePriced, afterCost / afterPriced)
-        : (fa ? "داده قیمت کافی نیست" : "Insufficient pricing data"), align: "center", valign: "middle" }
-    ]);
-    addComparisonRow(
-      fa ? "درخواست‌های دارای قیمت معتبر" : "Requests with known pricing",
-      beforePriced, afterPriced, n, false
-    );
-    addComparisonRow(fa ? "Cache Hit" : "Cache hits", comparisonNumber(beforeOptimization.cache_hits), comparisonNumber(afterOptimization.cache_hits), n, false);
-    const beforeCacheAttempts = comparisonNumber(beforeOptimization.cache_hits) + comparisonNumber(beforeOptimization.cache_misses);
-    const afterCacheAttempts = comparisonNumber(afterOptimization.cache_hits) + comparisonNumber(afterOptimization.cache_misses);
-    addComparisonRow(
-      fa ? "نرخ موفقیت Cache" : "Cache hit rate",
-      beforeCacheAttempts ? comparisonNumber(beforeOptimization.cache_hits) / beforeCacheAttempts * 100 : 0,
-      afterCacheAttempts ? comparisonNumber(afterOptimization.cache_hits) / afterCacheAttempts * 100 : 0,
-      (value) => value.toFixed(1) + "%"
-    , false);
-    addComparisonRow(fa ? "توکن ذخیره‌شده با Cache" : "Tokens saved by cache", comparisonNumber(beforeOptimization.cached_tokens), comparisonNumber(afterOptimization.cached_tokens), n, false);
-    addComparisonRow(fa ? "توکن ذخیره‌شده با فشرده‌سازی" : "Tokens saved by compaction", comparisonNumber(beforeOptimization.compacted_tokens), comparisonNumber(afterOptimization.compacted_tokens), n, false);
     const beforeSaved = comparisonNumber(beforeOptimization.cached_tokens) + comparisonNumber(beforeOptimization.compacted_tokens);
     const afterSaved = comparisonNumber(afterOptimization.cached_tokens) + comparisonNumber(afterOptimization.compacted_tokens);
     addComparisonRow(fa ? "کل توکن‌های صرفه‌جویی‌شده" : "Total tokens saved", beforeSaved, afterSaved, n, false);
@@ -2632,44 +2571,47 @@ async function sendAdminOptimization(
     const beforeSavedPercent = beforeSavingsTracked && beforeBaseline > 0 ? beforeSaved / beforeBaseline * 100 : null;
     const afterSavedPercent = afterSavingsTracked && afterBaseline > 0 ? afterSaved / afterBaseline * 100 : null;
     comparisonCells.push([
-      { text: fa ? "درصد صرفه‌جویی از مبنا" : "Token savings vs. baseline", align, valign: "middle" },
+      { text: fa ? "صرفه‌جویی از مبنا" : "Saved vs. baseline", align, valign: "middle" },
       { text: percentLabel(beforeSavedPercent), align: "center", valign: "middle" },
       { text: percentLabel(afterSavedPercent), align: "center", valign: "middle" },
       { text: beforeSavedPercent !== null && afterSavedPercent !== null
         ? comparisonChange(beforeSavedPercent, afterSavedPercent, false)
         : (fa ? "داده کافی نیست" : "Insufficient data"), align: "center", valign: "middle" }
     ]);
-    addComparisonRow(fa ? "صرفه‌جویی تخمینی هزینه Cache" : "Estimated cache cost savings", comparisonNumber(beforeOptimization.estimated_saved_cost), comparisonNumber(afterOptimization.estimated_saved_cost), money, false);
+    const beforeCacheAttempts = comparisonNumber(beforeOptimization.cache_hits) + comparisonNumber(beforeOptimization.cache_misses);
+    const afterCacheAttempts = comparisonNumber(afterOptimization.cache_hits) + comparisonNumber(afterOptimization.cache_misses);
+    addComparisonRow(
+      fa ? "نرخ موفقیت Cache" : "Cache hit rate",
+      beforeCacheAttempts ? comparisonNumber(beforeOptimization.cache_hits) / beforeCacheAttempts * 100 : 0,
+      afterCacheAttempts ? comparisonNumber(afterOptimization.cache_hits) / afterCacheAttempts * 100 : 0,
+      (value) => value.toFixed(1) + "%",
+      false
+    );
   } else {
     comparisonCells.push([
-      { text: fa ? "برای مقایسه، حداقل یک دقیقه داده پس از فعال‌شدن نسخه جدید لازم است." : "At least one minute of post-release data is required for comparison.", align, valign: "middle", colspan: 4 }
+      { text: fa ? "داده کافی برای مقایسه ثبت نشده است." : "Not enough data for comparison yet.", align, valign: "middle", colspan: 4 }
     ]);
   }
-  const comparisonDurationLabel = hasComparisonWindow
-    ? (comparisonDuration / 3600000).toFixed(1) + (fa ? " ساعت" : " hours")
-    : "—";
+  const comparisonWindowLabel = hasComparisonWindow
+    ? comparisonDuration >= 3600000
+      ? (comparisonDuration / 3600000).toFixed(1).replace(/\.0$/, "") + (fa ? " ساعته" : "h")
+      : Math.max(1, Math.round(comparisonDuration / 60000)) + (fa ? " دقیقه‌ای" : "m")
+    : "";
+  const comparisonCaption = hasComparisonWindow
+    ? (fa
+        ? "نسخه " + (latestRelease?.label ?? "—") + " · بازه " + comparisonWindowLabel
+        : "Release " + (latestRelease?.label ?? "—") + " · " + comparisonWindowLabel + " window")
+    : (fa ? "داده کافی برای مقایسه نیست" : "Not enough data yet");
   const richMessage = {
     blocks: [
       { type: "heading", size: 2, text: (fa ? "📉 گزارش بهینه‌سازی — " : "📉 Optimization report — ") + periodLabel[period] },
-      { type: "heading", size: 3, text: fa ? "💾 صرفه‌جویی توکن" : "💾 Token savings" },
-      { type: "table", caption: fa ? "خلاصه صرفه‌جویی توکن" : "Token savings summary", is_bordered: true, is_striped: true, is_compact: true, cells: savingsCells },
+      { type: "table", caption: fa ? "📊 خلاصه" : "📊 Summary", is_bordered: true, is_striped: true, is_compact: true, cells: summaryCells },
+      { type: "heading", size: 3, text: fa ? "📈 قبل و بعد" : "📈 Before/after" },
+      { type: "table", caption: comparisonCaption, is_bordered: true, is_striped: true, is_compact: true, cells: comparisonCells },
+      { type: "table", caption: fa ? "🤖 هر مدل" : "🤖 Per-model", is_bordered: true, is_striped: true, is_compact: true, cells: modelCells },
       { type: "paragraph", text: fa
-        ? "کل صرفه‌جویی = صرفه‌جویی پاسخ‌های Cache + فشرده‌سازی تاریخچه (تخمینی). درصد از نسبت صرفه‌جویی به «توکن مصرفی واقعی + صرفه‌جویی» محاسبه می‌شود و فقط داده‌های ثبت‌شده را شامل می‌شود."
-        : "Total saved = tokens saved by response cache + history compaction (estimated). The percentage is total saved divided by (actual API tokens used + total saved) and only includes recorded data." },
-      { type: "heading", size: 3, text: fa ? "📊 مصرف و آمار کلی" : "📊 Overall usage & statistics" },
-      { type: "table", caption: fa ? "خلاصه مصرف و بهینه‌سازی" : "Usage and optimization summary", is_bordered: true, is_striped: true, is_compact: true, cells: overallCells },
-      { type: "heading", size: 3, text: fa ? "📈 مقایسه قبل و بعد از آخرین بهینه‌سازی" : "📈 Before/after latest optimization" },
-      { type: "paragraph", text: hasComparisonWindow
-        ? (fa ? "نسخه: " : "Release: ") + (latestRelease?.label ?? "—") + " | " +
-          (fa ? "مدت هر بازه: " : "Length of each window: ") + comparisonDurationLabel +
-          (fa ? "؛ بازه قبل بلافاصله پیش از فعال‌سازی و بازه بعد از زمان فعال‌سازی محاسبه شده است." : "; the before window ends at activation and the after window starts at activation.")
-        : (fa ? "هنوز داده کافی پس از آخرین فعال‌سازی برای مقایسه وجود ندارد." : "Not enough post-release data is available yet.") },
-      { type: "table", caption: fa ? "شاخص‌های واقعی قبل و بعد" : "Measured before/after metrics", is_bordered: true, is_striped: true, is_compact: true, cells: comparisonCells },
-      { type: "heading", size: 3, text: fa ? "جزئیات مصرف هر مدل" : "Per-model breakdown" },
-      { type: "table", caption: fa ? "جدول جزئیات مدل‌ها" : "Per-model details", is_bordered: true, is_striped: true, is_compact: true, cells: modelCells },
-      { type: "paragraph", text: fa
-        ? "هزینه‌ها تخمینی و بر اساس قیمت کاتالوگ‌اند؛ پاسخ Cache شده در مصرف واقعی API شمرده نمی‌شود. صرفه‌جویی فشرده‌سازی از تخمین محلی توکن‌ها به‌دست می‌آید."
-        : "Costs are estimates based on catalogue pricing; cached replies are not counted as actual provider API usage. Compaction savings come from a local token estimate." }
+        ? "پاسخ‌های Cache در مصرف API شمرده نمی‌شوند؛ فشرده‌سازی و هزینه‌ها تخمینی‌اند."
+        : "Cached replies are excluded from API usage; compaction and costs are estimates." }
     ],
     is_rtl: fa
   };
