@@ -1,6 +1,9 @@
 name: Deploy Production Bot
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       confirm_production:
@@ -17,7 +20,7 @@ concurrency:
 
 jobs:
   deploy-production:
-    if: ${{ inputs.confirm_production == 'DEPLOY-PRODUCTION' }}
+    if: ${{ github.event_name == 'push' || inputs.confirm_production == 'DEPLOY-PRODUCTION' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
