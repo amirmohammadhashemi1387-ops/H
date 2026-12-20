@@ -5,6 +5,7 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, generateCloudflareImage, type ModelCapabilities } from "./providers";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, writeChatResponseCache } from "./optimization";
+import { provisionLiteLLMModels } from "./litellm";
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -867,6 +868,30 @@ async function verifyKeyAndReport(
     return;
   }
 
+  let centralRouting: { teamId: string; virtualKey: string; aliases: Array<{ modelId: string; alias: string }> } | null = null;
+  if (env.LITELLM_BASE_URL && env.LITELLM_MASTER_KEY && provider !== "cloudflare" && provider !== "litellm") {
+    try {
+      const existing = await env.DB.prepare(
+        "SELECT litellm_team_id FROM user_api_keys WHERE id=? AND user_id=?"
+      ).bind(keyId, userId).first<{ litellm_team_id: string | null }>();
+      centralRouting = await provisionLiteLLMModels(
+        env, keyId, provider, baseUrl, apiKey,
+        check.models.filter((model) => model.capabilities.canChat).map((model) => ({ id: model.id, displayName: model.displayName })),
+        existing?.litellm_team_id ?? undefined
+      );
+      const encryptedProxyKey = await encryptSecret(centralRouting.virtualKey, env.ENCRYPTION_MASTER_KEY);
+      await env.DB.prepare(
+        "UPDATE user_api_keys SET litellm_team_id=?, litellm_key_ciphertext=?, litellm_key_iv=? WHERE id=? AND user_id=?"
+      ).bind(centralRouting.teamId, encryptedProxyKey.ciphertext, encryptedProxyKey.iv, keyId, userId).run();
+    } catch (error) {
+      console.error("Central LiteLLM provisioning failed:", error instanceof Error ? error.message : "unknown error");
+      await updateLiveReport(tg, chatId, progressMessageId, language, "done", "done", "failed",
+        fa ? "ثبت مدل‌ها در LiteLLM مرکزی ناموفق بود؛ برای جلوگیری از ارسال مستقیم کلید، این اتصال فعال نشد." :
+        "Central LiteLLM provisioning failed; this connection was not enabled to avoid bypassing the proxy.");
+      return;
+    }
+  }
+
   await updateLiveReport(
     tg, chatId, progressMessageId, language,
     "done", "done", "running",
@@ -890,6 +915,11 @@ async function verifyKeyAndReport(
         ).bind(keyId, model.id, model.displayName)
       );
       await env.DB.batch(statements);
+      if (centralRouting?.aliases.length) {
+        await env.DB.batch(centralRouting.aliases.map((item) => env.DB.prepare(
+          "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
+        ).bind(item.alias, keyId, item.modelId)));
+      }
 
       // Remove models no longer advertised by the provider so the report is current.
       const currentModelIds = check.models.map((model) => model.id);
@@ -1240,7 +1270,8 @@ async function handleActiveChatMessage(
   let textValue = message.text ?? message.caption ?? "";
   const conversation = await env.DB.prepare(
     "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, k.base_url, " +
-    "k.api_key_ciphertext, k.api_key_iv, k.status AS key_status, mc.capabilities_json " +
+    "k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, " +
+    "m.litellm_model_alias, k.status AS key_status, mc.capabilities_json " +
     "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
     "LEFT JOIN models m ON m.provider_key_id=c.provider_key_id AND m.model_id=c.model_id " +
     "LEFT JOIN model_capabilities mc ON mc.model_id=m.id " +
@@ -1253,6 +1284,9 @@ async function handleActiveChatMessage(
     base_url: string;
     api_key_ciphertext: string;
     api_key_iv: string;
+    litellm_key_ciphertext: string | null;
+    litellm_key_iv: string | null;
+    litellm_model_alias: string | null;
     key_status: string;
     capabilities_json: string | null;
   }>();
@@ -1453,11 +1487,16 @@ async function handleActiveChatMessage(
           conversation.api_key_iv,
           env.ENCRYPTION_MASTER_KEY
         );
+        const useCentralProxy = !!(env.LITELLM_BASE_URL && conversation.litellm_key_ciphertext &&
+          conversation.litellm_key_iv && conversation.litellm_model_alias);
+        const requestKey = useCentralProxy
+          ? await decryptSecret(conversation.litellm_key_ciphertext!, conversation.litellm_key_iv!, env.ENCRYPTION_MASTER_KEY)
+          : apiKey;
         result = await generateTextReply(
-          conversation.provider_name,
-          conversation.base_url,
-          apiKey,
-          conversation.model_id,
+          useCentralProxy ? "litellm" : conversation.provider_name,
+          useCentralProxy ? env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1" : conversation.base_url,
+          requestKey,
+          useCentralProxy ? conversation.litellm_model_alias! : conversation.model_id,
           requestHistory,
           language,
           maxOutputTokens
