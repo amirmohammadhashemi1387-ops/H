@@ -1,3 +1,5 @@
+import { validateBaseUrl } from "./security";
+
 export type ModelCapabilityConfidence = "provider" | "inferred" | "unknown";
 
 export interface ModelCapabilities {
@@ -375,7 +377,12 @@ export async function checkCustomProviderAndDiscoverModels(
   baseUrl: string,
   apiKey: string
 ): Promise<ProviderCheckResult> {
-  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  let normalizedBase: string;
+  try {
+    normalizedBase = validateBaseUrl(baseUrl);
+  } catch {
+    return { ok: false, issue: "provider_error" };
+  }
   const requestOptions: RequestInit = {
     method: "GET",
     headers: {
