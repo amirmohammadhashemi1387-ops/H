@@ -1,5 +1,5 @@
-import { validateBaseUrl } from "./security";
-import { languageName, type Language } from "./i18n";
+import { validateBaseUrl } from "./security.ts";
+import { languageName, type Language } from "./i18n.ts";
 export interface ChatAttachment {
   mimeType: string;
   dataBase64: string;
@@ -59,9 +59,15 @@ function getUsage(payload: Record<string, unknown>): { inputTokens?: number; out
 function getProviderError(payload: unknown, status: number): string {
   const root = getObject(payload);
   const error = getObject(root?.error);
+  // Cloudflare wraps failures as { success:false, errors:[{code,message}] }.
+  const cfErrors = Array.isArray(root?.errors) ? root.errors : [];
+  const cfFirst = getObject(cfErrors[0]);
+  const cfMessage = typeof cfFirst?.message === "string"
+    ? (typeof cfFirst.code === "number" ? "[" + cfFirst.code + "] " : "") + cfFirst.message
+    : "";
   const message = typeof error?.message === "string"
     ? error.message
-    : typeof root?.message === "string" ? root.message : "";
+    : cfMessage || (typeof root?.message === "string" ? root.message : "");
   return message
     ? "HTTP " + status + ": " + message.slice(0, 330)
     : "Provider returned HTTP " + status + ".";
@@ -225,7 +231,10 @@ export async function generateTextReply(
     throw new Error("The provider returned an unreadable response.");
   }
 
-  if (!response.ok) throw new Error(getProviderError(payload, response.status));
+  const rootEarly = getObject(payload);
+  if (!response.ok || rootEarly?.success === false) {
+    throw new Error(getProviderError(payload, response.status));
+  }
 
   const root = getObject(payload);
   if (!root) throw new Error("The provider returned an invalid response.");
@@ -235,7 +244,19 @@ export async function generateTextReply(
     text = getText(root.content);
   } else if (provider === "cloudflare") {
     const result = getObject(root.result);
-    text = typeof result?.response === "string" ? result.response : "";
+    if (typeof result?.response === "string") {
+      text = result.response;
+    } else {
+      // Some Workers AI models answer in OpenAI shape inside result.choices,
+      // or nest the text under result.response.content / result.output_text.
+      const choices = Array.isArray(result?.choices) ? result.choices : [];
+      const first = getObject(choices[0]);
+      const message = getObject(first?.message);
+      const responseObj = getObject(result?.response);
+      text = getText(message?.content) ||
+        (typeof responseObj?.content === "string" ? responseObj.content : "") ||
+        (typeof result?.output_text === "string" ? result.output_text : "");
+    }
   } else {
     const choices = Array.isArray(root.choices) ? root.choices : [];
     const first = getObject(choices[0]);

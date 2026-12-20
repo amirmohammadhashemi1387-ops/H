@@ -42,7 +42,15 @@ export type ImageProbeErrorCode =
 export interface ImageProbeResult {
   status: "passed" | "failed";
   errorCode: ImageProbeErrorCode | null;
+  /** Short sanitized provider message (no keys), for the test report. */
+  errorDetail: string | null;
   latencyMs: number;
+}
+
+/** Truncates a provider error to a report-safe one-liner. */
+export function sanitizeErrorDetail(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return message.replace(/\s+/g, " ").trim().slice(0, 220) || "unknown_error";
 }
 
 export function classifyImageProbeError(error: unknown): ImageProbeErrorCode {
@@ -71,11 +79,12 @@ export async function probeImageModel(
   try {
     const image = await generate();
     if (!image.bytes.length) throw new Error("Provider returned no image data.");
-    return { status: "passed", errorCode: null, latencyMs: Math.max(0, now() - startedAt) };
+    return { status: "passed", errorCode: null, errorDetail: null, latencyMs: Math.max(0, now() - startedAt) };
   } catch (error) {
     return {
       status: "failed",
       errorCode: classifyImageProbeError(error),
+      errorDetail: sanitizeErrorDetail(error),
       latencyMs: Math.max(0, now() - startedAt)
     };
   }
