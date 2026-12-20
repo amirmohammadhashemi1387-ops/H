@@ -1921,61 +1921,6 @@ async function sendAdminUsage(
   };
   const where = filters[period];
 
-  // Compare the period after the latest optimization checkpoint with an equally
-  // long period immediately before it. This avoids mixing pre-deploy traffic into
-  // post-deploy optimization results.
-  const latestRelease = await env.DB.prepare(
-    "SELECT label, activated_at FROM optimization_releases ORDER BY activated_at DESC LIMIT 1"
-  ).first<{ label: string; activated_at: string }>();
-  const periodDurationMs: Record<UsagePeriod, number> = {
-    today: 24 * 60 * 60 * 1000,
-    week: 7 * 24 * 60 * 60 * 1000,
-    month: 30 * 24 * 60 * 60 * 1000,
-    all: 7 * 24 * 60 * 60 * 1000
-  };
-  const comparisonNow = Date.now();
-  const releaseTime = latestRelease ? Date.parse(latestRelease.activated_at) : Number.NaN;
-  const afterStartTime = Number.isFinite(releaseTime)
-    ? Math.max(releaseTime, comparisonNow - periodDurationMs[period])
-    : Number.NaN;
-  const comparisonDuration = comparisonNow - afterStartTime;
-  const hasComparisonWindow = Number.isFinite(comparisonDuration) && comparisonDuration >= 60_000;
-  const afterStart = hasComparisonWindow ? new Date(afterStartTime).toISOString() : "";
-  const afterEnd = hasComparisonWindow ? new Date(comparisonNow).toISOString() : "";
-  const beforeStart = hasComparisonWindow
-    ? new Date(releaseTime - comparisonDuration).toISOString()
-    : "";
-  const beforeEnd = hasComparisonWindow ? new Date(releaseTime).toISOString() : "";
-  const readComparisonUsage = async (start: string, end: string) => env.DB.prepare(
-    "SELECT COUNT(*) AS requests, " +
-    "COALESCE(SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)),0) AS tokens, " +
-    "COALESCE(SUM(estimated_cost),0) AS estimated_cost, " +
-    "COUNT(estimated_cost) AS priced_requests " +
-    "FROM usage_logs WHERE created_at >= ? AND created_at < ?"
-  ).bind(start, end).first<{
-    requests: number; tokens: number; estimated_cost: number; priced_requests: number;
-  }>();
-  const readComparisonOptimization = async (start: string, end: string) => env.DB.prepare(
-    "SELECT " +
-    "COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
-    "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
-    "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
-    "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
-    "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost " +
-    "FROM optimization_metrics WHERE created_at >= ? AND created_at < ?"
-  ).bind(start, end).first<{
-    cache_hits: number; cache_misses: number; cached_tokens: number;
-    compacted_tokens: number; estimated_saved_cost: number;
-  }>();
-  const comparison = hasComparisonWindow
-    ? await Promise.all([
-        readComparisonUsage(beforeStart, beforeEnd),
-        readComparisonUsage(afterStart, afterEnd),
-        readComparisonOptimization(beforeStart, beforeEnd),
-        readComparisonOptimization(afterStart, afterEnd)
-      ])
-    : [];
-  const [beforeUsage, afterUsage, beforeOptimization, afterOptimization] = comparison;
   const summary = await env.DB.prepare(
     "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens),0) AS input_tokens, " +
     "COALESCE(SUM(output_tokens),0) AS output_tokens, " +
@@ -2073,6 +2018,62 @@ async function sendAdminOptimization(
     all: ""
   };
   const where = filters[period];
+
+  // Compare the period after the latest optimization checkpoint with an equally
+  // long period immediately before it. This avoids mixing pre-deploy traffic into
+  // post-deploy optimization results.
+  const latestRelease = await env.DB.prepare(
+    "SELECT label, activated_at FROM optimization_releases ORDER BY activated_at DESC LIMIT 1"
+  ).first<{ label: string; activated_at: string }>();
+  const periodDurationMs: Record<UsagePeriod, number> = {
+    today: 24 * 60 * 60 * 1000,
+    week: 7 * 24 * 60 * 60 * 1000,
+    month: 30 * 24 * 60 * 60 * 1000,
+    all: 7 * 24 * 60 * 60 * 1000
+  };
+  const comparisonNow = Date.now();
+  const releaseTime = latestRelease ? Date.parse(latestRelease.activated_at) : Number.NaN;
+  const afterStartTime = Number.isFinite(releaseTime)
+    ? Math.max(releaseTime, comparisonNow - periodDurationMs[period])
+    : Number.NaN;
+  const comparisonDuration = comparisonNow - afterStartTime;
+  const hasComparisonWindow = Number.isFinite(comparisonDuration) && comparisonDuration >= 60_000;
+  const afterStart = hasComparisonWindow ? new Date(afterStartTime).toISOString() : "";
+  const afterEnd = hasComparisonWindow ? new Date(comparisonNow).toISOString() : "";
+  const beforeStart = hasComparisonWindow
+    ? new Date(releaseTime - comparisonDuration).toISOString()
+    : "";
+  const beforeEnd = hasComparisonWindow ? new Date(releaseTime).toISOString() : "";
+  const readComparisonUsage = async (start: string, end: string) => env.DB.prepare(
+    "SELECT COUNT(*) AS requests, " +
+    "COALESCE(SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)),0) AS tokens, " +
+    "COALESCE(SUM(estimated_cost),0) AS estimated_cost, " +
+    "COUNT(estimated_cost) AS priced_requests " +
+    "FROM usage_logs WHERE created_at >= ? AND created_at < ?"
+  ).bind(start, end).first<{
+    requests: number; tokens: number; estimated_cost: number; priced_requests: number;
+  }>();
+  const readComparisonOptimization = async (start: string, end: string) => env.DB.prepare(
+    "SELECT " +
+    "COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
+    "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
+    "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
+    "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
+    "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost " +
+    "FROM optimization_metrics WHERE created_at >= ? AND created_at < ?"
+  ).bind(start, end).first<{
+    cache_hits: number; cache_misses: number; cached_tokens: number;
+    compacted_tokens: number; estimated_saved_cost: number;
+  }>();
+  const comparison = hasComparisonWindow
+    ? await Promise.all([
+        readComparisonUsage(beforeStart, beforeEnd),
+        readComparisonUsage(afterStart, afterEnd),
+        readComparisonOptimization(beforeStart, beforeEnd),
+        readComparisonOptimization(afterStart, afterEnd)
+      ])
+    : [];
+  const [beforeUsage, afterUsage, beforeOptimization, afterOptimization] = comparison;
   const optimization = await env.DB.prepare(
     "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
     "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
