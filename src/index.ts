@@ -1932,8 +1932,8 @@ async function sendAdminUsage(
   }>();
   const optimizationModels = await env.DB.prepare(
     "SELECT model_id, COUNT(*) AS cache_hits, COALESCE(SUM(tokens_saved),0) AS tokens_saved " +
-    "FROM optimization_metrics " + where +
-    " AND event_type='cache_hit' GROUP BY model_id ORDER BY cache_hits DESC LIMIT 5"
+    "FROM optimization_metrics " + (where ? where + " AND" : "WHERE") +
+    " event_type='cache_hit' GROUP BY model_id ORDER BY cache_hits DESC LIMIT 5"
   ).all<{ model_id: string; cache_hits: number; tokens_saved: number }>();
   const models = await env.DB.prepare(
     "SELECT model_id, COUNT(*) AS requests, " +
