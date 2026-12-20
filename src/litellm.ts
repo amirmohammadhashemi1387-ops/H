@@ -126,10 +126,14 @@ export async function provisionLiteLLMModels(
     team_id: teamId,
     models: aliases.map((item) => item.alias)
   });
+  // Key aliases are globally unique in LiteLLM. A provisioning retry may reach
+  // this step after an earlier attempt created the key but failed before saving
+  // it locally, so never reuse a deterministic alias here.
+  const keyAlias = "api-getaway-" + keyId.slice(0, 12) + "-" + crypto.randomUUID().slice(0, 8);
   const keyResult = await managementRequest(config, "/key/generate", {
     team_id: teamId,
     models: aliases.map((item) => item.alias),
-    key_alias: "api-getaway-" + keyId.slice(0, 12),
+    key_alias: keyAlias,
     duration: "30d",
     max_budget: 20
   });
