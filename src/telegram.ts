@@ -109,10 +109,19 @@ export class TelegramApi {
     return this.call("editMessageText", body);
   }
 
-  editMessageText(chatId: number, messageId: number, text: string, replyMarkup?: unknown) {
+  async editMessageText(chatId: number, messageId: number, text: string, replyMarkup?: unknown) {
     const body: Record<string, unknown> = { chat_id: chatId, message_id: messageId, text };
     if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
-    return this.call("editMessageText", body);
+    try {
+      return await this.call("editMessageText", body);
+    } catch (error) {
+      // Telegram returns 400 when the requested text and keyboard are already identical.
+      // Treat this idempotent edit as success so repeated button clicks don't show an error.
+      if (error instanceof Error && error.message.toLowerCase().includes("message is not modified")) {
+        return undefined;
+      }
+      throw error;
+    }
   }
 
   answerCallbackQuery(callbackId: string) {
