@@ -33,18 +33,27 @@ function getText(value: unknown): string {
 }
 
 function getUsage(payload: Record<string, unknown>): { inputTokens?: number; outputTokens?: number } {
-  const usage = getObject(payload.usage);
+  const result = getObject(payload.result);
+  const usage =
+    getObject(payload.usage) ??
+    getObject(result?.usage) ??
+    getObject(payload.usageMetadata);
   if (!usage) return {};
-  const input = typeof usage.prompt_tokens === "number"
-    ? usage.prompt_tokens
-    : typeof usage.input_tokens === "number" ? usage.input_tokens : undefined;
-  const output = typeof usage.completion_tokens === "number"
-    ? usage.completion_tokens
-    : typeof usage.output_tokens === "number" ? usage.output_tokens : undefined;
-  return {
-    inputTokens: input,
-    outputTokens: output
-  };
+
+  const input = [
+    usage.prompt_tokens,
+    usage.input_tokens,
+    usage.promptTokenCount,
+    usage.inputTokenCount
+  ].find((value): value is number => typeof value === "number" && Number.isFinite(value));
+  const output = [
+    usage.completion_tokens,
+    usage.output_tokens,
+    usage.candidatesTokenCount,
+    usage.outputTokenCount
+  ].find((value): value is number => typeof value === "number" && Number.isFinite(value));
+
+  return { inputTokens: input, outputTokens: output };
 }
 
 function getProviderError(payload: unknown, status: number): string {
@@ -53,7 +62,9 @@ function getProviderError(payload: unknown, status: number): string {
   const message = typeof error?.message === "string"
     ? error.message
     : typeof root?.message === "string" ? root.message : "";
-  return message ? message.slice(0, 350) : "Provider returned HTTP " + status + ".";
+  return message
+    ? "HTTP " + status + ": " + message.slice(0, 330)
+    : "Provider returned HTTP " + status + ".";
 }
 
 export async function generateTextReply(
