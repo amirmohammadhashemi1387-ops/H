@@ -1756,10 +1756,23 @@ async function sendImageModelCatalog(
         ])
       ]
     });
-    for (const row of imageModels) keyboard.push([{
-      text: (row.is_selected ? "✅ " : "🖼️ ") + (row.display_name || row.model_id).slice(0, 48),
-      callback_data: "image:model:" + String(row.id)
-    }]);
+    const nameCounts = new Map<string, number>();
+    for (const row of imageModels) {
+      const label = row.display_name || row.model_id;
+      nameCounts.set(label, (nameCounts.get(label) ?? 0) + 1);
+    }
+    for (const row of imageModels) {
+      const label = row.display_name || row.model_id;
+      // Disambiguate identical display names (e.g. several "Nano Banana Pro"
+      // entries) with the model id so each button is identifiable.
+      const suffix = (nameCounts.get(label) ?? 0) > 1 && label !== row.model_id
+        ? " · " + row.model_id
+        : "";
+      keyboard.push([{
+        text: ((row.is_selected ? "✅ " : "🖼️ ") + label + suffix).slice(0, 64),
+        callback_data: "image:model:" + String(row.id)
+      }]);
+    }
     blocks.push({ type: "paragraph", text: fa
       ? "پس از انتخاب مدل، دستور را به این شکل بفرست: /image یک منظره زیبا"
       : "After selecting a model, send: /image a beautiful landscape" });

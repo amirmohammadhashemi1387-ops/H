@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { isImageGenerationModelName } from "../src/image-models.ts";
+import { generateImage } from "../src/image-generation.ts";
 import {
   selectImageRoute,
   parseGeminiImageResponse,
@@ -57,10 +58,13 @@ test("selects the right generation route per provider", () => {
   assert.equal(selectImageRoute("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "imagen-4.0-generate-001"), "imagen");
   assert.equal(selectImageRoute("gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"), "unsupported");
   assert.equal(selectImageRoute("openai", "https://api.openai.com/v1", "gpt-image-1"), "openai-compatible");
-  assert.equal(selectImageRoute("custom", "https://api.example.com/v1", "flux-pro"), "openai-compatible");
+  assert.equal(selectImageRoute("custom", "https://api.example.dev/v1", "flux-pro"), "openai-compatible");
   assert.equal(selectImageRoute("openrouter", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash-image"), "openrouter");
-  assert.equal(selectImageRoute("anthropic", "https://api.anthropic.com/v1", "claude-sonnet-4"), "unsupported");
-  assert.equal(selectImageRoute("groq", "https://api.groq.com/openai/v1", "llama-4-scout"), "unsupported");
+  assert.equal(selectImageRoute("anthropic", "", "claude-sonnet-4"), "unsupported");
+  assert.equal(selectImageRoute("groq", "", "llama-4-scout"), "unsupported");
+  // Aggregator-resold Nano Banana: custom base URL must not route to Google.
+  assert.equal(selectImageRoute("custom", "https://api.aggregator.dev/v1", "nano-banana-3"), "openai-compatible");
+  assert.equal(selectImageRoute("gemini", "https://api.aggregator.dev/v1", "nano-banana-3"), "openai-compatible");
 });
 
 test("parses Gemini inline image parts", () => {
@@ -92,4 +96,58 @@ test("parses OpenRouter data-URI images", () => {
   });
   assert.equal(image.contentType, "image/png");
   assert.equal(image.bytes[0], 0x89);
+});
+
+test("generic provider falls back to chat-completions image modality", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).endsWith("/images/generations")) {
+      return new Response(JSON.stringify({ error: { message: "route not found" } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({
+      choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${PNG_B64}` } }] } }]
+    }), { status: 200 });
+  };
+  try {
+    const image = await generateImage({
+      provider: "custom",
+      baseUrl: "https://api.aggregator.dev/v1",
+      apiKey: "test-key",
+      modelId: "nano-banana-3",
+      prompt: "snow"
+    });
+    assert.equal(image.bytes[0], 0x89);
+    assert.deepEqual(calls, [
+      "https://api.aggregator.dev/v1/images/generations",
+      "https://api.aggregator.dev/v1/chat/completions"
+    ]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("generic provider billing error surfaces without fallback", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    return new Response(JSON.stringify({ error: { message: "billing required: free tier does not cover image generation" } }), { status: 403 });
+  };
+  try {
+    await assert.rejects(
+      generateImage({
+        provider: "custom",
+        baseUrl: "https://api.aggregator.dev/v1",
+        apiKey: "test-key",
+        modelId: "nano-banana-3",
+        prompt: "snow"
+      }),
+      (error) => error.code === "billing"
+    );
+    assert.equal(calls.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
