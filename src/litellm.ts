@@ -41,9 +41,17 @@ async function managementRequest(
   try { parsed = raw ? JSON.parse(raw) : {}; } catch { parsed = {}; }
   if (!response.ok) {
     const root = getObject(parsed);
-    const message = typeof root?.error === "string" ? root.error
-      : typeof root?.message === "string" ? root.message : "LiteLLM management request failed.";
-    throw new Error("LiteLLM HTTP " + response.status + ": " + message.slice(0, 220));
+    const errorObject = getObject(root?.error);
+    const detail = getObject(root?.detail);
+    const message = (typeof root?.error === "string" ? root.error : undefined)
+      ?? (typeof errorObject?.message === "string" ? errorObject.message : undefined)
+      ?? (typeof root?.message === "string" ? root.message : undefined)
+      ?? (typeof detail?.message === "string" ? detail.message : undefined)
+      ?? (typeof root?.detail === "string" ? root.detail : undefined)
+      ?? (typeof errorObject?.detail === "string" ? errorObject.detail : undefined)
+      ?? (raw.trim() ? raw.trim() : "LiteLLM management request failed.");
+    // Include the management endpoint and nested validation message, but never log request payloads or credentials.
+    throw new Error("LiteLLM " + path + " HTTP " + response.status + ": " + message.slice(0, 700));
   }
   return getObject(parsed) ?? {};
 }
