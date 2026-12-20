@@ -76,7 +76,7 @@ export async function generateTextReply(
   language: Language,
   maxOutputTokens = 1200,
   timeoutMs = 45000,
-  reasoningEffort?: "low"
+  reasoningEffort?: "low" | "medium" | "high"
 ): Promise<ChatCompletionResult> {
   const systemPrompt =
     "You are a helpful and accurate assistant. Always reply in the same language as the user's latest message, regardless of the bot or app interface language. If the latest message contains Persian, reply in Persian; if it contains English, reply in English; otherwise match the language the user is using. If the message is multilingual, prefer the language used for the actual request. Only use " +
@@ -200,7 +200,7 @@ export async function generateTextReply(
           ? { max_completion_tokens: maxOutputTokens }
           : { max_tokens: maxOutputTokens }),
       ...(supportsGroqReasoning ? { reasoning_effort: reasoningEffort ?? "medium", reasoning_format: "hidden" } : {}),
-      ...(reasoningEffort === "low" && usesNewTokenLimit ? { reasoning_effort: "low" } : {}),
+      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
     };
   }
