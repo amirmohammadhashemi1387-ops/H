@@ -976,13 +976,13 @@ function clamp01(value: number): number {
  */
 function parseUsdPerMillion(price: string | undefined, provider: string): number | undefined {
   if (!price) return undefined;
-  const match = price.match(/(?:USD\\s*|\\$\\s*)?([0-9]+(?:\\.[0-9]+)?)/i);
+  const match = price.match(/(?:USD\s*|\$\s*)?([0-9]+(?:\.[0-9]+)?)/i);
   if (!match) return undefined;
   const amount = Number(match[1]);
   if (!Number.isFinite(amount) || amount < 0) return undefined;
-  if (/1\\s*m(?:illion)?/i.test(price)) return amount;
-  if (/1\\s*k|thousand/i.test(price)) return amount * 1000;
-  if (provider === "openrouter" && /^\\s*\\$?\\s*[0-9]*\\.?[0-9]+\\s*$/.test(price)) {
+  if (/1\s*m(?:illion)?/i.test(price)) return amount;
+  if (/1\s*k|thousand/i.test(price)) return amount * 1000;
+  if (provider === "openrouter" && /^\s*\$?\s*[0-9]*\.?[0-9]+\s*$/.test(price)) {
     return amount * 1_000_000;
   }
   return undefined;
@@ -1429,7 +1429,6 @@ async function handleActiveChatMessage(
     let usedProviderName = conversation.provider_name;
     let usedModelId = conversation.model_id;
     let usedProviderKeyId = conversation.provider_key_id;
-    let usedCapabilitiesJson = conversation.capabilities_json;
     let usedFallback = false;
 
     if (cached) {
@@ -1544,7 +1543,6 @@ async function handleActiveChatMessage(
             usedProviderName = backup.provider_name;
             usedModelId = backup.model_id;
             usedProviderKeyId = backup.provider_key_id;
-            usedCapabilitiesJson = backup.capabilities_json;
             usedFallback = true;
             break;
           } catch (backupError) {
@@ -1977,7 +1975,6 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
           inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
         });
     } else {
-      const caps = readCapabilities(selected.capabilities_json);
       const latency = selected.avg_latency_ms ?? selected.test_latency_ms;
       const latencyText = latency ? `${Math.round(latency)} ms` : (fa ? "داده کافی نیست" : "not enough data");
       await tg.editMessageText(chatId, messageId, fa
