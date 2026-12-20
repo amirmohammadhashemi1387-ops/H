@@ -2047,11 +2047,11 @@ async function sendAdminOptimization(
   const readComparisonUsage = async (start: string, end: string) => env.DB.prepare(
     "SELECT COUNT(*) AS requests, " +
     "COALESCE(SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)),0) AS tokens, " +
-    "COALESCE(SUM(estimated_cost),0) AS estimated_cost, " +
+    "SUM(estimated_cost) AS estimated_cost, " +
     "COUNT(estimated_cost) AS priced_requests " +
     "FROM usage_logs WHERE created_at >= ? AND created_at < ?"
   ).bind(start, end).first<{
-    requests: number; tokens: number; estimated_cost: number; priced_requests: number;
+    requests: number; tokens: number; estimated_cost: number | null; priced_requests: number;
   }>();
   const readComparisonOptimization = async (start: string, end: string) => env.DB.prepare(
     "SELECT " +
@@ -2096,7 +2096,8 @@ async function sendAdminOptimization(
     " UNION SELECT model_id FROM optimization_metrics " + where +
     "), usage AS (" +
     " SELECT model_id, COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
-    " COALESCE(SUM(estimated_cost),0) AS cost FROM usage_logs " + where + " GROUP BY model_id" +
+    " COALESCE(SUM(estimated_cost),0) AS cost, COUNT(estimated_cost) AS priced_requests " +
+    " FROM usage_logs " + where + " GROUP BY model_id" +
     "), opt AS (" +
     " SELECT model_id, COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS hits, " +
     " COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS misses, " +
@@ -2104,17 +2105,20 @@ async function sendAdminOptimization(
     " COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
     " COALESCE(SUM(estimated_cost_saved),0) AS saved_cost FROM optimization_metrics " + where + " GROUP BY model_id" +
     ") SELECT model_ids.model_id, COALESCE(usage.requests,0) AS requests, COALESCE(usage.tokens,0) AS tokens, " +
-    "COALESCE(usage.cost,0) AS cost, COALESCE(opt.hits,0) AS hits, COALESCE(opt.misses,0) AS misses, " +
+    "COALESCE(usage.cost,0) AS cost, COALESCE(usage.priced_requests,0) AS priced_requests, " +
+    "COALESCE(opt.hits,0) AS hits, COALESCE(opt.misses,0) AS misses, " +
     "COALESCE(opt.cached_tokens,0) AS cached_tokens, COALESCE(opt.compacted_tokens,0) AS compacted_tokens, " +
     "COALESCE(opt.saved_cost,0) AS saved_cost FROM model_ids " +
     "LEFT JOIN usage ON usage.model_id=model_ids.model_id LEFT JOIN opt ON opt.model_id=model_ids.model_id " +
     "ORDER BY requests DESC, hits DESC LIMIT 15"
   ).all<{
-    model_id: string; requests: number; tokens: number; cost: number; hits: number; misses: number;
-    cached_tokens: number; compacted_tokens: number; saved_cost: number;
+    model_id: string; requests: number; tokens: number; cost: number; priced_requests: number;
+    hits: number; misses: number; cached_tokens: number; compacted_tokens: number; saved_cost: number;
   }>();
   const n = (value: number | null | undefined) => (value ?? 0).toLocaleString(fa ? "fa-IR" : "en-US");
   const money = (value: number | null | undefined) => "$" + (value ?? 0).toFixed(6);
+  const knownMoney = (value: number | null | undefined, pricedRequests: number) =>
+    pricedRequests > 0 ? money(value) : (fa ? "قیمت نامشخص" : "Not priced");
   const periodLabel: Record<UsagePeriod, string> = {
     today: fa ? "امروز" : "Today", week: fa ? "۷ روز اخیر" : "Last 7 days",
     month: fa ? "۳۰ روز اخیر" : "Last 30 days", all: fa ? "کل زمان" : "All time"
@@ -2127,7 +2131,8 @@ async function sendAdminOptimization(
     ],
     [{ text: fa ? "درخواست‌های واقعی API" : "Actual API requests", align, valign: "middle" }, { text: n(usage?.requests), align: "center", valign: "middle" }],
     [{ text: fa ? "توکن مصرف‌شده" : "Used tokens", align, valign: "middle" }, { text: n(usage?.tokens), align: "center", valign: "middle" }],
-    [{ text: fa ? "هزینه تخمینی API" : "Estimated API cost", align, valign: "middle" }, { text: money(usage?.estimated_cost), align: "center", valign: "middle" }],
+    [{ text: fa ? "هزینه تخمینی API (قیمت‌های معتبر)" : "Estimated API cost (known prices)", align, valign: "middle" }, { text: knownMoney(usage?.estimated_cost, Number(usage?.priced_requests ?? 0)), align: "center", valign: "middle" }],
+    [{ text: fa ? "درخواست‌های دارای قیمت معتبر" : "Requests with known pricing", align, valign: "middle" }, { text: n(usage?.priced_requests) + " / " + n(usage?.requests), align: "center", valign: "middle" }],
     [{ text: "Cache Hit", align, valign: "middle" }, { text: n(optimization?.cache_hits), align: "center", valign: "middle" }],
     [{ text: "Cache Miss", align, valign: "middle" }, { text: n(optimization?.cache_misses), align: "center", valign: "middle" }],
     [{ text: fa ? "توکن ذخیره‌شده با Cache" : "Tokens saved by cache", align, valign: "middle" }, { text: n(optimization?.cached_tokens), align: "center", valign: "middle" }],
@@ -2140,6 +2145,8 @@ async function sendAdminOptimization(
     { text: fa ? "مدل" : "Model", is_header: true, align, valign: "middle" },
     { text: fa ? "درخواست" : "Requests", is_header: true, align: "center", valign: "middle" },
     { text: fa ? "توکن مصرفی" : "Used tokens", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "هزینه تخمینی" : "Est. API cost", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "قیمت‌گذاری" : "Priced", is_header: true, align: "center", valign: "middle" },
     { text: "Hit / Miss", is_header: true, align: "center", valign: "middle" },
     { text: fa ? "توکن Cache" : "Cached tokens", is_header: true, align: "center", valign: "middle" },
     { text: fa ? "توکن فشرده‌شده" : "Compacted tokens", is_header: true, align: "center", valign: "middle" },
@@ -2150,6 +2157,8 @@ async function sendAdminOptimization(
       { text: row.model_id || (fa ? "نامشخص" : "Unknown"), align, valign: "middle" },
       { text: n(row.requests), align: "center", valign: "middle" },
       { text: n(row.tokens), align: "center", valign: "middle" },
+      { text: knownMoney(row.cost, row.priced_requests), align: "center", valign: "middle" },
+      { text: n(row.priced_requests) + " / " + n(row.requests), align: "center", valign: "middle" },
       { text: n(row.hits) + " / " + n(row.misses), align: "center", valign: "middle" },
       { text: n(row.cached_tokens), align: "center", valign: "middle" },
       { text: n(row.compacted_tokens), align: "center", valign: "middle" },
@@ -2159,7 +2168,7 @@ async function sendAdminOptimization(
   if (!rows.results.length) {
     modelCells.push([
       { text: fa ? "هنوز داده‌ای ثبت نشده است." : "No metrics recorded yet.", align, valign: "middle" },
-      { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
+      { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
     ]);
   }
   const comparisonCells: Record<string, unknown>[][] = [[
@@ -2204,12 +2213,25 @@ async function sendAdminOptimization(
       afterRequests ? afterTokens / afterRequests : 0,
       (value) => n(Math.round(value))
     );
-    addComparisonRow(fa ? "هزینه تخمینی" : "Estimated cost", beforeCost, afterCost, money);
+    comparisonCells.push([
+      { text: fa ? "هزینه تخمینی (قیمت‌های معتبر)" : "Estimated cost (known prices)", align, valign: "middle" },
+      { text: knownMoney(beforeCost, beforePriced), align: "center", valign: "middle" },
+      { text: knownMoney(afterCost, afterPriced), align: "center", valign: "middle" },
+      { text: beforePriced > 0 && afterPriced > 0
+        ? comparisonChange(beforeCost, afterCost)
+        : (fa ? "داده قیمت کافی نیست" : "Insufficient pricing data"), align: "center", valign: "middle" }
+    ]);
+    comparisonCells.push([
+      { text: fa ? "میانگین هزینه هر درخواست قیمت‌گذاری‌شده" : "Average cost per priced request", align, valign: "middle" },
+      { text: beforePriced > 0 ? money(beforeCost / beforePriced) : (fa ? "نامشخص" : "N/A"), align: "center", valign: "middle" },
+      { text: afterPriced > 0 ? money(afterCost / afterPriced) : (fa ? "نامشخص" : "N/A"), align: "center", valign: "middle" },
+      { text: beforePriced > 0 && afterPriced > 0
+        ? comparisonChange(beforeCost / beforePriced, afterCost / afterPriced)
+        : (fa ? "داده قیمت کافی نیست" : "Insufficient pricing data"), align: "center", valign: "middle" }
+    ]);
     addComparisonRow(
-      fa ? "میانگین هزینه هر درخواستِ قیمت‌گذاری‌شده" : "Average cost per priced request",
-      beforePriced ? beforeCost / beforePriced : 0,
-      afterPriced ? afterCost / afterPriced : 0,
-      money
+      fa ? "درخواست‌های دارای قیمت معتبر" : "Requests with known pricing",
+      beforePriced, afterPriced, n, false
     );
     addComparisonRow(fa ? "Cache Hit" : "Cache hits", comparisonNumber(beforeOptimization.cache_hits), comparisonNumber(afterOptimization.cache_hits), n, false);
     const beforeCacheAttempts = comparisonNumber(beforeOptimization.cache_hits) + comparisonNumber(beforeOptimization.cache_misses);
