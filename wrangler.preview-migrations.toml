@@ -1,0 +1,5 @@
+[[d1_databases]]
+binding = "PREVIEW_DB"
+database_name = "api-getaway-preview"
+database_id = "57947dc8-25ac-44d5-997a-df7d13f00cf3"
+migrations_dir = "migrations"
