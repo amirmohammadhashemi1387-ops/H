@@ -2089,7 +2089,7 @@ async function sendAdminOptimization(
   const usage = await env.DB.prepare(
     "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
     "COALESCE(SUM(estimated_cost),0) AS estimated_cost FROM usage_logs " + where
-  ).first<{ requests: number; tokens: number; estimated_cost: number }>();
+  ).first<{ requests: number; tokens: number; estimated_cost: number; priced_requests: number }>();
   const rows = await env.DB.prepare(
     "WITH model_ids AS (" +
     " SELECT model_id FROM usage_logs " + where +
