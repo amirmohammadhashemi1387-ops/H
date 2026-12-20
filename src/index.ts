@@ -1854,7 +1854,12 @@ async function sendAdminUsage(
 async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext, origin: string): Promise<void> {
   const callback = update.callback_query;
   if (!callback) return;
-  await tg.answerCallbackQuery(callback.id);
+  // A transient Telegram acknowledgement failure must not abort the button action.
+  try {
+    await tg.answerCallbackQuery(callback.id);
+  } catch (error) {
+    console.warn("Callback acknowledgement failed:", error instanceof Error ? error.message : "unknown error");
+  }
   const chatId = callback.message?.chat.id;
   if (!chatId) return;
 
@@ -2304,6 +2309,23 @@ export default {
       return new Response("OK");
     } catch (error) {
       console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
+      // Telegram retries non-2xx webhook deliveries. Retrying a callback can replay
+      // an action after its first attempt partially completed, so acknowledge the
+      // update and tell the user to retry manually instead of replaying it.
+      if (update.callback_query) {
+        const callbackChatId = update.callback_query.message?.chat.id;
+        if (callbackChatId !== undefined) {
+          try {
+            await new TelegramApi(env.TELEGRAM_BOT_TOKEN).sendMessage(
+              callbackChatId,
+              "این دکمه به‌درستی اجرا نشد. لطفاً دوباره امتحان کن."
+            );
+          } catch (notificationError) {
+            console.warn("Could not notify callback user:", notificationError instanceof Error ? notificationError.message : "unknown error");
+          }
+        }
+        return new Response("OK");
+      }
       return new Response("Internal error", { status: 500 });
     }
   }
