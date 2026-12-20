@@ -135,10 +135,10 @@ export async function generateTextReply(
   } else {
     // Built-in providers use fixed endpoints. Custom providers must pass the same
     // public-HTTPS URL validation used when their Base URL is registered.
-    if (!["openai", "gemini", "deepseek", "openrouter", "groq", "custom"].includes(provider)) {
+    if (!["openai", "gemini", "deepseek", "openrouter", "groq", "custom", "litellm"].includes(provider)) {
       throw new Error("Chat is not enabled for this provider.");
     }
-    const normalizedBase = provider === "custom"
+    const normalizedBase = provider === "custom" || provider === "litellm"
       ? validateBaseUrl(baseUrl)
       : baseUrl.replace(/\/+$/, "");
     const allowedBases: Record<string, string[]> = {
@@ -148,7 +148,7 @@ export async function generateTextReply(
       openrouter: ["https://openrouter.ai/api/v1"],
       groq: ["https://api.groq.com/openai/v1"]
     };
-    if (provider !== "custom" && !allowedBases[provider]?.includes(normalizedBase)) {
+    if (provider !== "custom" && provider !== "litellm" && !allowedBases[provider]?.includes(normalizedBase)) {
       throw new Error("The configured provider URL does not match the supported endpoint.");
     }
     url = provider === "deepseek"
