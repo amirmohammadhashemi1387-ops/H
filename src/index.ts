@@ -1957,7 +1957,6 @@ async function sendAdminUsage(
     lines.push(fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.");
   }
   const keyboard = [
-    [{ text: fa ? "📉 آمار بهینه‌سازی" : "📉 Optimization stats", callback_data: "admin:optimization:" + period }],
     [
       { text: fa ? "امروز" : "Today", callback_data: "admin:usage:today" },
       { text: fa ? "۷ روز" : "7 days", callback_data: "admin:usage:week" }
@@ -1966,6 +1965,7 @@ async function sendAdminUsage(
       { text: fa ? "۳۰ روز" : "30 days", callback_data: "admin:usage:month" },
       { text: fa ? "همه" : "All", callback_data: "admin:usage:all" }
     ],
+    [{ text: fa ? "📉 آمار بهینه‌سازی" : "📉 Optimization stats", callback_data: "admin:optimization:" + period }],
     [{ text: fa ? "↩️ پنل مدیریت" : "↩️ Admin panel", callback_data: "admin:panel" }]
   ];
   await tg.editMessageText(chatId, messageId, lines.join("\n"), { inline_keyboard: keyboard });
@@ -2033,25 +2033,34 @@ async function sendAdminOptimization(
   };
   const lines = [
     (fa ? "📉 گزارش بهینه‌سازی — " : "📉 Optimization report — ") + periodLabel[period], "",
-    fa ? "خلاصه کل:" : "Overall summary:",
-    (fa ? "مصرف API: " : "API usage: ") + n(usage?.requests) + (fa ? " درخواست، " : " requests, ") +
-      n(usage?.tokens) + (fa ? " توکن" : " tokens"),
-    (fa ? "هزینه تخمینی مصرف: $" : "Estimated API cost: $") + (usage?.estimated_cost ?? 0).toFixed(6),
-    (fa ? "Cache Hit / Miss: " : "Cache Hit / Miss: ") + n(optimization?.cache_hits) + " / " + n(optimization?.cache_misses),
+    fa ? "📊 مصرف و آمار کلی:" : "📊 Overall usage & statistics:",
+    "",
+    (fa ? "مصرف API" : "API usage"),
+    (fa ? "تعداد درخواست: " : "Requests: ") + n(usage?.requests),
+    (fa ? "توکن مصرف‌شده: " : "Used tokens: ") + n(usage?.tokens),
+    (fa ? "هزینه تخمینی: $" : "Estimated cost: $") + (usage?.estimated_cost ?? 0).toFixed(6),
+    "",
+    (fa ? "آمار بهینه‌سازی" : "Optimization stats"),
+    "Cache Hit: " + n(optimization?.cache_hits),
+    "Cache Miss: " + n(optimization?.cache_misses),
     (fa ? "توکن ذخیره‌شده با Cache: " : "Tokens saved by cache: ") + n(optimization?.cached_tokens),
     (fa ? "توکن فشرده‌شده از تاریخچه: " : "History tokens compacted: ") + n(optimization?.compacted_tokens),
     (fa ? "صرفه‌جویی تخمینی Cache: $" : "Estimated cache savings: $") + (optimization?.estimated_saved_cost ?? 0).toFixed(6),
-    "", fa ? "جدول مدل‌ها (مصرف و بهینه‌سازی):" : "Per-model usage & optimization table:",
-    fa ? "مدل | درخواست | توکن مصرفی | Hit | توکن Cache | فشرده | صرفه‌جویی $" :
-      "Model | Requests | Used tokens | Hit | Cached tokens | Compacted | Saved $"
+    "", fa ? "جزئیات مصرف هر مدل:" : "Per-model breakdown:"
   ];
   if (rows.results.length) {
-    for (const row of rows.results) {
-      const model = row.model_id.length > 22 ? row.model_id.slice(0, 19) + "..." : row.model_id;
-      lines.push(model + " | " + n(row.requests) + " | " + n(row.tokens) + " | " +
-        n(row.hits) + "/" + n(row.misses) + " | " + n(row.cached_tokens) + " | " +
-        n(row.compacted_tokens) + " | " + row.saved_cost.toFixed(6));
-    }
+    rows.results.forEach((row, index) => {
+      lines.push(
+        "",
+        String(index + 1) + ". " + row.model_id,
+        (fa ? "درخواست: " : "Requests: ") + n(row.requests) +
+          "  |  " + (fa ? "مصرف: " : "Used: ") + n(row.tokens) + (fa ? " توکن" : " tokens"),
+        "Cache Hit / Miss: " + n(row.hits) + " / " + n(row.misses) +
+          "  |  " + (fa ? "توکن Cache: " : "Cached tokens: ") + n(row.cached_tokens),
+        (fa ? "توکن فشرده‌شده: " : "Compacted tokens: ") + n(row.compacted_tokens) +
+          "  |  " + (fa ? "صرفه‌جویی تخمینی: $" : "Estimated saved: $") + row.saved_cost.toFixed(6)
+      );
+    });
   } else {
     lines.push(fa ? "هنوز داده‌ای ثبت نشده است." : "No metrics recorded yet.");
   }
