@@ -2041,17 +2041,21 @@ async function sendAdminOptimization(
     (fa ? "توکن ذخیره‌شده با Cache: " : "Tokens saved by cache: ") + n(optimization?.cached_tokens),
     (fa ? "توکن فشرده‌شده از تاریخچه: " : "History tokens compacted: ") + n(optimization?.compacted_tokens),
     (fa ? "صرفه‌جویی تخمینی Cache: $" : "Estimated cache savings: $") + (optimization?.estimated_saved_cost ?? 0).toFixed(6),
-    "", fa ? "جدول مدل‌ها (مصرف و بهینه‌سازی):" : "Per-model usage & optimization table:",
-    fa ? "مدل | درخواست | توکن مصرفی | Hit | توکن Cache | فشرده | صرفه‌جویی $" :
-      "Model | Requests | Used tokens | Hit | Cached tokens | Compacted | Saved $"
+    "", fa ? "جزئیات مصرف هر مدل:" : "Per-model breakdown:"
   ];
   if (rows.results.length) {
-    for (const row of rows.results) {
-      const model = row.model_id.length > 22 ? row.model_id.slice(0, 19) + "..." : row.model_id;
-      lines.push(model + " | " + n(row.requests) + " | " + n(row.tokens) + " | " +
-        n(row.hits) + "/" + n(row.misses) + " | " + n(row.cached_tokens) + " | " +
-        n(row.compacted_tokens) + " | " + row.saved_cost.toFixed(6));
-    }
+    rows.results.forEach((row, index) => {
+      lines.push(
+        "",
+        String(index + 1) + ". " + row.model_id,
+        (fa ? "درخواست: " : "Requests: ") + n(row.requests) +
+          "  |  " + (fa ? "مصرف: " : "Used: ") + n(row.tokens) + (fa ? " توکن" : " tokens"),
+        "Cache Hit / Miss: " + n(row.hits) + " / " + n(row.misses) +
+          "  |  " + (fa ? "توکن Cache: " : "Cached tokens: ") + n(row.cached_tokens),
+        (fa ? "توکن فشرده‌شده: " : "Compacted tokens: ") + n(row.compacted_tokens) +
+          "  |  " + (fa ? "صرفه‌جویی تخمینی: $" : "Estimated saved: $") + row.saved_cost.toFixed(6)
+      );
+    });
   } else {
     lines.push(fa ? "هنوز داده‌ای ثبت نشده است." : "No metrics recorded yet.");
   }
