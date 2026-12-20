@@ -64,7 +64,7 @@ function providerModel(provider: string, modelId: string): { model: string; apiB
     case "deepseek": return { model: "deepseek/" + modelId };
     case "openrouter": return { model: "openrouter/" + modelId };
     case "groq": return { model: "groq/" + modelId };
-    case "custom": return { model: "openai/" + modelId, apiBase: validateBaseUrl(modelId.includes("/") ? "" : "") };
+    case "custom": return { model: "openai/" + modelId };
     default: throw new Error("This provider cannot be provisioned through central LiteLLM routing.");
   }
 }
