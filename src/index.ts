@@ -1957,7 +1957,6 @@ async function sendAdminUsage(
     lines.push(fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.");
   }
   const keyboard = [
-    [{ text: fa ? "📉 آمار بهینه‌سازی" : "📉 Optimization stats", callback_data: "admin:optimization:" + period }],
     [
       { text: fa ? "امروز" : "Today", callback_data: "admin:usage:today" },
       { text: fa ? "۷ روز" : "7 days", callback_data: "admin:usage:week" }
@@ -1966,6 +1965,7 @@ async function sendAdminUsage(
       { text: fa ? "۳۰ روز" : "30 days", callback_data: "admin:usage:month" },
       { text: fa ? "همه" : "All", callback_data: "admin:usage:all" }
     ],
+    [{ text: fa ? "📉 آمار بهینه‌سازی" : "📉 Optimization stats", callback_data: "admin:optimization:" + period }],
     [{ text: fa ? "↩️ پنل مدیریت" : "↩️ Admin panel", callback_data: "admin:panel" }]
   ];
   await tg.editMessageText(chatId, messageId, lines.join("\n"), { inline_keyboard: keyboard });
