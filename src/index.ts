@@ -7,7 +7,7 @@ import {
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, generateCloudflareImage, type ModelCapabilities } from "./providers";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
-import { compactChatHistory, createChatCacheKey, readChatResponseCache, writeChatResponseCache } from "./optimization";
+import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
 
 const MAX_NEW_LITELLM_MODELS_PER_VERIFY = 8;
@@ -1712,9 +1712,10 @@ async function handleActiveChatMessage(
       : "This message or image exceeds the selected model's input budget. Send a smaller image or shorten the message.");
     return true;
   }
-  if (optimized.estimatedTokensSaved > 0) {
-    await logOptimizationMetric(env, userId, conversation.model_id, "history_compaction", optimized.estimatedTokensSaved);
-  }
+  // Compaction savings are recorded only once a reply actually succeeds (cache hit
+  // or provider response), so failed requests do not inflate saved tokens.
+  let compactionTokensSaved = optimized.estimatedTokensSaved;
+  let compactionModelId = conversation.model_id;
   if (optimized.droppedTurns > 0) {
     console.log("Prompt context optimized:", {
       model: conversation.model_id,
@@ -1964,6 +1965,8 @@ async function handleActiveChatMessage(
             usedModelId = backup.model_id;
             usedProviderKeyId = backup.provider_key_id;
             usedFallback = true;
+            compactionTokensSaved = backupOptimized.estimatedTokensSaved;
+            compactionModelId = backup.model_id;
             break;
           } catch (backupError) {
             lastError = backupError;
@@ -1992,6 +1995,10 @@ async function handleActiveChatMessage(
       if (cacheKey && !usedFallback) {
         await writeChatResponseCache(env.DB, cacheKey, userId, conversation.provider_key_id, result);
       }
+    }
+
+    if (compactionTokensSaved > 0) {
+      await logOptimizationMetric(env, userId, compactionModelId, "history_compaction", compactionTokensSaved);
     }
 
     await env.DB.prepare(
@@ -2370,6 +2377,7 @@ async function sendAdminOptimization(
   }>();
   const readComparisonOptimization = async (start: string, end: string) => env.DB.prepare(
     "SELECT " +
+    "COUNT(*) AS tracked_events, " +
     "COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
     "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
     "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
@@ -2377,7 +2385,7 @@ async function sendAdminOptimization(
     "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost " +
     "FROM optimization_metrics WHERE created_at >= ? AND created_at < ?"
   ).bind(start, end).first<{
-    cache_hits: number; cache_misses: number; cached_tokens: number;
+    tracked_events: number; cache_hits: number; cache_misses: number; cached_tokens: number;
     compacted_tokens: number; estimated_saved_cost: number;
   }>();
   const comparison = hasComparisonWindow
@@ -2390,7 +2398,8 @@ async function sendAdminOptimization(
     : [];
   const [beforeUsage, afterUsage, beforeOptimization, afterOptimization] = comparison;
   const optimization = await env.DB.prepare(
-    "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
+    "SELECT COUNT(*) AS tracked_events, " +
+    "COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
     "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
     "COUNT(CASE WHEN event_type='cache_bypass_thinking' THEN 1 END) AS thinking_bypasses, " +
     "COUNT(CASE WHEN event_type='cache_bypass_attachment' THEN 1 END) AS attachment_bypasses, " +
@@ -2398,8 +2407,8 @@ async function sendAdminOptimization(
     "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
     "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost FROM optimization_metrics " + where
   ).first<{
-    cache_hits: number; cache_misses: number; thinking_bypasses: number; attachment_bypasses: number; compacted_tokens: number;
-    cached_tokens: number; estimated_saved_cost: number;
+    tracked_events: number; cache_hits: number; cache_misses: number; thinking_bypasses: number; attachment_bypasses: number;
+    compacted_tokens: number; cached_tokens: number; estimated_saved_cost: number;
   }>();
   const usage = await env.DB.prepare(
     "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
@@ -2419,17 +2428,18 @@ async function sendAdminOptimization(
     " COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS misses, " +
     " COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
     " COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
+    " COALESCE(SUM(CASE WHEN event_type IN ('cache_hit','history_compaction') THEN tokens_saved ELSE 0 END),0) AS saved_tokens, " +
     " COALESCE(SUM(estimated_cost_saved),0) AS saved_cost FROM optimization_metrics " + where + " GROUP BY model_id" +
     ") SELECT model_ids.model_id, COALESCE(usage.requests,0) AS requests, COALESCE(usage.tokens,0) AS tokens, " +
     "COALESCE(usage.cost,0) AS cost, COALESCE(usage.priced_requests,0) AS priced_requests, " +
     "COALESCE(opt.hits,0) AS hits, COALESCE(opt.misses,0) AS misses, " +
     "COALESCE(opt.cached_tokens,0) AS cached_tokens, COALESCE(opt.compacted_tokens,0) AS compacted_tokens, " +
-    "COALESCE(opt.saved_cost,0) AS saved_cost FROM model_ids " +
+    "COALESCE(opt.saved_tokens,0) AS saved_tokens, COALESCE(opt.saved_cost,0) AS saved_cost FROM model_ids " +
     "LEFT JOIN usage ON usage.model_id=model_ids.model_id LEFT JOIN opt ON opt.model_id=model_ids.model_id " +
     "ORDER BY requests DESC, hits DESC LIMIT 15"
   ).all<{
     model_id: string; requests: number; tokens: number; cost: number; priced_requests: number;
-    hits: number; misses: number; cached_tokens: number; compacted_tokens: number; saved_cost: number;
+    hits: number; misses: number; cached_tokens: number; compacted_tokens: number; saved_tokens: number; saved_cost: number;
   }>();
   const n = (value: number | null | undefined) => (value ?? 0).toLocaleString(fa ? "fa-IR" : "en-US");
   const money = (value: number | null | undefined) => "$" + (value ?? 0).toFixed(6);
@@ -2440,6 +2450,56 @@ async function sendAdminOptimization(
     month: fa ? "۳۰ روز اخیر" : "Last 30 days", all: fa ? "کل زمان" : "All time"
   };
   const align = fa ? "right" : "left";
+  const tokenSavings = summarizeTokenSavings({
+    actualTokensUsed: Number(usage?.tokens ?? 0),
+    cachedTokensSaved: Number(optimization?.cached_tokens ?? 0),
+    compactedTokensSaved: Number(optimization?.compacted_tokens ?? 0),
+    trackedEvents: Number(optimization?.tracked_events ?? 0)
+  });
+  const percentLabel = (value: number | null | undefined) =>
+    value == null ? (fa ? "نامشخص" : "N/A") : value.toFixed(1) + "%";
+  const savingsCells: Record<string, unknown>[][] = [[
+    { text: fa ? "شاخص" : "Metric", is_header: true, align, valign: "middle" },
+    { text: fa ? "مقدار" : "Value", is_header: true, align: "center", valign: "middle" }
+  ]];
+  if (!tokenSavings.hasTrackingData) {
+    savingsCells.push([
+      { text: fa
+        ? "هنوز داده‌ای برای محاسبه صرفه‌جویی توکن در این بازه ثبت نشده است."
+        : "No token-saving data has been recorded for this period yet.",
+        align, valign: "middle", colspan: 2 }
+    ]);
+  } else {
+    savingsCells.push(
+      [
+        { text: fa ? "کل توکن‌های صرفه‌جویی‌شده" : "Total tokens saved", align, valign: "middle" },
+        { text: n(tokenSavings.totalTokensSaved), align: "center", valign: "middle" }
+      ],
+      [
+        { text: fa
+            ? "صرفه‌جویی با پاسخ Cache (" + n(optimization?.cache_hits) + " مورد)"
+            : "Saved by response cache (" + n(optimization?.cache_hits) + " hits)",
+          align, valign: "middle" },
+        { text: n(tokenSavings.cachedTokensSaved), align: "center", valign: "middle" }
+      ],
+      [
+        { text: fa ? "صرفه‌جویی با فشرده‌سازی تاریخچه (تخمینی)" : "Saved by history compaction (estimated)", align, valign: "middle" },
+        { text: n(tokenSavings.compactedTokensSaved), align: "center", valign: "middle" }
+      ],
+      [
+        { text: fa ? "توکن مصرفی واقعی API" : "Actual API tokens used", align, valign: "middle" },
+        { text: n(tokenSavings.actualTokensUsed), align: "center", valign: "middle" }
+      ],
+      [
+        { text: fa ? "مبنای تخمینی (مصرفی + صرفه‌جویی)" : "Estimated baseline (used + saved)", align, valign: "middle" },
+        { text: n(tokenSavings.baselineTokens), align: "center", valign: "middle" }
+      ],
+      [
+        { text: fa ? "درصد صرفه‌جویی از مبنا" : "Saved vs. baseline", align, valign: "middle" },
+        { text: percentLabel(tokenSavings.savedPercent), align: "center", valign: "middle" }
+      ]
+    );
+  }
   const overallCells: Record<string, unknown>[][] = [
     [
       { text: fa ? "شاخص" : "Metric", is_header: true, align, valign: "middle" },
@@ -2455,7 +2515,7 @@ async function sendAdminOptimization(
     [{ text: fa ? "درخواست‌های مستثنا به‌دلیل Thinking" : "Cache bypassed by Thinking", align, valign: "middle" }, { text: n(optimization?.thinking_bypasses), align: "center", valign: "middle" }],
     [{ text: fa ? "درخواست‌های مستثنا به‌دلیل پیوست" : "Cache bypassed by attachments", align, valign: "middle" }, { text: n(optimization?.attachment_bypasses), align: "center", valign: "middle" }],
     [{ text: fa ? "توکن فشرده‌شده از تاریخچه" : "History tokens compacted", align, valign: "middle" }, { text: n(optimization?.compacted_tokens), align: "center", valign: "middle" }],
-    [{ text: fa ? "صرفه‌جویی تخمینی Cache" : "Estimated cache savings", align, valign: "middle" }, { text: money(optimization?.estimated_saved_cost), align: "center", valign: "middle" }]
+    [{ text: fa ? "صرفه‌جویی تخمینی هزینه Cache" : "Estimated cache cost savings", align, valign: "middle" }, { text: money(optimization?.estimated_saved_cost), align: "center", valign: "middle" }]
   ];
   const modelCells: Record<string, unknown>[][] = [[
     { text: fa ? "مدل" : "Model", is_header: true, align, valign: "middle" },
@@ -2466,7 +2526,8 @@ async function sendAdminOptimization(
     { text: "Hit / Miss", is_header: true, align: "center", valign: "middle" },
     { text: fa ? "توکن Cache" : "Cached tokens", is_header: true, align: "center", valign: "middle" },
     { text: fa ? "توکن فشرده‌شده" : "Compacted tokens", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "صرفه‌جویی تخمینی" : "Est. saved", is_header: true, align: "center", valign: "middle" }
+    { text: fa ? "کل صرفه‌جویی" : "Total saved", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "هزینه ذخیره‌شده (تخمینی)" : "Est. cost saved", is_header: true, align: "center", valign: "middle" }
   ]];
   for (const row of rows.results) {
     modelCells.push([
@@ -2478,13 +2539,14 @@ async function sendAdminOptimization(
       { text: n(row.hits) + " / " + n(row.misses), align: "center", valign: "middle" },
       { text: n(row.cached_tokens), align: "center", valign: "middle" },
       { text: n(row.compacted_tokens), align: "center", valign: "middle" },
+      { text: n(row.saved_tokens), align: "center", valign: "middle" },
       { text: money(row.saved_cost), align: "center", valign: "middle" }
     ]);
   }
   if (!rows.results.length) {
     modelCells.push([
       { text: fa ? "هنوز داده‌ای ثبت نشده است." : "No metrics recorded yet.", align, valign: "middle" },
-      { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
+      { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
     ]);
   }
   const comparisonCells: Record<string, unknown>[][] = [[
@@ -2560,7 +2622,24 @@ async function sendAdminOptimization(
     , false);
     addComparisonRow(fa ? "توکن ذخیره‌شده با Cache" : "Tokens saved by cache", comparisonNumber(beforeOptimization.cached_tokens), comparisonNumber(afterOptimization.cached_tokens), n, false);
     addComparisonRow(fa ? "توکن ذخیره‌شده با فشرده‌سازی" : "Tokens saved by compaction", comparisonNumber(beforeOptimization.compacted_tokens), comparisonNumber(afterOptimization.compacted_tokens), n, false);
-    addComparisonRow(fa ? "صرفه‌جویی تخمینی" : "Estimated savings", comparisonNumber(beforeOptimization.estimated_saved_cost), comparisonNumber(afterOptimization.estimated_saved_cost), money, false);
+    const beforeSaved = comparisonNumber(beforeOptimization.cached_tokens) + comparisonNumber(beforeOptimization.compacted_tokens);
+    const afterSaved = comparisonNumber(afterOptimization.cached_tokens) + comparisonNumber(afterOptimization.compacted_tokens);
+    addComparisonRow(fa ? "کل توکن‌های صرفه‌جویی‌شده" : "Total tokens saved", beforeSaved, afterSaved, n, false);
+    const beforeSavingsTracked = comparisonNumber(beforeOptimization.tracked_events) > 0 || beforeSaved > 0;
+    const afterSavingsTracked = comparisonNumber(afterOptimization.tracked_events) > 0 || afterSaved > 0;
+    const beforeBaseline = beforeTokens + beforeSaved;
+    const afterBaseline = afterTokens + afterSaved;
+    const beforeSavedPercent = beforeSavingsTracked && beforeBaseline > 0 ? beforeSaved / beforeBaseline * 100 : null;
+    const afterSavedPercent = afterSavingsTracked && afterBaseline > 0 ? afterSaved / afterBaseline * 100 : null;
+    comparisonCells.push([
+      { text: fa ? "درصد صرفه‌جویی از مبنا" : "Token savings vs. baseline", align, valign: "middle" },
+      { text: percentLabel(beforeSavedPercent), align: "center", valign: "middle" },
+      { text: percentLabel(afterSavedPercent), align: "center", valign: "middle" },
+      { text: beforeSavedPercent !== null && afterSavedPercent !== null
+        ? comparisonChange(beforeSavedPercent, afterSavedPercent, false)
+        : (fa ? "داده کافی نیست" : "Insufficient data"), align: "center", valign: "middle" }
+    ]);
+    addComparisonRow(fa ? "صرفه‌جویی تخمینی هزینه Cache" : "Estimated cache cost savings", comparisonNumber(beforeOptimization.estimated_saved_cost), comparisonNumber(afterOptimization.estimated_saved_cost), money, false);
   } else {
     comparisonCells.push([
       { text: fa ? "برای مقایسه، حداقل یک دقیقه داده پس از فعال‌شدن نسخه جدید لازم است." : "At least one minute of post-release data is required for comparison.", align, valign: "middle", colspan: 4 }
@@ -2572,6 +2651,11 @@ async function sendAdminOptimization(
   const richMessage = {
     blocks: [
       { type: "heading", size: 2, text: (fa ? "📉 گزارش بهینه‌سازی — " : "📉 Optimization report — ") + periodLabel[period] },
+      { type: "heading", size: 3, text: fa ? "💾 صرفه‌جویی توکن" : "💾 Token savings" },
+      { type: "table", caption: fa ? "خلاصه صرفه‌جویی توکن" : "Token savings summary", is_bordered: true, is_striped: true, is_compact: true, cells: savingsCells },
+      { type: "paragraph", text: fa
+        ? "کل صرفه‌جویی = صرفه‌جویی پاسخ‌های Cache + فشرده‌سازی تاریخچه (تخمینی). درصد از نسبت صرفه‌جویی به «توکن مصرفی واقعی + صرفه‌جویی» محاسبه می‌شود و فقط داده‌های ثبت‌شده را شامل می‌شود."
+        : "Total saved = tokens saved by response cache + history compaction (estimated). The percentage is total saved divided by (actual API tokens used + total saved) and only includes recorded data." },
       { type: "heading", size: 3, text: fa ? "📊 مصرف و آمار کلی" : "📊 Overall usage & statistics" },
       { type: "table", caption: fa ? "خلاصه مصرف و بهینه‌سازی" : "Usage and optimization summary", is_bordered: true, is_striped: true, is_compact: true, cells: overallCells },
       { type: "heading", size: 3, text: fa ? "📈 مقایسه قبل و بعد از آخرین بهینه‌سازی" : "📈 Before/after latest optimization" },
@@ -2584,8 +2668,8 @@ async function sendAdminOptimization(
       { type: "heading", size: 3, text: fa ? "جزئیات مصرف هر مدل" : "Per-model breakdown" },
       { type: "table", caption: fa ? "جدول جزئیات مدل‌ها" : "Per-model details", is_bordered: true, is_striped: true, is_compact: true, cells: modelCells },
       { type: "paragraph", text: fa
-        ? "هزینه‌ها تخمینی و بر اساس قیمت کاتالوگ‌اند؛ پاسخ Cache شده در مصرف واقعی API شمرده نمی‌شود."
-        : "Costs are estimates based on catalogue pricing; cached replies are not counted as actual provider API usage." }
+        ? "هزینه‌ها تخمینی و بر اساس قیمت کاتالوگ‌اند؛ پاسخ Cache شده در مصرف واقعی API شمرده نمی‌شود. صرفه‌جویی فشرده‌سازی از تخمین محلی توکن‌ها به‌دست می‌آید."
+        : "Costs are estimates based on catalogue pricing; cached replies are not counted as actual provider API usage. Compaction savings come from a local token estimate." }
     ],
     is_rtl: fa
   };

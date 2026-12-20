@@ -25,6 +25,51 @@ export interface CachedChatReply {
   output_tokens: number | null;
 }
 
+export interface TokenSavingsInput {
+  actualTokensUsed: number;
+  cachedTokensSaved: number;
+  compactedTokensSaved: number;
+  trackedEvents: number;
+}
+
+export interface TokenSavingsSummary {
+  actualTokensUsed: number;
+  cachedTokensSaved: number;
+  compactedTokensSaved: number;
+  totalTokensSaved: number;
+  baselineTokens: number;
+  savedPercent: number | null;
+  hasTrackingData: boolean;
+}
+
+// Token savings only come from metrics that were actually recorded:
+// - cached replies: provider-reported input + output tokens of the cached reply
+// - history compaction: local estimated tokens trimmed before the provider call
+// baseline = actual provider tokens used + saved tokens, so the percentage
+// expresses how much of the unoptimized workload was avoided.
+export function summarizeTokenSavings(input: TokenSavingsInput): TokenSavingsSummary {
+  const toCount = (value: number) => Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
+  const actualTokensUsed = toCount(input.actualTokensUsed);
+  const cachedTokensSaved = toCount(input.cachedTokensSaved);
+  const compactedTokensSaved = toCount(input.compactedTokensSaved);
+  const trackedEvents = toCount(input.trackedEvents);
+  const totalTokensSaved = cachedTokensSaved + compactedTokensSaved;
+  const baselineTokens = actualTokensUsed + totalTokensSaved;
+  const hasTrackingData = trackedEvents > 0 || totalTokensSaved > 0;
+  const savedPercent = hasTrackingData && baselineTokens > 0
+    ? Math.min(100, (totalTokensSaved / baselineTokens) * 100)
+    : null;
+  return {
+    actualTokensUsed,
+    cachedTokensSaved,
+    compactedTokensSaved,
+    totalTokensSaved,
+    baselineTokens,
+    savedPercent,
+    hasTrackingData
+  };
+}
+
 let cacheSchemaReady: Promise<void> | null = null;
 
 function estimateTextTokens(value: string): number {
