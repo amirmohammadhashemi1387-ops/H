@@ -1,5 +1,5 @@
-import { generateCloudflareImage } from "./providers";
-import { validateBaseUrl } from "./security";
+import { generateCloudflareImage } from "./providers.ts";
+import { validateBaseUrl } from "./security.ts";
 import {
   GOOGLE_IMAGE_HOST,
   getObject,
@@ -10,7 +10,7 @@ import {
   parseOpenRouterImageResponse,
   selectImageRoute,
   type GeneratedImage
-} from "./image-models";
+} from "./image-models.ts";
 
 export {
   ImageGenerationError,
@@ -22,7 +22,7 @@ export {
   type GeneratedImage,
   type ImageGenerationErrorCode,
   type ImageRoute
-} from "./image-models";
+} from "./image-models.ts";
 
 function providerErrorMessage(payload: unknown, status: number): string {
   const error = getObject(getObject(payload)?.error);
@@ -159,7 +159,7 @@ export async function generateImage(request: ImageGenerationRequest): Promise<Ge
       );
       const image = parseOpenRouterImageResponse(payload);
       if (!image) throw new ImageGenerationError("provider", "OpenRouter returned no image data.");
-      return image;
+      return "url" in image ? fetchImageUrl(image.url) : image;
     }
 
     case "openai-compatible": {
@@ -169,17 +169,38 @@ export async function generateImage(request: ImageGenerationRequest): Promise<Ge
       } catch {
         throw new ImageGenerationError("unsupported", "The saved provider base URL is not usable for image generation.");
       }
+      const headers = { authorization: "Bearer " + apiKey };
       const body: Record<string, unknown> = { model: bareModel, prompt, n: 1 };
       // dall-e models default to URL output; gpt-image rejects response_format.
       if (/dall-e/i.test(bareModel)) body.response_format = "b64_json";
-      const payload = await postJson(
-        base + "/images/generations",
-        { authorization: "Bearer " + apiKey },
-        body
-      );
-      const parsed = parseOpenAiImageResponse(payload);
-      if (!parsed) throw new ImageGenerationError("provider", "The provider returned no image data.");
-      return "url" in parsed ? fetchImageUrl(parsed.url) : parsed;
+      try {
+        const payload = await postJson(base + "/images/generations", headers, body);
+        const parsed = parseOpenAiImageResponse(payload);
+        if (parsed) return "url" in parsed ? fetchImageUrl(parsed.url) : parsed;
+        throw new ImageGenerationError("provider", "The provider returned no image data.");
+      } catch (firstError) {
+        // Aggregators often expose image models only through chat/completions
+        // with an image modality (OpenRouter-style). Billing/auth failures
+        // would fail there too, so surface those directly.
+        if (firstError instanceof ImageGenerationError && firstError.code === "billing") {
+          throw firstError;
+        }
+        try {
+          const payload = await postJson(base + "/chat/completions", headers, {
+            model: bareModel,
+            messages: [{ role: "user", content: prompt }],
+            modalities: ["image", "text"]
+          });
+          const image = parseOpenRouterImageResponse(payload);
+          if (!image) throw new ImageGenerationError("provider", "The provider returned no image data.");
+          return "url" in image ? fetchImageUrl(image.url) : image;
+        } catch (fallbackError) {
+          if (fallbackError instanceof ImageGenerationError && fallbackError.code === "billing") {
+            throw fallbackError;
+          }
+          throw firstError;
+        }
+      }
     }
 
     default:
