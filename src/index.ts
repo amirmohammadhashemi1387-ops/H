@@ -1948,11 +1948,14 @@ async function sendAdminUsage(
     "", fa ? "مصرف مدل‌ها:" : "Model usage:"
   ];
   if (models.results.length) {
-    for (const row of models.results) {
-      lines.push("• " + (row.model_id || (fa ? "نامشخص" : "Unknown")) + " — " +
-        n(row.requests) + (fa ? " درخواست، " : " requests, ") +
-        n(row.tokens) + (fa ? " توکن" : " tokens"));
-    }
+    models.results.forEach((row, index) => {
+      lines.push(
+        "",
+        String(index + 1) + ". " + (row.model_id || (fa ? "نامشخص" : "Unknown")),
+        (fa ? "تعداد درخواست: " : "Requests: ") + n(row.requests),
+        (fa ? "توکن مصرف‌شده: " : "Used tokens: ") + n(row.tokens)
+      );
+    });
   } else {
     lines.push(fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.");
   }
