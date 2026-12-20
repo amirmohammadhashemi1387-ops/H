@@ -1072,7 +1072,7 @@ async function rankChatModels(
 ): Promise<RankedChatModel[]> {
   const result = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
-    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, c.capabilities_json, " +
+    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, m.litellm_model_alias, c.capabilities_json, " +
     "(SELECT AVG(ul.latency_ms) FROM usage_logs ul WHERE ul.provider_key_id=k.id AND ul.model_id=m.model_id " +
     "AND ul.request_status='success' AND ul.latency_ms IS NOT NULL) AS avg_latency_ms, " +
     "(SELECT AVG(CASE WHEN ul.request_status='success' THEN 1.0 ELSE 0.0 END) FROM usage_logs ul " +
@@ -1099,6 +1099,9 @@ async function rankChatModels(
     key_status: string;
     api_key_ciphertext: string;
     api_key_iv: string;
+    litellm_key_ciphertext: string | null;
+    litellm_key_iv: string | null;
+    litellm_model_alias: string | null;
     capabilities_json: string | null;
     avg_latency_ms: number | null;
     usage_reliability: number | null;
@@ -1561,11 +1564,16 @@ async function handleActiveChatMessage(
             });
             const backupHistory = backupOptimized.history;
             if (!backupHistory.length) continue;
+            const useBackupProxy = !!(env.LITELLM_BASE_URL && backup.litellm_key_ciphertext &&
+              backup.litellm_key_iv && backup.litellm_model_alias);
+            const backupRequestKey = useBackupProxy
+              ? await decryptSecret(backup.litellm_key_ciphertext!, backup.litellm_key_iv!, env.ENCRYPTION_MASTER_KEY)
+              : backupKey;
             const backupResult = await generateTextReply(
-              backup.provider_name,
-              backup.base_url,
-              backupKey,
-              backup.model_id,
+              useBackupProxy ? "litellm" : backup.provider_name,
+              useBackupProxy ? env.LITELLM_BASE_URL!.replace(/\\/+$/, "") + "/v1" : backup.base_url,
+              backupRequestKey,
+              useBackupProxy ? backup.litellm_model_alias! : backup.model_id,
               backupHistory,
               language,
               backupMaxOutput
