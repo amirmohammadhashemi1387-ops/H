@@ -9,7 +9,8 @@ This repository contains a Telegram-based model manager and chat gateway built o
 - Provider connection checks, model discovery and model smoke tests.
 - Text chat with supported OpenAI-compatible and native provider endpoints.
 - Cloudflare Workers AI image generation.
-- Prompt-history compaction and short-lived exact-response cache.
+- Per-model prompt-history compaction with a hard input budget that reserves context for output and provider overhead; oversized text is trimmed and oversized image-only requests are rejected rather than sent un-compacted.
+- Short-lived exact-response cache isolated by user, provider credential, provider, model, language and prompt history.
 - Smart model selection using observed reliability, latency, declared capabilities and catalogue pricing when available.
 - Automatic fallback to up to three other verified chat models after retryable provider failures.
 - Per-request token, latency, status and estimated-cost telemetry.
