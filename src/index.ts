@@ -7,6 +7,7 @@ import {
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
+import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
@@ -25,6 +26,17 @@ const LIVE_REPORT_MIN_EDIT_INTERVAL_MS = 1500;
 // D1 allows at most 100 bound parameters per query and prefers smaller write
 // transactions, so model catalogue writes are split into bounded batches.
 const D1_BATCH_CHUNK_SIZE = 50;
+// 1 only when the latest recorded image probe passed; unverified image
+// models (never probed, or probe failed e.g. free-tier billing) stay hidden.
+const IMAGE_VERIFIED_SQL =
+  "(SELECT CASE WHEN (SELECT t.status FROM model_tests t WHERE t.model_id=m.id AND t.test_kind='image' ORDER BY t.id DESC LIMIT 1)='passed' THEN 1 ELSE 0 END) AS image_verified";
+
+/** Unverified image models are hidden from every catalog; only counts show. */
+function isHiddenUnverifiedImageRow(row: StoredModelRow): boolean {
+  const caps = readCapabilities(row.capabilities_json);
+  return caps.outputModalities.includes("image") && !caps.canChat &&
+    !isVerifiedImageModel(row);
+}
 
 async function runBatchedStatements(
   db: Env["DB"],
@@ -116,7 +128,7 @@ async function sendModelCatalogPage(
   const result = providerKeyId
     ? await env.DB.prepare(
       "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
-      "k.status AS key_status, c.capabilities_json, c.confidence " +
+      "k.status AS key_status, c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + " " +
       "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
       "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
       "WHERE k.user_id=? AND m.provider_key_id=? " +
@@ -124,7 +136,7 @@ async function sendModelCatalogPage(
     ).bind(userId, providerKeyId).all<StoredModelRow>()
     : await env.DB.prepare(
       "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
-      "k.status AS key_status, c.capabilities_json, c.confidence " +
+      "k.status AS key_status, c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + " " +
       "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
       "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
       "WHERE k.user_id=? AND m.status='available' " +
@@ -142,7 +154,8 @@ async function sendModelCatalogPage(
     untested: 2,
     not_chat: 3
   };
-  const sortedRows = [...result.results].sort((a, b) => {
+  const visibleResults = result.results.filter((row) => !isHiddenUnverifiedImageRow(row));
+  const sortedRows = [...visibleResults].sort((a, b) => {
     // Keep verified healthy models ahead of failed and not-yet-tested models.
     // Category grouping is applied only within each health/status group.
     const statusDiff = (statusOrder[a.status] ?? 4) - (statusOrder[b.status] ?? 4);
@@ -159,11 +172,16 @@ async function sendModelCatalogPage(
   const apiChatRows = providerKeyId
     ? result.results.filter((row) => readCapabilities(row.capabilities_json).canChat)
     : [];
+  const apiImageRows = providerKeyId
+    ? result.results.filter((row) => readCapabilities(row.capabilities_json).outputModalities.includes("image"))
+    : [];
   const testSummary = providerKeyId ? {
     passed: apiChatRows.filter((row) => row.status === "available").length,
     totalChat: apiChatRows.length,
     failed: apiChatRows.filter((row) => row.status === "unavailable").length,
-    nonChat: result.results.length - apiChatRows.length
+    nonChat: result.results.length - apiChatRows.length,
+    imageTotal: apiImageRows.length,
+    imageVerified: apiImageRows.filter((row) => isVerifiedImageModel(row)).length
   } : undefined;
   await tg.editRichMessage(
     chatId,
@@ -179,7 +197,7 @@ function buildModelCatalogMessage(
   includeProgress = false,
   totalCount = rows.length,
   page = 0,
-  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number }
+  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number }
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
@@ -221,7 +239,9 @@ function buildModelCatalogMessage(
       } as Record<string, string>)[(row.provider_name ?? "").toLowerCase()] ?? row.provider_name ?? "—",
         align: fa ? "right" : "left", valign: "middle" },
       { text: displayName + "\n" +
-        (row.status === "available" ? (fa ? "🟢 تست پاسخ: موفق" : "🟢 Reply test: passed") :
+        (row.status === "available" && caps.outputModalities.includes("image") && !caps.canChat
+          ? (fa ? "🟢 تست ساخت تصویر: موفق" : "🟢 Image test: passed") :
+          row.status === "available" ? (fa ? "🟢 تست پاسخ: موفق" : "🟢 Reply test: passed") :
           row.status === "unavailable" ? (fa ? "🔴 تست پاسخ: ناموفق" : "🔴 Reply test: failed") :
           row.status === "not_chat" ? (fa ? "⚪ غیرچتی" : "⚪ Non-chat") :
           (fa ? "🟡 تست‌نشده" : "🟡 Not tested")), align: fa ? "right" : "left", valign: "middle" },
@@ -242,8 +262,10 @@ function buildModelCatalogMessage(
       type: "paragraph",
       text: testSummary
         ? (fa
-            ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی`
-            : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat`)
+            ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی` +
+              (testSummary.imageTotal ? `\nمدل‌های تصویرساز: ${testSummary.imageVerified ?? 0} تأییدشده از ${testSummary.imageTotal} مدل شناسایی‌شده (بقیه تست ساخت تصویر را رد کردند و نمایش داده نمی‌شوند)` : "")
+            : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat` +
+              (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : ""))
         : (fa ? "مدل‌های تأییدشده: " : "Approved models: ") + String(totalCount)
     },
     {
@@ -337,6 +359,7 @@ interface ModelSmokeTestRow {
   model_id: string;
   status: string;
   capabilities_json: string | null;
+  image_verified: number;
 }
 
 interface ModelSmokeTestSummary {
@@ -345,6 +368,8 @@ interface ModelSmokeTestSummary {
   failed: number;
   skipped: number;
   remaining: number;
+  imageTotal: number;
+  imageVerified: number;
 }
 
 async function testDiscoveredModels(
@@ -357,111 +382,185 @@ async function testDiscoveredModels(
   onProgress: (detail: string) => Promise<void>
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
-    "SELECT m.id, m.model_id, m.status, c.capabilities_json FROM models m " +
+    "SELECT m.id, m.model_id, m.status, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
+    " FROM models m " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id WHERE m.provider_key_id=?"
   ).bind(keyId).all<ModelSmokeTestRow>();
 
-  const allChatModels = result.results.filter((model) => readCapabilities(model.capabilities_json).canChat);
-  const chatModels = allChatModels.filter((model) => model.status === "untested");
-  const nonChatModels = result.results.filter((model) => !readCapabilities(model.capabilities_json).canChat);
+  const capsOf = (model: ModelSmokeTestRow) => readCapabilities(model.capabilities_json);
+  const allChatModels = result.results.filter((model) => capsOf(model).canChat);
+  const allImageModels = result.results.filter((model) =>
+    capsOf(model).outputModalities.includes("image"));
+  // Image models are verified only by a real generation probe. Models still
+  // awaiting a probe (fresh discovery resets status to 'untested'; rows from
+  // before image probing sit at 'not_chat') are queued; already-probed models
+  // (available/unavailable) are not re-probed within this verification run.
+  const chatQueue = allChatModels.filter((model) => model.status === "untested");
+  const imageQueue = allImageModels.filter((model) =>
+    model.status === "untested" || model.status === "not_chat");
+  const otherNonChatModels = result.results.filter((model) =>
+    !capsOf(model).canChat && !capsOf(model).outputModalities.includes("image"));
   let passed = allChatModels.filter((model) => model.status === "available").length;
   let failed = allChatModels.filter((model) => model.status === "unavailable").length;
+  let imageVerified = allImageModels.filter((model) => model.image_verified === 1).length;
   let completed = passed + failed;
   let persistenceFailed = false;
   let batchCompleted = 0;
 
-  if (nonChatModels.length) {
-    await runBatchedStatements(env.DB, nonChatModels.map((model) => env.DB.prepare(
+  if (otherNonChatModels.length) {
+    await runBatchedStatements(env.DB, otherNonChatModels.map((model) => env.DB.prepare(
       "UPDATE models SET status='not_chat' WHERE id=?"
     ).bind(model.id)));
   }
 
-  let nextIndex = 0;
-  const worker = async (): Promise<void> => {
-    while (nextIndex < Math.min(chatModels.length, 3)) {
-      const model = chatModels[nextIndex++];
-      if (!model) continue;
-      const startedAt = Date.now();
-      let status = "failed";
-      let errorCode: string | null = null;
-      try {
-        // A hard outer deadline guarantees a stalled provider cannot block this worker.
-        // The fetch itself is also aborted slightly earlier by generateTextReply.
-        const capabilities = readCapabilities(model.capabilities_json);
-        const tokenBudget = provider === "gemini" ? 128 :
-          provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 64;
-        const supportsLowReasoning = capabilities.supportedParameters.includes("reasoning_effort");
-        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-        const testPromise = generateTextReply(
-          provider,
-          baseUrl,
-          apiKey,
-          model.model_id,
-          [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
-          "en",
-          tokenBudget,
-          10000,
-          supportsLowReasoning ? "low" : undefined
-        );
-        const timeoutPromise = new Promise<never>((_resolve, reject) => {
-          timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 11000);
-        });
-        let response: Awaited<ReturnType<typeof generateTextReply>>;
-        try {
-          response = await Promise.race([testPromise, timeoutPromise]);
-        } finally {
-          if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
-        }
-        if (!response.text.trim()) throw new Error("empty_response");
-        status = "passed";
-        passed++;
-      } catch (error) {
-        failed++;
-        const message = error instanceof Error ? error.message : "unknown_error";
-        errorCode = /HTTP 401|HTTP 403/i.test(message) ? "auth_error"
-          : /HTTP 404/i.test(message) ? "model_not_found"
-          : /HTTP 429|rate.?limit/i.test(message) ? "rate_limited"
-          : /timed out|timeout|could not be reached/i.test(message) ? "timeout_or_network"
-          : /no text|empty_response/i.test(message) ? "empty_response"
-          : "request_failed";
-      }
+  // Interleave chat and image checks so image models get verified early
+  // instead of waiting behind a long chat queue. Each continuation batch is
+  // capped at 3 checks to respect Worker subrequest/time budgets; anything
+  // not yet probed simply stays hidden until a later batch probes it.
+  type TestJob = { model: ModelSmokeTestRow; kind: "chat" | "image" };
+  const queue: TestJob[] = [];
+  {
+    let ci = 0, ii = 0;
+    while (ci < chatQueue.length || ii < imageQueue.length) {
+      if (ci < chatQueue.length) queue.push({ model: chatQueue[ci++]!, kind: "chat" });
+      if (ci < chatQueue.length) queue.push({ model: chatQueue[ci++]!, kind: "chat" });
+      if (ii < imageQueue.length) queue.push({ model: imageQueue[ii++]!, kind: "image" });
+    }
+  }
+  // At most one (heavy) image probe per batch, plus up to two chat checks.
+  const batch: TestJob[] = [];
+  let imageInBatch = 0;
+  for (const job of queue) {
+    if (batch.length >= 3) break;
+    if (job.kind === "image" && imageInBatch >= 1) continue;
+    if (job.kind === "image") imageInBatch++;
+    batch.push(job);
+  }
 
-      const latency = Math.max(0, Date.now() - startedAt);
-      completed++;
-      batchCompleted++;
-
-      // A database write failure for one result must not terminate the remaining workers.
+  const runChatTest = async (model: ModelSmokeTestRow): Promise<void> => {
+    const startedAt = Date.now();
+    let status = "failed";
+    let errorCode: string | null = null;
+    try {
+      const capabilities = capsOf(model);
+      const tokenBudget = provider === "gemini" ? 128 :
+        provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 64;
+      const supportsLowReasoning = capabilities.supportedParameters.includes("reasoning_effort");
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const testPromise = generateTextReply(
+        provider,
+        baseUrl,
+        apiKey,
+        model.model_id,
+        [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
+        "en",
+        tokenBudget,
+        10000,
+        supportsLowReasoning ? "low" : undefined
+      );
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 11000);
+      });
+      let response: Awaited<ReturnType<typeof generateTextReply>>;
       try {
-        await env.DB.batch([
-          env.DB.prepare(
-            "UPDATE models SET status=? WHERE id=?"
-          ).bind(status === "passed" ? "available" : "unavailable", model.id),
-          env.DB.prepare(
-            "INSERT INTO model_tests (model_id, status, latency_ms, error_code) VALUES (?, ?, ?, ?)"
-          ).bind(model.id, status, latency, errorCode)
-        ]);
-      } catch (error) {
-        persistenceFailed = true;
-        console.error("Could not save model test result:", model.model_id,
-          error instanceof Error ? error.message : "unknown error");
+        response = await Promise.race([testPromise, timeoutPromise]);
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       }
+      if (!response.text.trim()) throw new Error("empty_response");
+      status = "passed";
+      passed++;
+    } catch (error) {
+      failed++;
+      const message = error instanceof Error ? error.message : "unknown_error";
+      errorCode = /HTTP 401|HTTP 403/i.test(message) ? "auth_error"
+        : /HTTP 404/i.test(message) ? "model_not_found"
+        : /HTTP 429|rate.?limit/i.test(message) ? "rate_limited"
+        : /timed out|timeout|could not be reached/i.test(message) ? "timeout_or_network"
+        : /no text|empty_response/i.test(message) ? "empty_response"
+        : "request_failed";
+    }
+    completed++;
+    batchCompleted++;
+    try {
+      await env.DB.batch([
+        env.DB.prepare(
+          "UPDATE models SET status=? WHERE id=?"
+        ).bind(status === "passed" ? "available" : "unavailable", model.id),
+        env.DB.prepare(
+          "INSERT INTO model_tests (model_id, status, latency_ms, error_code, test_kind) VALUES (?, ?, ?, ?, 'chat')"
+        ).bind(model.id, status, Math.max(0, Date.now() - startedAt), errorCode)
+      ]);
+    } catch (error) {
+      persistenceFailed = true;
+      console.error("Could not save model test result:", model.model_id,
+        error instanceof Error ? error.message : "unknown error");
     }
   };
+
+  const runImageProbe = async (model: ModelSmokeTestRow): Promise<void> => {
+    // Real minimal generation through the same dispatch /image uses. The
+    // probe image is discarded; only success/failure is recorded. A model
+    // whose probe fails (free-tier billing, unsupported route, auth, ...)
+    // stays hidden from the image catalog and selection.
+    const probe = await probeImageModel(async () => {
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timeoutHandle = setTimeout(() => reject(new Error("image_probe_timeout")), 45000);
+      });
+      try {
+        return await Promise.race([
+          generateImage({ provider, baseUrl, apiKey, modelId: model.model_id, prompt: IMAGE_PROBE_PROMPT }),
+          timeoutPromise
+        ]);
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+      }
+    });
+    if (probe.status === "passed") imageVerified++;
+    batchCompleted++;
+    try {
+      const statements = [
+        env.DB.prepare(
+          "INSERT INTO model_tests (model_id, status, latency_ms, error_code, test_kind) VALUES (?, ?, ?, ?, 'image')"
+        ).bind(model.id, probe.status, probe.latencyMs, probe.errorCode)
+      ];
+      // Image-only models mirror probe outcome in models.status. A model
+      // that is also chat-capable keeps the status its chat test decides;
+      // image visibility is governed by the recorded probe either way.
+      if (!capsOf(model).canChat) {
+        statements.unshift(env.DB.prepare(
+          "UPDATE models SET status=? WHERE id=?"
+        ).bind(probe.status === "passed" ? "available" : "unavailable", model.id));
+      }
+      await env.DB.batch(statements);
+    } catch (error) {
+      persistenceFailed = true;
+      console.error("Could not save image probe result:", model.model_id,
+        error instanceof Error ? error.message : "unknown error");
+    }
+  };
+
   await onProgress(language === "fa"
-    ? `${allChatModels.length} مدل گفت‌وگویی و ${nonChatModels.length} مدل غیرگفت‌وگویی پیدا شد. این نوبت حداکثر ۳ مدل را بررسی می‌کند.`
-    : `Found ${allChatModels.length} chat models and ${nonChatModels.length} non-chat models. Checking the next batch of up to 3 models...`);
-  await Promise.all(Array.from({ length: Math.min(3, chatModels.length) }, () => worker()));
+    ? `${allChatModels.length} مدل گفت‌وگویی و ${allImageModels.length} مدل تصویرساز پیدا شد. مدل‌های تصویرساز فقط پس از تست موفق ساخت تصویر نمایش داده می‌شوند. این نوبت حداکثر ۳ مدل را بررسی می‌کند.`
+    : `Found ${allChatModels.length} chat models and ${allImageModels.length} image models. Image models are shown only after a successful image-generation test. Checking the next batch of up to 3 models...`);
+  // Image probes are heavy; run batch jobs concurrently but a batch holds
+  // at most one image probe by construction of the interleave above (3 jobs).
+  await Promise.all(batch.map((job) =>
+    job.kind === "image" ? runImageProbe(job.model) : runChatTest(job.model)));
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
-  const remaining = Math.max(0, chatModels.length - batchCompleted);
+  const remaining = Math.max(0, queue.length - batchCompleted);
   await onProgress(language === "fa"
-    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed}\n${remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
-    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed}\n${remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
+    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
+    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
   return {
     tested: completed,
     passed,
     failed,
-    skipped: nonChatModels.length,
-    remaining
+    skipped: otherNonChatModels.length,
+    remaining,
+    imageTotal: allImageModels.length,
+    imageVerified
   };
 }
 
@@ -508,7 +607,7 @@ async function finalizeModelCatalog(
   const fa = language === "fa";
   const modelRows = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.status, k.status AS key_status, " +
-    "c.capabilities_json, c.confidence FROM models m " +
+    "c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + " FROM models m " +
     "INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "WHERE m.provider_key_id=? " +
@@ -517,18 +616,23 @@ async function finalizeModelCatalog(
 
   if (modelRows.results.length) {
     const chatModels = modelRows.results.filter((row) => readCapabilities(row.capabilities_json).canChat);
+    const imageRows = modelRows.results.filter((row) =>
+      readCapabilities(row.capabilities_json).outputModalities.includes("image"));
+    const visibleRows = modelRows.results.filter((row) => !isHiddenUnverifiedImageRow(row));
     const testSummary = {
       passed: chatModels.filter((row) => row.status === "available").length,
       totalChat: chatModels.length,
       failed: chatModels.filter((row) => row.status === "unavailable").length,
-      nonChat: modelRows.results.length - chatModels.length
+      nonChat: modelRows.results.length - chatModels.length,
+      imageTotal: imageRows.length,
+      imageVerified: imageRows.filter((row) => isVerifiedImageModel(row)).length
     };
-    const firstPageRows = modelRows.results.slice(0, MODEL_PAGE_SIZE);
+    const firstPageRows = visibleRows.slice(0, MODEL_PAGE_SIZE);
     await tg.editRichMessage(
       chatId,
       progressMessageId,
-      buildModelCatalogMessage(firstPageRows, language, true, modelRows.results.length, 0, testSummary),
-      getModelKeyboard(firstPageRows, fa, 0, modelRows.results.length, keyId),
+      buildModelCatalogMessage(firstPageRows, language, true, visibleRows.length, 0, testSummary),
+      getModelKeyboard(firstPageRows, fa, 0, visibleRows.length, keyId),
       { waitForCooldown: true, retryOnceAfterRateLimit: true }
     );
   } else {
@@ -1722,7 +1826,7 @@ async function sendImageModelCatalog(
 ): Promise<void> {
   const fa = language === "fa";
   const result = await env.DB.prepare(
-    "SELECT m.id, m.model_id, m.display_name, m.status, k.provider_name, c.capabilities_json, " +
+    "SELECT m.id, m.model_id, m.display_name, m.status, k.provider_name, c.capabilities_json, " + IMAGE_VERIFIED_SQL + ", " +
     "CASE WHEN pref.model_id=m.id THEN 1 ELSE 0 END AS is_selected " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
@@ -1731,16 +1835,24 @@ async function sendImageModelCatalog(
     "ORDER BY k.created_at DESC, m.model_id"
   ).bind(userId).all<{
     id: number; model_id: string; display_name: string | null; status: string; provider_name: string;
-    capabilities_json: string | null; is_selected: number;
+    capabilities_json: string | null; is_selected: number; image_verified: number;
   }>();
-  const imageModels = result.results.filter(row =>
+  const discoveredImageModels = result.results.filter(row =>
     readCapabilities(row.capabilities_json).outputModalities.includes("image")
   );
+  // Verified-only: unverified/failed image models are never listed or
+  // selectable. A saved preference pointing at one is cleared.
+  const imageModels = filterVerifiedImageModels(discoveredImageModels);
+  if (discoveredImageModels.some(row => row.is_selected === 1 && !isVerifiedImageModel(row))) {
+    await env.DB.prepare(
+      "DELETE FROM user_image_model_preferences WHERE user_id=?"
+    ).bind(userId).run().catch(() => undefined);
+  }
   const blocks: Record<string, unknown>[] = [
     { type: "heading", size: 2, text: fa ? "مدل‌های تصویرساز" : "Image generation models" },
     { type: "paragraph", text: fa
-      ? "مدل موردنظر را انتخاب کن؛ انتخابت برای دفعات بعد ذخیره می‌شود."
-      : "Choose an image model. Your selection is saved for future requests." }
+      ? "فقط مدل‌هایی نمایش داده می‌شوند که تست ساخت تصویرشان با API تو موفق بوده است. مدل موردنظر را انتخاب کن؛ انتخابت برای دفعات بعد ذخیره می‌شود."
+      : "Only models whose image-generation test passed with your API are shown. Choose one; your selection is saved for future requests." }
   ];
   const keyboard: Record<string, unknown>[][] = [];
   if (imageModels.length) {
@@ -1752,7 +1864,7 @@ async function sendImageModelCatalog(
         ...imageModels.map(row => [
           { text: (row.display_name || row.model_id) + "\n" + row.model_id + "\n" + (PROVIDERS[row.provider_name]?.label ?? (row.provider_name === "cloudflare" ? "Cloudflare Workers AI" : row.provider_name)) },
           { text: row.is_selected ? (fa ? "✅ انتخاب‌شده" : "✅ Selected") :
-            row.status === "not_chat" ? (fa ? "تصویرساز" : "Image model") : row.status }
+            (fa ? "🟢 تأییدشده" : "🟢 Verified") }
         ])
       ]
     });
@@ -1778,8 +1890,8 @@ async function sendImageModelCatalog(
       : "After selecting a model, send: /image a beautiful landscape" });
   } else {
     blocks.push({ type: "paragraph", text: fa
-      ? "مدل تصویرسازی پیدا نشد. یک ارائه‌دهنده با مدل تصویرساز وصل کن (مثل Cloudflare Workers AI، Gemini/Imagen، OpenAI یا OpenRouter) و از بخش «APIهای من» دوباره آزمایشش کن."
-      : "No image model found. Connect a provider with an image model (e.g. Cloudflare Workers AI, Gemini/Imagen, OpenAI, or OpenRouter) and re-test it from My APIs." });
+      ? "مدل تصویرساز تأییدشده‌ای نداری. مدل‌های تصویرساز فقط وقتی نمایش داده می‌شوند که تست ساخت تصویرشان با API تو موفق باشد؛ مثلاً مدل‌های Nano Banana با کلید رایگان Gemini کار نمی‌کنند. یک API مناسب وصل کن و از بخش «APIهای من» دوباره آزمایشش کن."
+      : "No verified image model. Image models appear only after their image-generation test passes with your API (e.g. Nano Banana models do not work on a free Gemini key). Connect a suitable API and re-test it from My APIs." });
   }
   keyboard.push([
     { text: fa ? "💬 مدل‌های چت" : "💬 Chat models", callback_data: "models:list" },
@@ -1802,7 +1914,7 @@ async function handleImageGenerationCommand(
     return;
   }
   const result = await env.DB.prepare(
-    "SELECT k.provider_name, k.base_url, k.api_key_ciphertext, k.api_key_iv, m.id AS model_row_id, m.model_id, c.capabilities_json, " +
+    "SELECT k.provider_name, k.base_url, k.api_key_ciphertext, k.api_key_iv, m.id AS model_row_id, m.model_id, c.capabilities_json, " + IMAGE_VERIFIED_SQL + ", " +
     "CASE WHEN pref.model_id=m.id THEN 1 ELSE 0 END AS is_selected " +
     "FROM user_api_keys k INNER JOIN models m ON m.provider_key_id=k.id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
@@ -1810,13 +1922,20 @@ async function handleImageGenerationCommand(
     "WHERE k.user_id=? AND k.status='saved' ORDER BY k.created_at DESC"
   ).bind(userId).all<{
     provider_name: string; base_url: string; api_key_ciphertext: string; api_key_iv: string; model_row_id: number;
-    model_id: string; capabilities_json: string | null; is_selected: number;
+    model_id: string; capabilities_json: string | null; is_selected: number; image_verified: number;
   }>();
-  const imageModels = result.results.filter(row =>
+  const discoveredImageModels = result.results.filter(row =>
     readCapabilities(row.capabilities_json).outputModalities.includes("image")
   );
-  const selected = imageModels.find(row => row.is_selected === 1) ??
-    (imageModels.length === 1 ? imageModels[0] : undefined);
+  // Verified-only: a preference for an unverified model is ignored/cleared,
+  // and unverified models are never used as the /image default.
+  const imageModels = filterVerifiedImageModels(discoveredImageModels);
+  if (discoveredImageModels.some(row => row.is_selected === 1 && !isVerifiedImageModel(row))) {
+    await env.DB.prepare(
+      "DELETE FROM user_image_model_preferences WHERE user_id=?"
+    ).bind(userId).run().catch(() => undefined);
+  }
+  const selected = selectVerifiedImageModel(discoveredImageModels);
   if (!selected) {
     await tg.sendMessage(chatId, imageModels.length
       ? (fa ? "چند مدل تصویرساز داری اما هنوز مدلی انتخاب نشده است. از بخش مدل‌های تصویرساز یکی را انتخاب کن." :
@@ -2550,11 +2669,13 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
     const modelRowId = Number(data.slice("image:model:".length));
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) return;
     const validModel = await env.DB.prepare(
-      "SELECT m.id FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+      "SELECT m.id, " + IMAGE_VERIFIED_SQL + " FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
       "WHERE m.id=? AND k.user_id=? AND k.status='saved' LIMIT 1"
-    ).bind(modelRowId, user.id).first<{ id: number }>();
-    if (!validModel) {
-      await tg.sendMessage(chatId, fa ? "این مدل تصویرساز معتبر نیست." : "This image model is not valid.");
+    ).bind(modelRowId, user.id).first<{ id: number; image_verified: number }>();
+    if (!validModel || !isVerifiedImageModel(validModel)) {
+      await tg.sendMessage(chatId, fa
+        ? "این مدل تصویرساز تأیید نشده است. فقط مدل‌هایی قابل انتخاب‌اند که تست ساخت تصویرشان با API تو موفق بوده باشد."
+        : "This image model is not verified. Only models whose image-generation test passed with your API can be selected.");
       return;
     }
     const capability = await env.DB.prepare(
