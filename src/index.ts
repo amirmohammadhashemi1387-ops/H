@@ -1470,7 +1470,8 @@ async function handleActiveChatMessage(
   }
 
   let cacheKey: string | null = null;
-  if (!conversation.thinking_level && !requestHistory.some((turn) => turn.attachments?.length)) {
+  const hasAttachments = requestHistory.some((turn) => (turn.attachments?.length ?? 0) > 0);
+  if (!conversation.thinking_level && !hasAttachments) {
     try {
       cacheKey = await createChatCacheKey({
         userId,
@@ -1484,6 +1485,13 @@ async function handleActiveChatMessage(
     } catch (error) {
       console.warn("Could not create chat cache key:", error instanceof Error ? error.message : "unknown error");
     }
+  } else {
+    await logOptimizationMetric(
+      env,
+      userId,
+      conversation.model_id,
+      conversation.thinking_level ? "cache_bypass_thinking" : "cache_bypass_attachment"
+    );
   }
 
   const progress = await tg.sendMessage(
@@ -1880,7 +1888,7 @@ async function logOptimizationMetric(
   env: Env,
   userId: number,
   modelId: string,
-  eventType: "cache_hit" | "cache_miss" | "history_compaction",
+  eventType: "cache_hit" | "cache_miss" | "cache_bypass_thinking" | "cache_bypass_attachment" | "history_compaction",
   tokensSaved = 0,
   estimatedCostSaved = 0
 ): Promise<void> {
@@ -2012,11 +2020,13 @@ async function sendAdminOptimization(
   const optimization = await env.DB.prepare(
     "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
     "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
+    "COUNT(CASE WHEN event_type='cache_bypass_thinking' THEN 1 END) AS thinking_bypasses, " +
+    "COUNT(CASE WHEN event_type='cache_bypass_attachment' THEN 1 END) AS attachment_bypasses, " +
     "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
     "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
     "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost FROM optimization_metrics " + where
   ).first<{
-    cache_hits: number; cache_misses: number; compacted_tokens: number;
+    cache_hits: number; cache_misses: number; thinking_bypasses: number; attachment_bypasses: number; compacted_tokens: number;
     cached_tokens: number; estimated_saved_cost: number;
   }>();
   const usage = await env.DB.prepare(
@@ -2064,6 +2074,8 @@ async function sendAdminOptimization(
     [{ text: "Cache Hit", align, valign: "middle" }, { text: n(optimization?.cache_hits), align: "center", valign: "middle" }],
     [{ text: "Cache Miss", align, valign: "middle" }, { text: n(optimization?.cache_misses), align: "center", valign: "middle" }],
     [{ text: fa ? "توکن ذخیره‌شده با Cache" : "Tokens saved by cache", align, valign: "middle" }, { text: n(optimization?.cached_tokens), align: "center", valign: "middle" }],
+    [{ text: fa ? "درخواست‌های مستثنا به‌دلیل Thinking" : "Cache bypassed by Thinking", align, valign: "middle" }, { text: n(optimization?.thinking_bypasses), align: "center", valign: "middle" }],
+    [{ text: fa ? "درخواست‌های مستثنا به‌دلیل پیوست" : "Cache bypassed by attachments", align, valign: "middle" }, { text: n(optimization?.attachment_bypasses), align: "center", valign: "middle" }],
     [{ text: fa ? "توکن فشرده‌شده از تاریخچه" : "History tokens compacted", align, valign: "middle" }, { text: n(optimization?.compacted_tokens), align: "center", valign: "middle" }],
     [{ text: fa ? "صرفه‌جویی تخمینی Cache" : "Estimated cache savings", align, valign: "middle" }, { text: money(optimization?.estimated_saved_cost), align: "center", valign: "middle" }]
   ];
