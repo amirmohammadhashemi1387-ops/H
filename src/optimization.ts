@@ -227,7 +227,7 @@ export async function writeChatResponseCache(
       reply.text.slice(0, 100000),
       reply.inputTokens ?? null,
       reply.outputTokens ?? null,
-      now + 120
+      now + 600
     ).run();
   } catch (error) {
     console.warn("LLM response cache write skipped:", error instanceof Error ? error.message : "unknown error");
