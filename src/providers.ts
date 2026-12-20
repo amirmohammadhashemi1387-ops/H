@@ -228,7 +228,22 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     !outputModalities.includes("embeddings") &&
     !outputModalities.includes("rerank");
 
-  const supportedParameters = getTextArray(item.supported_parameters);
+  // Provider catalogs are not fully consistent: OpenRouter-compatible catalogs
+  // commonly expose supported_parameters, while some return supportedParameters
+  // or nest the same list under capabilities. Normalize these shapes before
+  // the UI and request builder consume the capability metadata.
+  const capabilityMetadata = getObject(item.capabilities);
+  const supportedParameterSource =
+    item.supported_parameters ??
+    item.supportedParameters ??
+    capabilityMetadata?.supported_parameters ??
+    capabilityMetadata?.supportedParameters;
+  const supportedParameters = getTextArray(supportedParameterSource);
+  // LiteLLM exposes the common reasoning capability as reasoning_effort even
+  // when a model catalog names the capability simply "reasoning".
+  if (supportedParameters.includes("reasoning") && !supportedParameters.includes("reasoning_effort")) {
+    supportedParameters.push("reasoning_effort");
+  }
   if (qwenGroq) {
     for (const parameter of ["tools", "tool_choice", "response_format", "reasoning_effort", "reasoning_format"]) {
       if (!supportedParameters.includes(parameter)) supportedParameters.push(parameter);
