@@ -3,7 +3,9 @@ export interface Env {
   SELF: Fetcher;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
-  ENCRYPTION_MASTER_KEY: string;\n  LITELLM_BASE_URL?: string;\n  LITELLM_MASTER_KEY?: string;
+  ENCRYPTION_MASTER_KEY: string;
+  LITELLM_BASE_URL?: string;
+  LITELLM_MASTER_KEY?: string;
   ADMIN_TELEGRAM_IDS?: string;
   APP_NAME?: string;
   DEFAULT_LANGUAGE?: string;
