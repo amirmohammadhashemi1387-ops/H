@@ -1,4 +1,7 @@
 import { validateBaseUrl } from "./security";
+import { isImageGenerationModelName } from "./image-models";
+
+export { isImageGenerationModelName } from "./image-models";
 
 export type ModelCapabilityConfidence = "provider" | "inferred" | "unknown";
 
@@ -97,7 +100,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
   const isModeration = /moderation|guard|safety-classifier|content-safety/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
   const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
-  const isImageOutput = /dall-e|imagen|gpt-image|image-generation|image-gen|image-edit|inpaint|outpaint|stable-diffusion|flux\b/.test(name);
+  const isImageOutput = isImageGenerationModelName(modelId, displayName);
   const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
   const isAudioInput = isTranscription || /audio-input|audio-understanding|gpt-4o-audio|gpt-audio/.test(name);
   const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
@@ -126,7 +129,11 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
     inputModalities = ["text"];
     outputModalities = ["audio"];
   } else if (isImageOutput) {
-    inputModalities = ["text"];
+    // Multimodal image models (Gemini/Nano Banana, Qwen-Image, editors) also
+    // accept image input for editing; pure generators take text only.
+    inputModalities = /gemini|nano-banana|qwen-image|image-edit|inpaint|outpaint/.test(name)
+      ? ["text", "image"]
+      : ["text"];
     outputModalities = ["image"];
   } else if (isVideoOutput) {
     inputModalities = ["text"];
@@ -166,7 +173,7 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
     );
   }
 
-  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image|indictrans|nllb|m2m100|seamless|bge|\be5[-/]|\bgte[-/]|distilbert|classifier|sentiment|toxicity|ocr|starcoder|codestral/.test(name);
+  const knownFamily = /gpt|grok|o[134]|claude|gemini|deepseek|llama|qwen|mistral|mixtral|gemma|command|phi|whisper|dall-e|imagen|flux|veo|sora|kling|embed|rerank|playai|orpheus|audio|speech|transcri|asr|video|image|nano-banana|seedream|hidream|recraft|ideogram|midjourney|sdxl|stable-diffusion|indictrans|nllb|m2m100|seamless|bge|\be5[-/]|\bgte[-/]|distilbert|classifier|sentiment|toxicity|ocr|starcoder|codestral/.test(name);
   const specializedOnly = isEmbedding || isRerank || isTranslation || isClassification ||
     isModeration || isTranscription || isSpeechOutput || isImageOutput || isVideoOutput;
   const unknownSpecialTask = !knownFamily;
@@ -204,12 +211,28 @@ function inferCapabilities(provider: string, modelId: string, displayName: strin
 function normalizeCapabilities(item: Record<string, unknown>, provider: string, id: string, displayName: string): ModelCapabilities {
   const architecture = getObject(item.architecture);
   const topProvider = getObject(item.top_provider);
+  // Some catalogs report modalities as an architecture string like
+  // "text+image->text+image" (OpenRouter) or a task/modality label.
+  const modalityText = [architecture?.modality, item.modality, item.task]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ").toLowerCase();
+  const arrowParts = modalityText.split("->");
+  const metadataInput = arrowParts.length === 2
+    ? getStringArray(arrowParts[0]!.split("+").map((part) => part.trim()))
+    : undefined;
+  const metadataOutput = arrowParts.length === 2
+    ? getStringArray(arrowParts[1]!.split("+").map((part) => part.trim()))
+    : /image generation|text-to-image|text to image/.test(modalityText)
+      ? ["image"]
+      : undefined;
   const input = getStringArray(item.input_modalities) ??
     getStringArray(item.inputModalities) ??
-    getStringArray(architecture?.input_modalities);
+    getStringArray(architecture?.input_modalities) ??
+    metadataInput;
   const output = getStringArray(item.output_modalities) ??
     getStringArray(item.outputModalities) ??
-    getStringArray(architecture?.output_modalities);
+    getStringArray(architecture?.output_modalities) ??
+    metadataOutput;
   const qwenGroq = provider === "groq" && /qwen3\.8-27b/i.test(id + " " + displayName);
   const inferred = inferCapabilities(provider, id, displayName);
   const methods = Array.isArray(item.supportedGenerationMethods)

@@ -5,7 +5,8 @@ import {
   getTelegramEditState, seedTelegramEditState, isExpiredCallbackQueryError
 } from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
-import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, generateCloudflareImage, type ModelCapabilities } from "./providers";
+import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
+import { generateImage, ImageGenerationError } from "./image-generation";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
@@ -1721,15 +1722,15 @@ async function sendImageModelCatalog(
 ): Promise<void> {
   const fa = language === "fa";
   const result = await env.DB.prepare(
-    "SELECT m.id, m.model_id, m.display_name, m.status, c.capabilities_json, " +
+    "SELECT m.id, m.model_id, m.display_name, m.status, k.provider_name, c.capabilities_json, " +
     "CASE WHEN pref.model_id=m.id THEN 1 ELSE 0 END AS is_selected " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "LEFT JOIN user_image_model_preferences pref ON pref.user_id=k.user_id " +
-    "WHERE k.user_id=? AND k.status='saved' AND k.provider_name='cloudflare' " +
+    "WHERE k.user_id=? AND k.status='saved' " +
     "ORDER BY k.created_at DESC, m.model_id"
   ).bind(userId).all<{
-    id: number; model_id: string; display_name: string | null; status: string;
+    id: number; model_id: string; display_name: string | null; status: string; provider_name: string;
     capabilities_json: string | null; is_selected: number;
   }>();
   const imageModels = result.results.filter(row =>
@@ -1749,7 +1750,7 @@ async function sendImageModelCatalog(
       cells: [
         [{ text: fa ? "مدل" : "Model", is_header: true }, { text: fa ? "وضعیت" : "Status", is_header: true }],
         ...imageModels.map(row => [
-          { text: (row.display_name || row.model_id) + "\n" + row.model_id },
+          { text: (row.display_name || row.model_id) + "\n" + row.model_id + "\n" + (PROVIDERS[row.provider_name]?.label ?? (row.provider_name === "cloudflare" ? "Cloudflare Workers AI" : row.provider_name)) },
           { text: row.is_selected ? (fa ? "✅ انتخاب‌شده" : "✅ Selected") :
             row.status === "not_chat" ? (fa ? "تصویرساز" : "Image model") : row.status }
         ])
@@ -1764,8 +1765,8 @@ async function sendImageModelCatalog(
       : "After selecting a model, send: /image a beautiful landscape" });
   } else {
     blocks.push({ type: "paragraph", text: fa
-      ? "مدل تصویرسازی پیدا نشد. از بخش «APIهای من» اتصال Cloudflare Workers AI را دوباره آزمایش کن."
-      : "No image model found. Re-test Cloudflare Workers AI from My APIs." });
+      ? "مدل تصویرسازی پیدا نشد. یک ارائه‌دهنده با مدل تصویرساز وصل کن (مثل Cloudflare Workers AI، Gemini/Imagen، OpenAI یا OpenRouter) و از بخش «APIهای من» دوباره آزمایشش کن."
+      : "No image model found. Connect a provider with an image model (e.g. Cloudflare Workers AI, Gemini/Imagen, OpenAI, or OpenRouter) and re-test it from My APIs." });
   }
   keyboard.push([
     { text: fa ? "💬 مدل‌های چت" : "💬 Chat models", callback_data: "models:list" },
@@ -1788,14 +1789,14 @@ async function handleImageGenerationCommand(
     return;
   }
   const result = await env.DB.prepare(
-    "SELECT k.base_url, k.api_key_ciphertext, k.api_key_iv, m.id AS model_row_id, m.model_id, c.capabilities_json, " +
+    "SELECT k.provider_name, k.base_url, k.api_key_ciphertext, k.api_key_iv, m.id AS model_row_id, m.model_id, c.capabilities_json, " +
     "CASE WHEN pref.model_id=m.id THEN 1 ELSE 0 END AS is_selected " +
     "FROM user_api_keys k INNER JOIN models m ON m.provider_key_id=k.id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "LEFT JOIN user_image_model_preferences pref ON pref.user_id=k.user_id " +
-    "WHERE k.user_id=? AND k.provider_name='cloudflare' AND k.status='saved' ORDER BY k.created_at DESC"
+    "WHERE k.user_id=? AND k.status='saved' ORDER BY k.created_at DESC"
   ).bind(userId).all<{
-    base_url: string; api_key_ciphertext: string; api_key_iv: string; model_row_id: number;
+    provider_name: string; base_url: string; api_key_ciphertext: string; api_key_iv: string; model_row_id: number;
     model_id: string; capabilities_json: string | null; is_selected: number;
   }>();
   const imageModels = result.results.filter(row =>
@@ -1807,22 +1808,36 @@ async function handleImageGenerationCommand(
     await tg.sendMessage(chatId, imageModels.length
       ? (fa ? "چند مدل تصویرساز داری اما هنوز مدلی انتخاب نشده است. از بخش مدل‌های تصویرساز یکی را انتخاب کن." :
         "You have multiple image models but none is selected. Choose one from Image generation models.")
-      : (fa ? "مدل تصویرسازی پیدا نشد. ابتدا اتصال Cloudflare Workers AI را بررسی کن." :
-        "No image model found. Connect and verify Cloudflare Workers AI first."),
+      : (fa ? "مدل تصویرسازی پیدا نشد. ابتدا یک ارائه‌دهنده با مدل تصویرساز (مثل Cloudflare، Gemini/Imagen، OpenAI یا OpenRouter) وصل و بررسی کن." :
+        "No image model found. Connect and verify a provider with an image model (e.g. Cloudflare, Gemini/Imagen, OpenAI, or OpenRouter) first."),
       { inline_keyboard: [[{ text: fa ? "🖼️ انتخاب مدل تصویرساز" : "🖼️ Choose image model", callback_data: "models:images" }]] });
     return;
   }
   const progress = await tg.sendMessage(chatId, fa ? "🎨 در حال ساخت تصویر..." : "🎨 Generating your image...");
   try {
     const apiKey = await decryptSecret(selected.api_key_ciphertext, selected.api_key_iv, env.ENCRYPTION_MASTER_KEY);
-    const generated = await generateCloudflareImage(selected.base_url, apiKey, selected.model_id, prompt.trim());
+    const generated = await generateImage({
+      provider: selected.provider_name,
+      baseUrl: selected.base_url,
+      apiKey,
+      modelId: selected.model_id,
+      prompt: prompt.trim()
+    });
     if (!generated.bytes.length || generated.bytes.byteLength > 9 * 1024 * 1024) {
       throw new Error(fa ? "حجم تصویر خروجی برای ارسال در تلگرام مناسب نیست." : "The generated image is too large to send through Telegram.");
     }
     await tg.sendPhoto(chatId, generated.bytes, generated.contentType, prompt.trim());
     await tg.deleteMessage(chatId, progress.message_id).catch(() => undefined);
   } catch (error) {
-    const detail = error instanceof Error ? error.message.slice(0, 300) : "Unknown image generation error.";
+    const detail = error instanceof ImageGenerationError && error.code === "billing"
+      ? (fa
+        ? "این مدل تصویرساز به کلید پولی یا billing فعال نیاز دارد؛ سطح رایگان این ارائه‌دهنده ساخت تصویر را پوشش نمی‌دهد."
+        : "This image model needs a paid or billing-enabled key; the provider free tier does not cover image generation.")
+      : error instanceof ImageGenerationError && error.code === "unsupported"
+        ? (fa
+          ? "برای این ارائه‌دهنده/مدل مسیر ساخت تصویر پشتیبانی نمی‌شود. یک مدل تصویرساز از Cloudflare، Gemini/Imagen، OpenAI، OpenRouter یا ارائه‌دهنده سازگار با OpenAI انتخاب کن."
+          : "No supported image route for this provider/model. Choose an image model from Cloudflare, Gemini/Imagen, OpenAI, OpenRouter, or an OpenAI-compatible provider.")
+        : error instanceof Error ? error.message.slice(0, 300) : "Unknown image generation error.";
     await tg.editMessageText(chatId, progress.message_id,
       (fa ? "❌ ساخت تصویر ناموفق بود: " : "❌ Image generation failed: ") + detail);
   }
@@ -2523,7 +2538,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) return;
     const validModel = await env.DB.prepare(
       "SELECT m.id FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
-      "WHERE m.id=? AND k.user_id=? AND k.provider_name='cloudflare' AND k.status='saved' LIMIT 1"
+      "WHERE m.id=? AND k.user_id=? AND k.status='saved' LIMIT 1"
     ).bind(modelRowId, user.id).first<{ id: number }>();
     if (!validModel) {
       await tg.sendMessage(chatId, fa ? "این مدل تصویرساز معتبر نیست." : "This image model is not valid.");
