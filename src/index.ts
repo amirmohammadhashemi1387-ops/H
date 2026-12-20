@@ -2316,7 +2316,7 @@ export default {
         const callbackChatId = update.callback_query.message?.chat.id;
         if (callbackChatId !== undefined) {
           try {
-            await telegram.sendMessage(
+            await new TelegramApi(env.TELEGRAM_BOT_TOKEN).sendMessage(
               callbackChatId,
               "این دکمه به‌درستی اجرا نشد. لطفاً دوباره امتحان کن."
             );
