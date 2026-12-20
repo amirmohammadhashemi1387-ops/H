@@ -1856,6 +1856,21 @@ async function replyHome(
 
 let optimizationMetricsSchemaReady: Promise<void> | null = null;
 
+async function ensureOptimizationMetricsSchema(env: Env): Promise<void> {
+  if (!optimizationMetricsSchemaReady) {
+    optimizationMetricsSchemaReady = env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS optimization_metrics (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, model_id TEXT NOT NULL, " +
+      "event_type TEXT NOT NULL, tokens_saved INTEGER NOT NULL DEFAULT 0, " +
+      "estimated_cost_saved REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
+    ).run().then(() => undefined).catch((error) => {
+      optimizationMetricsSchemaReady = null;
+      throw error;
+    });
+  }
+  await optimizationMetricsSchemaReady;
+}
+
 async function logOptimizationMetric(
   env: Env,
   userId: number,
@@ -1865,18 +1880,7 @@ async function logOptimizationMetric(
   estimatedCostSaved = 0
 ): Promise<void> {
   try {
-    if (!optimizationMetricsSchemaReady) {
-      optimizationMetricsSchemaReady = env.DB.prepare(
-        "CREATE TABLE IF NOT EXISTS optimization_metrics (" +
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, model_id TEXT NOT NULL, " +
-        "event_type TEXT NOT NULL, tokens_saved INTEGER NOT NULL DEFAULT 0, " +
-        "estimated_cost_saved REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
-      ).run().then(() => undefined).catch((error) => {
-        optimizationMetricsSchemaReady = null;
-        throw error;
-      });
-    }
-    await optimizationMetricsSchemaReady;
+    await ensureOptimizationMetricsSchema(env);
     await env.DB.prepare(
       "INSERT INTO optimization_metrics (user_id, model_id, event_type, tokens_saved, estimated_cost_saved) VALUES (?, ?, ?, ?, ?)"
     ).bind(userId, modelId, eventType, Math.max(0, Math.floor(tokensSaved)), Math.max(0, estimatedCostSaved)).run();
@@ -1896,6 +1900,7 @@ async function sendAdminUsage(
   period: UsagePeriod
 ): Promise<void> {
   const fa = language === "fa";
+  await ensureOptimizationMetricsSchema(env);
   const filters: Record<UsagePeriod, string> = {
     today: "WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z','now')",
     week: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
