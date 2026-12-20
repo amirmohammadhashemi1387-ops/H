@@ -1762,6 +1762,95 @@ async function replyHome(
   }
 }
 
+type UsagePeriod = "today" | "week" | "month" | "all";
+
+async function sendAdminUsage(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  messageId: number,
+  language: Language,
+  period: UsagePeriod
+): Promise<void> {
+  const fa = language === "fa";
+  const filters: Record<UsagePeriod, string> = {
+    today: "WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z','now')",
+    week: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
+    month: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')",
+    all: ""
+  };
+  const where = filters[period];
+  const summary = await env.DB.prepare(
+    "SELECT COUNT(*) AS requests, " +
+    "COALESCE(SUM(input_tokens),0) AS input_tokens, " +
+    "COALESCE(SUM(output_tokens),0) AS output_tokens, " +
+    "COALESCE(SUM(CASE WHEN request_status='success' THEN 1 ELSE 0 END),0) AS successes, " +
+    "COALESCE(SUM(CASE WHEN request_status='failed' THEN 1 ELSE 0 END),0) AS failures, " +
+    "COALESCE(SUM(used_fallback),0) AS fallbacks, " +
+    "AVG(latency_ms) AS avg_latency, " +
+    "SUM(estimated_cost) AS known_cost, " +
+    "SUM(CASE WHEN estimated_cost IS NOT NULL THEN 1 ELSE 0 END) AS priced_requests " +
+    "FROM usage_logs " + where
+  ).first<{
+    requests: number; input_tokens: number; output_tokens: number;
+    successes: number; failures: number; fallbacks: number;
+    avg_latency: number | null; known_cost: number | null; priced_requests: number;
+  }>();
+  const models = await env.DB.prepare(
+    "SELECT model_id, COUNT(*) AS requests, " +
+    "COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
+    "COALESCE(SUM(used_fallback),0) AS fallbacks " +
+    "FROM usage_logs " + where +
+    " GROUP BY model_id ORDER BY requests DESC LIMIT 5"
+  ).all<{ model_id: string | null; requests: number; tokens: number; fallbacks: number }>();
+  const n = (value: number | null | undefined) => (value ?? 0).toLocaleString(fa ? "fa-IR" : "en-US");
+  const periodLabel: Record<UsagePeriod, string> = {
+    today: fa ? "امروز" : "Today",
+    week: fa ? "۷ روز اخیر" : "Last 7 days",
+    month: fa ? "۳۰ روز اخیر" : "Last 30 days",
+    all: fa ? "کل زمان" : "All time"
+  };
+  const lines = [
+    fa ? "📊 گزارش مصرف API — " + periodLabel[period] : "📊 API Usage — " + periodLabel[period],
+    "",
+    (fa ? "درخواست‌ها: " : "Requests: ") + n(summary?.requests),
+    (fa ? "موفق: " : "Successful: ") + n(summary?.successes) + " | " +
+      (fa ? "ناموفق: " : "Failed: ") + n(summary?.failures),
+    (fa ? "توکن ورودی: " : "Input tokens: ") + n(summary?.input_tokens),
+    (fa ? "توکن خروجی: " : "Output tokens: ") + n(summary?.output_tokens),
+    (fa ? "مجموع توکن: " : "Total tokens: ") + n((summary?.input_tokens ?? 0) + (summary?.output_tokens ?? 0)),
+    (fa ? "میانگین زمان پاسخ: " : "Average latency: ") +
+      (summary?.avg_latency == null ? (fa ? "نامشخص" : "N/A") : n(Math.round(summary.avg_latency)) + " ms"),
+    (fa ? "تعداد Fallback: " : "Fallback count: ") + n(summary?.fallbacks),
+    (fa ? "هزینه تخمینیِ قابل محاسبه: " : "Known estimated cost: ") +
+      (summary?.known_cost == null ? (fa ? "نامشخص" : "N/A") : "$" + summary.known_cost.toFixed(6)),
+    (fa ? "درخواست‌های دارای قیمت معتبر: " : "Requests with known pricing: ") + n(summary?.priced_requests),
+    "",
+    fa ? "بیشترین استفاده از مدل‌ها:" : "Top models:"
+  ];
+  if (models.results.length) {
+    for (const row of models.results) {
+      lines.push("• " + (row.model_id || (fa ? "نامشخص" : "Unknown")) +
+        " — " + n(row.requests) + (fa ? " درخواست، " : " requests, ") +
+        n(row.tokens) + (fa ? " توکن" : " tokens"));
+    }
+  } else {
+    lines.push(fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.");
+  }
+  const keyboard = [
+    [
+      { text: fa ? "امروز" : "Today", callback_data: "admin:usage:today" },
+      { text: fa ? "۷ روز" : "7 days", callback_data: "admin:usage:week" }
+    ],
+    [
+      { text: fa ? "۳۰ روز" : "30 days", callback_data: "admin:usage:month" },
+      { text: fa ? "همه" : "All", callback_data: "admin:usage:all" }
+    ],
+    [{ text: fa ? "↩️ پنل مدیریت" : "↩️ Admin panel", callback_data: "admin:panel" }]
+  ];
+  await tg.editMessageText(chatId, messageId, lines.join("\n"), { inline_keyboard: keyboard });
+}
+
 async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext, origin: string): Promise<void> {
   const callback = update.callback_query;
   if (!callback) return;
@@ -1912,10 +2001,18 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
   } else if (data === "admin:panel") {
     if (!isAdmin(env, callback.from.id)) return;
     await tg.editMessageText(chatId, messageId, fa
-      ? "پنل مدیریت فعال است. ابزارهای آمار و مدیریت کاربران در مرحله بعد اضافه می‌شوند."
-      : "Admin access confirmed. User and usage management tools will be added in a later phase.", {
-        inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+      ? "⚙️ پنل مدیریت\n\nاز این بخش می‌توانی گزارش مصرف API را مشاهده کنی."
+      : "⚙️ Admin panel\n\nView API usage reports from here.", {
+        inline_keyboard: [
+          [{ text: fa ? "📊 آمار مصرف API" : "📊 API usage analytics", callback_data: "admin:usage:today" }],
+          [{ text: tr(lang, "back"), callback_data: "home" }]
+        ]
       });
+  } else if (data.startsWith("admin:usage:")) {
+    if (!isAdmin(env, callback.from.id)) return;
+    const period = data.slice("admin:usage:".length) as UsagePeriod;
+    if (!["today", "week", "month", "all"].includes(period)) return;
+    await sendAdminUsage(env, tg, chatId, messageId, lang, period);
   } else if (data.startsWith("image:model:") && user) {
     const modelRowId = Number(data.slice("image:model:".length));
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) return;
