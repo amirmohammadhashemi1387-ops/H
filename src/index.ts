@@ -988,6 +988,9 @@ interface ChatModelRecord {
 interface RankedChatModel extends ChatModelRecord {
   api_key_ciphertext: string;
   api_key_iv: string;
+  litellm_key_ciphertext: string | null;
+  litellm_key_iv: string | null;
+  litellm_model_alias: string | null;
   avg_latency_ms: number | null;
   usage_reliability: number | null;
   test_latency_ms: number | null;
