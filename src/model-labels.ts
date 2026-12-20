@@ -9,6 +9,8 @@ export interface StoredModelRow {
   key_status?: string;
   capabilities_json: string | null;
   confidence: string | null;
+  /** 1 when the latest image-generation probe for this model passed. */
+  image_verified?: number | null;
 }
 
 export function readCapabilities(json: string | null): ModelCapabilities {
