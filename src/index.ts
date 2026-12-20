@@ -1456,6 +1456,9 @@ async function handleActiveChatMessage(
       : "This message or image exceeds the selected model's input budget. Send a smaller image or shorten the message.");
     return true;
   }
+  if (optimized.estimatedTokensSaved > 0) {
+    await logOptimizationMetric(env, userId, conversation.model_id, "history_compaction", optimized.estimatedTokensSaved);
+  }
   if (optimized.droppedTurns > 0) {
     console.log("Prompt context optimized:", {
       model: conversation.model_id,
@@ -1496,6 +1499,17 @@ async function handleActiveChatMessage(
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
     const cacheHit = !!cached;
+    await logOptimizationMetric(
+      env,
+      userId,
+      conversation.model_id,
+      cacheHit ? "cache_hit" : "cache_miss",
+      cacheHit ? ((cached?.input_tokens ?? 0) + (cached?.output_tokens ?? 0)) : 0,
+      cacheHit
+        ? estimateModelCost(conversation.capabilities_json, conversation.provider_name,
+            cached?.input_tokens ?? undefined, cached?.output_tokens ?? undefined)?.cost ?? 0
+        : 0
+    );
     let usedProviderName = conversation.provider_name;
     let usedModelId = conversation.model_id;
     let usedProviderKeyId = conversation.provider_key_id;
@@ -1840,6 +1854,41 @@ async function replyHome(
   }
 }
 
+let optimizationMetricsSchemaReady: Promise<void> | null = null;
+
+async function ensureOptimizationMetricsSchema(env: Env): Promise<void> {
+  if (!optimizationMetricsSchemaReady) {
+    optimizationMetricsSchemaReady = env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS optimization_metrics (" +
+      "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, model_id TEXT NOT NULL, " +
+      "event_type TEXT NOT NULL, tokens_saved INTEGER NOT NULL DEFAULT 0, " +
+      "estimated_cost_saved REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))"
+    ).run().then(() => undefined).catch((error) => {
+      optimizationMetricsSchemaReady = null;
+      throw error;
+    });
+  }
+  await optimizationMetricsSchemaReady;
+}
+
+async function logOptimizationMetric(
+  env: Env,
+  userId: number,
+  modelId: string,
+  eventType: "cache_hit" | "cache_miss" | "history_compaction",
+  tokensSaved = 0,
+  estimatedCostSaved = 0
+): Promise<void> {
+  try {
+    await ensureOptimizationMetricsSchema(env);
+    await env.DB.prepare(
+      "INSERT INTO optimization_metrics (user_id, model_id, event_type, tokens_saved, estimated_cost_saved) VALUES (?, ?, ?, ?, ?)"
+    ).bind(userId, modelId, eventType, Math.max(0, Math.floor(tokensSaved)), Math.max(0, estimatedCostSaved)).run();
+  } catch (error) {
+    console.warn("Optimization metric write skipped:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
 type UsagePeriod = "today" | "week" | "month" | "all";
 
 async function sendAdminUsage(
@@ -1851,6 +1900,7 @@ async function sendAdminUsage(
   period: UsagePeriod
 ): Promise<void> {
   const fa = language === "fa";
+  await ensureOptimizationMetricsSchema(env);
   const filters: Record<UsagePeriod, string> = {
     today: "WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z','now')",
     week: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
@@ -1874,6 +1924,22 @@ async function sendAdminUsage(
     successes: number; failures: number; fallbacks: number;
     avg_latency: number | null; known_cost: number | null; priced_requests: number;
   }>();
+  const optimization = await env.DB.prepare(
+    "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
+    "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
+    "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
+    "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
+    "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost " +
+    "FROM optimization_metrics " + where
+  ).first<{
+    cache_hits: number; cache_misses: number; compacted_tokens: number;
+    cached_tokens: number; estimated_saved_cost: number;
+  }>();
+  const optimizationModels = await env.DB.prepare(
+    "SELECT model_id, COUNT(*) AS cache_hits, COALESCE(SUM(tokens_saved),0) AS tokens_saved " +
+    "FROM optimization_metrics " + (where ? where + " AND" : "WHERE") +
+    " event_type='cache_hit' GROUP BY model_id ORDER BY cache_hits DESC LIMIT 5"
+  ).all<{ model_id: string; cache_hits: number; tokens_saved: number }>();
   const models = await env.DB.prepare(
     "SELECT model_id, COUNT(*) AS requests, " +
     "COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
@@ -1904,8 +1970,23 @@ async function sendAdminUsage(
       (summary?.known_cost == null ? (fa ? "نامشخص" : "N/A") : "$" + summary.known_cost.toFixed(6)),
     (fa ? "درخواست‌های دارای قیمت معتبر: " : "Requests with known pricing: ") + n(summary?.priced_requests),
     "",
-    fa ? "بیشترین استفاده از مدل‌ها:" : "Top models:"
+    fa ? "📉 پایش کاهش هزینه:" : "📉 Cost optimization monitor:",
+    (fa ? "Cache Hit / Miss: " : "Cache Hit / Miss: ") + n(optimization?.cache_hits) + " / " + n(optimization?.cache_misses),
+    (fa ? "توکن‌های ذخیره‌شده با Cache: " : "Tokens saved by cache: ") + n(optimization?.cached_tokens),
+    (fa ? "توکن‌های حذف‌شده از تاریخچه: " : "Estimated tokens removed from history: ") + n(optimization?.compacted_tokens),
+    (fa ? "صرفه‌جویی تخمینی Cache: " : "Estimated cache savings: ") + "$" + (optimization?.estimated_saved_cost ?? 0).toFixed(6),
+    "",
+    fa ? "مدل‌های دارای Cache Hit:" : "Models with cache hits:"
   ];
+  if (optimizationModels.results.length) {
+    for (const row of optimizationModels.results) {
+      lines.push("• " + row.model_id + " — " + n(row.cache_hits) +
+        (fa ? " پاسخ کش‌شده، " : " cached replies, ") + n(row.tokens_saved) + (fa ? " توکن" : " tokens"));
+    }
+  } else {
+    lines.push(fa ? "هنوز Cache Hit ثبت نشده است." : "No cache hits recorded yet.");
+  }
+  lines.push("", fa ? "بیشترین استفاده از مدل‌ها:" : "Top models:");
   if (models.results.length) {
     for (const row of models.results) {
       lines.push("• " + (row.model_id || (fa ? "نامشخص" : "Unknown")) +
