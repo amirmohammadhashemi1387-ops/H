@@ -1,11 +1,17 @@
 import { detectLanguage, languageKeyboard, languageName, tr, type Language } from "./i18n";
 import type { Env, TelegramMessage, TelegramUpdate, TelegramUser } from "./types";
-import { TelegramApi, mainKeyboard, providerKeyboard } from "./telegram";
+import {
+  TelegramApi, mainKeyboard, providerKeyboard,
+  getTelegramEditState, seedTelegramEditState, isExpiredCallbackQueryError
+} from "./telegram";
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, generateCloudflareImage, type ModelCapabilities } from "./providers";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, writeChatResponseCache } from "./optimization";
-import { provisionLiteLLMModels } from "./litellm";
+import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
+
+const MAX_NEW_LITELLM_MODELS_PER_VERIFY = 8;
+const LIVE_REPORT_MIN_EDIT_INTERVAL_MS = 1500;
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -525,10 +531,18 @@ async function updateLiveReport(
   modelCount?: number
 ): Promise<void> {
   try {
+    const terminal = (provider !== "running" && provider !== "waiting") &&
+      (models !== "running" && models !== "waiting");
     await tg.editRichMessage(
       chatId,
       messageId,
-      buildLiveReport(language, save, provider, models, detail, modelCount)
+      buildLiveReport(language, save, provider, models, detail, modelCount),
+      undefined,
+      {
+        minIntervalMs: terminal ? 0 : LIVE_REPORT_MIN_EDIT_INTERVAL_MS,
+        waitForCooldown: terminal,
+        retryOnceAfterRateLimit: terminal
+      }
     );
   } catch (error) {
     console.error("Live report update failed:", error instanceof Error ? error.message : "unknown error");
@@ -674,6 +688,7 @@ interface ModelTestContinuationPayload {
   keyId: string;
   language: Language;
   progressMessageId: number;
+  reportState?: { fingerprint: string; at: number };
 }
 
 async function scheduleModelTestContinuation(
@@ -730,7 +745,8 @@ async function finalizeModelCatalog(
       chatId,
       progressMessageId,
       buildModelCatalogMessage(firstPageRows, language, true, modelRows.results.length, 0, testSummary),
-      getModelKeyboard(firstPageRows, fa, 0, modelRows.results.length, keyId)
+      getModelKeyboard(firstPageRows, fa, 0, modelRows.results.length, keyId),
+      { waitForCooldown: true, retryOnceAfterRateLimit: true }
     );
   } else {
     await updateLiveReport(
@@ -751,6 +767,7 @@ async function runModelTestContinuation(
   origin: string
 ): Promise<void> {
   const fa = payload.language === "fa";
+  seedTelegramEditState(payload.chatId, payload.progressMessageId, payload.reportState);
   try {
     const savedKey = await env.DB.prepare(
       "SELECT provider_name, base_url, api_key_ciphertext, api_key_iv " +
@@ -791,7 +808,10 @@ async function runModelTestContinuation(
     });
 
     if (smokeTest.remaining > 0) {
-      await scheduleModelTestContinuation(origin, env, payload);
+      const nextPayload: ModelTestContinuationPayload = { ...payload };
+      const reportState = getTelegramEditState(payload.chatId, payload.progressMessageId);
+      if (reportState) nextPayload.reportState = reportState;
+      await scheduleModelTestContinuation(origin, env, nextPayload);
       return;
     }
     await finalizeModelCatalog(
@@ -873,7 +893,7 @@ async function verifyKeyAndReport(
     return;
   }
 
-  let centralRouting: { teamId: string; virtualKey: string; aliases: Array<{ modelId: string; alias: string }> } | null = null;
+  let centralRouting: Awaited<ReturnType<typeof provisionLiteLLMModels>> | null = null;
   if (provider !== "cloudflare") {
     if (!env.LITELLM_BASE_URL || !env.LITELLM_MASTER_KEY) {
       await updateLiveReport(
@@ -887,19 +907,75 @@ async function verifyKeyAndReport(
     }
     try {
       const existing = await env.DB.prepare(
-        "SELECT litellm_team_id FROM user_api_keys WHERE id=? AND user_id=?"
-      ).bind(keyId, userId).first<{ litellm_team_id: string | null }>();
+        "SELECT litellm_team_id, litellm_key_ciphertext, litellm_key_iv FROM user_api_keys WHERE id=? AND user_id=?"
+      ).bind(keyId, userId).first<{
+        litellm_team_id: string | null;
+        litellm_key_ciphertext: string | null;
+        litellm_key_iv: string | null;
+      }>();
+      const existingAliasRows = await env.DB.prepare(
+        "SELECT model_id, litellm_model_alias FROM models WHERE provider_key_id=? AND litellm_model_alias IS NOT NULL"
+      ).bind(keyId).all<{ model_id: string; litellm_model_alias: string }>();
+      let existingVirtualKey: string | undefined;
+      if (existing?.litellm_key_ciphertext && existing.litellm_key_iv) {
+        try {
+          existingVirtualKey = await decryptSecret(
+            existing.litellm_key_ciphertext,
+            existing.litellm_key_iv,
+            env.ENCRYPTION_MASTER_KEY
+          );
+        } catch (error) {
+          console.warn("Stored LiteLLM virtual key could not be decrypted; a replacement key will be requested.",
+            error instanceof Error ? error.message : "unknown error");
+        }
+      }
       centralRouting = await provisionLiteLLMModels(
         env, keyId, provider, baseUrl, apiKey,
-        check.models.filter((model) => model.capabilities.canChat).map((model) => ({ id: model.id, displayName: model.displayName })),
-        existing?.litellm_team_id ?? undefined
+        check.models.filter((model) => model.capabilities.canChat).map((model) => ({ id: model.id })),
+        {
+          teamId: existing?.litellm_team_id ?? undefined,
+          virtualKey: existingVirtualKey,
+          existingAliases: existingAliasRows.results.map((row) => ({
+            modelId: row.model_id,
+            alias: row.litellm_model_alias
+          })),
+          maxNewModels: MAX_NEW_LITELLM_MODELS_PER_VERIFY,
+          verifyExisting: true
+        }
       );
-      const encryptedProxyKey = await encryptSecret(centralRouting.virtualKey, env.ENCRYPTION_MASTER_KEY);
-      await env.DB.prepare(
-        "UPDATE user_api_keys SET litellm_team_id=?, litellm_key_ciphertext=?, litellm_key_iv=? WHERE id=? AND user_id=?"
-      ).bind(centralRouting.teamId, encryptedProxyKey.ciphertext, encryptedProxyKey.iv, keyId, userId).run();
+      if (centralRouting.keyChanged || !existing?.litellm_key_ciphertext || !existing.litellm_key_iv) {
+        const encryptedProxyKey = await encryptSecret(centralRouting.virtualKey, env.ENCRYPTION_MASTER_KEY);
+        await env.DB.prepare(
+          "UPDATE user_api_keys SET litellm_team_id=?, litellm_key_ciphertext=?, litellm_key_iv=? WHERE id=? AND user_id=?"
+        ).bind(centralRouting.teamId, encryptedProxyKey.ciphertext, encryptedProxyKey.iv, keyId, userId).run();
+      } else if (centralRouting.teamId !== existing.litellm_team_id) {
+        await env.DB.prepare(
+          "UPDATE user_api_keys SET litellm_team_id=? WHERE id=? AND user_id=?"
+        ).bind(centralRouting.teamId, keyId, userId).run();
+      }
     } catch (error) {
       console.error("Central LiteLLM provisioning failed:", error instanceof Error ? error.message : "unknown error");
+      if (error instanceof LiteLLMProvisionError) {
+        try {
+          if (error.partial.teamId) {
+            await env.DB.prepare("UPDATE user_api_keys SET litellm_team_id=? WHERE id=? AND user_id=?")
+              .bind(error.partial.teamId, keyId, userId).run();
+          }
+          if (error.partial.registeredAliases.length) {
+            await env.DB.batch(error.partial.registeredAliases.map((item) => {
+              const discovered = check.models.find((model) => model.id === item.modelId);
+              return env.DB.prepare(
+                "INSERT INTO models (provider_key_id, model_id, display_name, status, last_discovered_at, litellm_model_alias) " +
+                "VALUES (?, ?, ?, 'untested', strftime('%Y-%m-%dT%H:%M:%fZ','now'), ?) " +
+                "ON CONFLICT(provider_key_id, model_id) DO UPDATE SET litellm_model_alias=excluded.litellm_model_alias"
+              ).bind(keyId, item.modelId, discovered?.displayName ?? item.modelId, item.alias);
+            }));
+          }
+        } catch (persistError) {
+          console.warn("Could not persist partial LiteLLM provisioning state:",
+            persistError instanceof Error ? persistError.message : "unknown error");
+        }
+      }
       await updateLiveReport(tg, chatId, progressMessageId, language, "done", "done", "failed",
         fa ? "ثبت مدل‌ها در LiteLLM مرکزی ناموفق بود؛ برای جلوگیری از ارسال مستقیم کلید، این اتصال فعال نشد." :
         "Central LiteLLM provisioning failed; this connection was not enabled to avoid bypassing the proxy.");
@@ -930,8 +1006,8 @@ async function verifyKeyAndReport(
         ).bind(keyId, model.id, model.displayName)
       );
       await env.DB.batch(statements);
-      if (centralRouting?.aliases.length) {
-        await env.DB.batch(centralRouting.aliases.map((item) => env.DB.prepare(
+      if (centralRouting?.registeredAliases.length) {
+        await env.DB.batch(centralRouting.registeredAliases.map((item) => env.DB.prepare(
           "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
         ).bind(item.alias, keyId, item.modelId)));
       }
@@ -961,13 +1037,16 @@ async function verifyKeyAndReport(
       });
       if (capabilityStatements.length) await env.DB.batch(capabilityStatements);
 
-      await scheduleModelTestContinuation(origin, env, {
+      const continuationPayload: ModelTestContinuationPayload = {
         chatId,
         userId,
         keyId,
         language,
         progressMessageId
-      });
+      };
+      const reportState = getTelegramEditState(chatId, progressMessageId);
+      if (reportState) continuationPayload.reportState = reportState;
+      await scheduleModelTestContinuation(origin, env, continuationPayload);
       return;
     } else {
       await env.DB.prepare(
@@ -989,6 +1068,165 @@ async function verifyKeyAndReport(
   }
 }
 
+interface EnsuredLiteLLMRouting {
+  aliases: Map<string, string>;
+  virtualKeys: Map<string, string>;
+  errors: Map<string, string>;
+}
+
+/**
+ * Registers a model on demand when a provider has more chat models than can be
+ * provisioned within one Worker invocation's subrequest budget. Reuses the
+ * stored LiteLLM team, virtual key and existing model aliases without any
+ * management call when they are already present.
+ */
+async function ensureLiteLLMModelsProvisioned(
+  env: Env,
+  userId: number,
+  providerKeyId: string,
+  targetModelIds: string[] = [],
+  maxNewModels = Math.max(1, targetModelIds.length)
+): Promise<EnsuredLiteLLMRouting> {
+  const result: EnsuredLiteLLMRouting = {
+    aliases: new Map(),
+    virtualKeys: new Map(),
+    errors: new Map()
+  };
+  if (!env.LITELLM_BASE_URL || !env.LITELLM_MASTER_KEY) {
+    result.errors.set(providerKeyId, "Central LiteLLM routing is not configured.");
+    return result;
+  }
+  try {
+    const keyRow = await env.DB.prepare(
+      "SELECT id, provider_name, base_url, api_key_ciphertext, api_key_iv, litellm_team_id, " +
+      "litellm_key_ciphertext, litellm_key_iv, status FROM user_api_keys WHERE id=? AND user_id=?"
+    ).bind(providerKeyId, userId).first<{
+      id: string;
+      provider_name: string;
+      base_url: string;
+      api_key_ciphertext: string;
+      api_key_iv: string;
+      litellm_team_id: string | null;
+      litellm_key_ciphertext: string | null;
+      litellm_key_iv: string | null;
+      status: string;
+    }>();
+    if (!keyRow) {
+      result.errors.set(providerKeyId, "API key not found.");
+      return result;
+    }
+    if (keyRow.provider_name === "cloudflare" || keyRow.provider_name === "litellm") return result;
+    if (keyRow.status !== "saved") {
+      result.errors.set(providerKeyId, "API key is not verified.");
+      return result;
+    }
+
+    const rows = await env.DB.prepare(
+      "SELECT m.model_id, m.litellm_model_alias, c.capabilities_json FROM models m " +
+      "LEFT JOIN model_capabilities c ON c.model_id=m.id WHERE m.provider_key_id=?"
+    ).bind(providerKeyId).all<{
+      model_id: string;
+      litellm_model_alias: string | null;
+      capabilities_json: string | null;
+    }>();
+    const chatModelIds = rows.results
+      .filter((row) => readCapabilities(row.capabilities_json).canChat)
+      .map((row) => row.model_id);
+    // Target models go first so they are registered within the bounded batch.
+    const orderedModelIds = [...new Set([...targetModelIds, ...chatModelIds])];
+    const orderedSet = new Set(orderedModelIds);
+    const existingAliasMap = new Map<string, string>();
+    const existingAliases: Array<{ modelId: string; alias: string }> = [];
+    for (const row of rows.results) {
+      if (row.litellm_model_alias && orderedSet.has(row.model_id)) {
+        existingAliasMap.set(row.model_id, row.litellm_model_alias);
+        existingAliases.push({ modelId: row.model_id, alias: row.litellm_model_alias });
+      }
+    }
+
+    const upstreamKey = await decryptSecret(keyRow.api_key_ciphertext, keyRow.api_key_iv, env.ENCRYPTION_MASTER_KEY);
+    let existingVirtualKey: string | undefined;
+    if (keyRow.litellm_key_ciphertext && keyRow.litellm_key_iv) {
+      try {
+        existingVirtualKey = await decryptSecret(
+          keyRow.litellm_key_ciphertext,
+          keyRow.litellm_key_iv,
+          env.ENCRYPTION_MASTER_KEY
+        );
+      } catch (error) {
+        console.warn("Stored LiteLLM virtual key could not be decrypted; a replacement key will be requested.",
+          error instanceof Error ? error.message : "unknown error");
+      }
+    }
+
+    const missingTargets = targetModelIds.filter((id) => !existingAliasMap.has(id));
+    const effectiveMaxNew = missingTargets.length > 0
+      ? Math.min(25, Math.max(maxNewModels, missingTargets.length))
+      : 0;
+    const provisioned = await provisionLiteLLMModels(
+      env,
+      providerKeyId,
+      keyRow.provider_name,
+      keyRow.base_url,
+      upstreamKey,
+      orderedModelIds.map((id) => ({ id })),
+      {
+        teamId: keyRow.litellm_team_id ?? undefined,
+        virtualKey: existingVirtualKey,
+        existingAliases,
+        maxNewModels: effectiveMaxNew,
+        verifyExisting: false
+      }
+    );
+
+    if (provisioned.keyChanged || !keyRow.litellm_key_ciphertext || !keyRow.litellm_key_iv) {
+      const encrypted = await encryptSecret(provisioned.virtualKey, env.ENCRYPTION_MASTER_KEY);
+      await env.DB.prepare(
+        "UPDATE user_api_keys SET litellm_team_id=?, litellm_key_ciphertext=?, litellm_key_iv=? WHERE id=? AND user_id=?"
+      ).bind(provisioned.teamId, encrypted.ciphertext, encrypted.iv, providerKeyId, userId).run();
+    } else if (provisioned.teamId !== keyRow.litellm_team_id) {
+      await env.DB.prepare(
+        "UPDATE user_api_keys SET litellm_team_id=? WHERE id=? AND user_id=?"
+      ).bind(provisioned.teamId, providerKeyId, userId).run();
+    }
+    if (provisioned.registeredAliases.length) {
+      await env.DB.batch(provisioned.registeredAliases.map((item) => env.DB.prepare(
+        "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
+      ).bind(item.alias, providerKeyId, item.modelId)));
+      for (const item of provisioned.registeredAliases) {
+        existingAliasMap.set(item.modelId, item.alias);
+      }
+    }
+    for (const [modelId, alias] of existingAliasMap) {
+      if (orderedSet.has(modelId)) {
+        result.aliases.set(providerKeyId + ":" + modelId, alias);
+      }
+    }
+    result.virtualKeys.set(providerKeyId, provisioned.virtualKey);
+  } catch (error) {
+    if (error instanceof LiteLLMProvisionError) {
+      try {
+        if (error.partial.teamId) {
+          await env.DB.prepare("UPDATE user_api_keys SET litellm_team_id=? WHERE id=? AND user_id=?")
+            .bind(error.partial.teamId, providerKeyId, userId).run();
+        }
+        if (error.partial.registeredAliases.length) {
+          await env.DB.batch(error.partial.registeredAliases.map((item) => env.DB.prepare(
+            "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
+          ).bind(item.alias, providerKeyId, item.modelId)));
+        }
+      } catch (persistError) {
+        console.warn("Could not persist partial LiteLLM provisioning state:",
+          persistError instanceof Error ? persistError.message : "unknown error");
+      }
+    }
+    console.warn("Lazy LiteLLM provisioning failed:",
+      error instanceof Error ? error.message : "unknown error");
+    result.errors.set(providerKeyId, error instanceof Error ? error.message : "LiteLLM provisioning failed.");
+  }
+  return result;
+}
+
 interface ChatModelRecord {
   id: number;
   model_id: string;
@@ -998,6 +1236,9 @@ interface ChatModelRecord {
   base_url: string;
   key_status: string;
   capabilities_json: string | null;
+  litellm_model_alias?: string | null;
+  litellm_key_ciphertext?: string | null;
+  litellm_key_iv?: string | null;
 }
 
 interface RankedChatModel extends ChatModelRecord {
@@ -1202,7 +1443,8 @@ async function startModelChat(
   const fa = language === "fa";
   const model = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
-    "k.base_url, k.status AS key_status, c.capabilities_json " +
+    "k.base_url, k.status AS key_status, k.litellm_key_ciphertext, k.litellm_key_iv, " +
+    "m.litellm_model_alias, c.capabilities_json " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "WHERE m.id=? AND k.user_id=?"
@@ -1233,6 +1475,20 @@ async function startModelChat(
       ? "گفتگو با این ارائه‌دهنده هنوز فعال نشده است."
       : "Chat is not enabled for this provider yet.");
     return;
+  }
+
+  if (model.provider_name !== "cloudflare" &&
+      (!model.litellm_model_alias || !model.litellm_key_ciphertext || !model.litellm_key_iv)) {
+    const routing = await ensureLiteLLMModelsProvisioned(
+      env, userId, model.provider_key_id, [model.model_id], 1
+    );
+    const provisioningError = routing.errors.get(model.provider_key_id);
+    if (provisioningError) {
+      await tg.sendMessage(chatId, fa
+        ? "آماده‌سازی این مدل در LiteLLM مرکزی ناموفق بود: " + provisioningError.slice(0, 250)
+        : "Could not prepare this model in the central LiteLLM proxy: " + provisioningError.slice(0, 250));
+      return;
+    }
   }
 
   await env.DB.prepare(
@@ -1540,18 +1796,47 @@ async function handleActiveChatMessage(
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
-        if (!isCloudflareModel && (!env.LITELLM_BASE_URL || !conversation.litellm_key_ciphertext ||
-            !conversation.litellm_key_iv || !conversation.litellm_model_alias)) {
-          throw new Error("This model has not been provisioned in the central LiteLLM proxy. Reconnect its provider API key and run model discovery again.");
+        if (!isCloudflareModel && !env.LITELLM_BASE_URL) {
+          throw new Error("Central LiteLLM routing is not configured.");
         }
-        const requestKey = isCloudflareModel
-          ? await decryptSecret(conversation.api_key_ciphertext, conversation.api_key_iv, env.ENCRYPTION_MASTER_KEY)
-          : await decryptSecret(conversation.litellm_key_ciphertext!, conversation.litellm_key_iv!, env.ENCRYPTION_MASTER_KEY);
+        let requestKey: string;
+        let requestModelId: string;
+        if (isCloudflareModel) {
+          requestKey = await decryptSecret(conversation.api_key_ciphertext, conversation.api_key_iv, env.ENCRYPTION_MASTER_KEY);
+          requestModelId = conversation.model_id;
+        } else {
+          let modelAlias = conversation.litellm_model_alias;
+          let virtualKey: string | null = null;
+          if (!modelAlias || !conversation.litellm_key_ciphertext || !conversation.litellm_key_iv) {
+            const routing = await ensureLiteLLMModelsProvisioned(
+              env, userId, conversation.provider_key_id, [conversation.model_id], 1
+            );
+            const provisioningError = routing.errors.get(conversation.provider_key_id);
+            if (provisioningError) {
+              throw new Error("This model could not be provisioned in the central LiteLLM proxy: " + provisioningError);
+            }
+            modelAlias = routing.aliases.get(conversation.provider_key_id + ":" + conversation.model_id) ?? modelAlias;
+            virtualKey = routing.virtualKeys.get(conversation.provider_key_id) ?? null;
+          }
+          if (!modelAlias) {
+            throw new Error("This model has not been provisioned in the central LiteLLM proxy. Reconnect its provider API key and run model discovery again.");
+          }
+          if (!virtualKey) {
+            if (!conversation.litellm_key_ciphertext || !conversation.litellm_key_iv) {
+              throw new Error("This model has not been provisioned in the central LiteLLM proxy. Reconnect its provider API key and run model discovery again.");
+            }
+            virtualKey = await decryptSecret(
+              conversation.litellm_key_ciphertext, conversation.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
+            );
+          }
+          requestKey = virtualKey;
+          requestModelId = modelAlias;
+        }
         result = await generateTextReply(
           isCloudflareModel ? "cloudflare" : "litellm",
           isCloudflareModel ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
           requestKey,
-          isCloudflareModel ? conversation.model_id : conversation.litellm_model_alias!,
+          requestModelId,
           requestHistory,
           language,
           maxOutputTokens,
@@ -1599,10 +1884,43 @@ async function handleActiveChatMessage(
           conversation.model_id,
           imageCount
         );
-        for (const backup of backups.slice(0, 3)) {
+        const fallbackCandidates = backups.slice(0, 3);
+        const preparedFallbacks = new Map<number, { alias: string; virtualKey: string }>();
+        const missingByKey = new Map<string, string[]>();
+        for (const backup of fallbackCandidates) {
+          if (backup.provider_name === "cloudflare") continue;
+          if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv || !backup.litellm_model_alias) {
+            const modelIds = missingByKey.get(backup.provider_key_id) ?? [];
+            if (!modelIds.includes(backup.model_id)) modelIds.push(backup.model_id);
+            missingByKey.set(backup.provider_key_id, modelIds);
+          }
+        }
+        for (const [providerKeyId, modelIds] of missingByKey) {
+          const routing = await ensureLiteLLMModelsProvisioned(
+            env, userId, providerKeyId, modelIds, Math.min(modelIds.length, 3)
+          );
+          const virtualKey = routing.virtualKeys.get(providerKeyId);
+          if (!virtualKey) continue;
+          for (const backup of fallbackCandidates) {
+            if (backup.provider_key_id !== providerKeyId) continue;
+            const alias = routing.aliases.get(providerKeyId + ":" + backup.model_id) ?? backup.litellm_model_alias;
+            if (alias) preparedFallbacks.set(backup.id, { alias, virtualKey });
+          }
+        }
+        for (const backup of fallbackCandidates) {
           const attemptStartedAt = Date.now();
           try {
-            if (!env.LITELLM_BASE_URL || !backup.litellm_key_ciphertext || !backup.litellm_key_iv || !backup.litellm_model_alias) continue;
+            if (!env.LITELLM_BASE_URL) continue;
+            const prepared = preparedFallbacks.get(backup.id);
+            const backupAlias = prepared?.alias ?? backup.litellm_model_alias;
+            if (!backupAlias) continue;
+            let backupRequestKey = prepared?.virtualKey ?? null;
+            if (!backupRequestKey) {
+              if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv) continue;
+              backupRequestKey = await decryptSecret(
+                backup.litellm_key_ciphertext, backup.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
+              );
+            }
             const backupCapabilities = readCapabilities(backup.capabilities_json);
             const backupMaxOutput = Math.max(
               64,
@@ -1615,14 +1933,11 @@ async function handleActiveChatMessage(
             });
             const backupHistory = backupOptimized.history;
             if (!backupHistory.length) continue;
-            const backupRequestKey = await decryptSecret(
-              backup.litellm_key_ciphertext, backup.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
-            );
             const backupResult = await generateTextReply(
               "litellm",
               env.LITELLM_BASE_URL.replace(/\/+$/, "") + "/v1",
               backupRequestKey,
-              backup.litellm_model_alias,
+              backupAlias,
               backupHistory,
               language,
               backupMaxOutput,
@@ -1981,7 +2296,7 @@ async function sendAdminUsage(
   const richMessage = {
     blocks: [
       { type: "heading", size: 2, text: (fa ? "📊 گزارش مصرف API — " : "📊 API Usage — ") + periodLabel[period] },
-      { type: "paragraph", text: summaryLines.slice(2).join("\\n") },
+      { type: "paragraph", text: summaryLines.slice(2).join("\n") },
       { type: "table", caption: fa ? "جدول مصرف هر مدل" : "Per-model usage", is_bordered: true, is_striped: true, is_compact: true, cells: modelCells }
     ],
     is_rtl: fa
@@ -2088,7 +2403,8 @@ async function sendAdminOptimization(
   }>();
   const usage = await env.DB.prepare(
     "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
-    "COALESCE(SUM(estimated_cost),0) AS estimated_cost FROM usage_logs " + where
+    "COALESCE(SUM(estimated_cost),0) AS estimated_cost, COUNT(estimated_cost) AS priced_requests " +
+    "FROM usage_logs " + where
   ).first<{ requests: number; tokens: number; estimated_cost: number; priced_requests: number }>();
   const rows = await env.DB.prepare(
     "WITH model_ids AS (" +
@@ -2288,15 +2604,33 @@ async function sendAdminOptimization(
   await tg.editRichMessage(chatId, messageId, richMessage, { inline_keyboard: keyboard });
 }
 
+async function answerCallbackSafely(tg: TelegramApi, callbackId: string): Promise<void> {
+  try {
+    await tg.answerCallbackQuery(callbackId);
+  } catch (error) {
+    // An expired query ID cannot be acknowledged anymore; do not treat it as a webhook failure.
+    if (isExpiredCallbackQueryError(error)) return;
+    console.warn("Callback acknowledgement failed:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+async function notifyCallbackFailure(tg: TelegramApi, update: TelegramUpdate, error: unknown): Promise<void> {
+  console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
+  // Telegram retries non-2xx webhook deliveries. Retrying a callback can replay
+  // an action after its first attempt partially completed, so tell the user to
+  // retry manually instead of replaying it.
+  const callbackChatId = update.callback_query?.message?.chat.id;
+  if (callbackChatId === undefined) return;
+  try {
+    await tg.sendMessage(callbackChatId, "این دکمه به‌درستی اجرا نشد. لطفاً دوباره امتحان کن.");
+  } catch (notificationError) {
+    console.warn("Could not notify callback user:", notificationError instanceof Error ? notificationError.message : "unknown error");
+  }
+}
+
 async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext, origin: string): Promise<void> {
   const callback = update.callback_query;
   if (!callback) return;
-  // A transient Telegram acknowledgement failure must not abort the button action.
-  try {
-    await tg.answerCallbackQuery(callback.id);
-  } catch (error) {
-    console.warn("Callback acknowledgement failed:", error instanceof Error ? error.message : "unknown error");
-  }
   const chatId = callback.message?.chat.id;
   if (!chatId) return;
 
@@ -2422,7 +2756,27 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
     }
   } else if (data.startsWith("key:delete:") && user) {
     const id = data.slice("key:delete:".length);
+    const savedProxy = await env.DB.prepare(
+      "SELECT litellm_team_id, litellm_key_ciphertext, litellm_key_iv FROM user_api_keys WHERE id=? AND user_id=?"
+    ).bind(id, user.id).first<{
+      litellm_team_id: string | null;
+      litellm_key_ciphertext: string | null;
+      litellm_key_iv: string | null;
+    }>();
     await env.DB.prepare("DELETE FROM user_api_keys WHERE id=? AND user_id=?").bind(id, user.id).run();
+    const proxyCiphertext = savedProxy?.litellm_key_ciphertext;
+    const proxyIv = savedProxy?.litellm_key_iv;
+    const proxyTeamId = savedProxy?.litellm_team_id ?? undefined;
+    if (proxyCiphertext && proxyIv && env.LITELLM_BASE_URL && env.LITELLM_MASTER_KEY) {
+      ctx.waitUntil((async () => {
+        try {
+          const virtualKey = await decryptSecret(proxyCiphertext, proxyIv, env.ENCRYPTION_MASTER_KEY);
+          await revokeLiteLLMKey(env, virtualKey, proxyTeamId);
+        } catch (error) {
+          console.warn("LiteLLM key revocation failed:", error instanceof Error ? error.message : "unknown error");
+        }
+      })());
+    }
     const remaining = await env.DB.prepare(
       "SELECT id, provider_name, base_url, status FROM user_api_keys WHERE user_id=? ORDER BY created_at DESC"
     ).bind(user.id).all<{ id: string; provider_name: string; base_url: string; status: string }>();
@@ -2739,6 +3093,18 @@ export default {
           return new Response("Bad Request", { status: 400 });
         }
         payload = body as ModelTestContinuationPayload;
+        const rawReportState = (body as { reportState?: unknown }).reportState;
+        if (rawReportState && typeof rawReportState === "object") {
+          const stateObject = rawReportState as { fingerprint?: unknown; at?: unknown };
+          if (typeof stateObject.fingerprint === "string" &&
+              typeof stateObject.at === "number" && Number.isFinite(stateObject.at)) {
+            payload.reportState = { fingerprint: stateObject.fingerprint, at: stateObject.at };
+          } else {
+            delete payload.reportState;
+          }
+        } else {
+          delete payload.reportState;
+        }
       } catch {
         return new Response("Bad Request", { status: 400 });
       }
@@ -2762,30 +3128,20 @@ export default {
       return new Response("Bad Request", { status: 400 });
     }
 
+    const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
+    if (update.callback_query) {
+      // Acknowledge the button immediately, then process the callback in the background so
+      // the webhook response returns quickly and the callback query ID does not expire in queue.
+      await answerCallbackSafely(telegram, update.callback_query.id);
+      ctx.waitUntil(handleCallback(update, env, telegram, ctx, url.origin)
+        .catch((error) => notifyCallbackFailure(telegram, update, error)));
+      return new Response("OK");
+    }
     try {
-      const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
-      if (update.callback_query) await handleCallback(update, env, telegram, ctx, url.origin);
-      else await handleMessage(update, env, telegram, ctx, url.origin);
+      await handleMessage(update, env, telegram, ctx, url.origin);
       return new Response("OK");
     } catch (error) {
       console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
-      // Telegram retries non-2xx webhook deliveries. Retrying a callback can replay
-      // an action after its first attempt partially completed, so acknowledge the
-      // update and tell the user to retry manually instead of replaying it.
-      if (update.callback_query) {
-        const callbackChatId = update.callback_query.message?.chat.id;
-        if (callbackChatId !== undefined) {
-          try {
-            await new TelegramApi(env.TELEGRAM_BOT_TOKEN).sendMessage(
-              callbackChatId,
-              "این دکمه به‌درستی اجرا نشد. لطفاً دوباره امتحان کن."
-            );
-          } catch (notificationError) {
-            console.warn("Could not notify callback user:", notificationError instanceof Error ? notificationError.message : "unknown error");
-          }
-        }
-        return new Response("OK");
-      }
       return new Response("Internal error", { status: 500 });
     }
   }

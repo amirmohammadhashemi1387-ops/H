@@ -57,4 +57,6 @@ export interface TelegramApiResult<T = unknown> {
   ok: boolean;
   result?: T;
   description?: string;
+  error_code?: number;
+  parameters?: { retry_after?: number };
 }

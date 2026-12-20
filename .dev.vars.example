@@ -5,3 +5,7 @@ TELEGRAM_WEBHOOK_SECRET=
 ENCRYPTION_MASTER_KEY=
 # Comma-separated numeric Telegram IDs, e.g. 12345,67890
 ADMIN_TELEGRAM_IDS=
+# Central LiteLLM Proxy used for all providers except Cloudflare Workers AI.
+# Example placeholder only: use your own public HTTPS gateway URL and master key.
+LITELLM_BASE_URL=https://gateway.example.com
+LITELLM_MASTER_KEY=sk-replace-with-your-litellm-master-key
