@@ -1137,7 +1137,7 @@ async function logModelRequest(
 function shouldTryFallback(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (/HTTP\s+(401|403)\b/i.test(message)) return false;
-  return /HTTP\s+(408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|model returned no text/i.test(message);
+  return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|model returned no text/i.test(message);
 }
 
 async function startModelChat(
