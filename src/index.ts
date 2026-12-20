@@ -20,6 +20,10 @@ import {
   scoreChatModel, estimateModelCost, type ChatModelRecord, type RankedChatModel
 } from "./model-ranking";
 import { splitTelegramText, safeEqual } from "./text-utils";
+import {
+  MAX_MODEL_TESTS_PER_RUN, isQuotaExhaustedError, quotaExhaustedMessage,
+  testCapMessage, sortChatModelsForTest, sortImageModelsForProbe
+} from "./model-test-quota";
 
 const MAX_NEW_LITELLM_MODELS_PER_VERIFY = 8;
 const LIVE_REPORT_MIN_EDIT_INTERVAL_MS = 1500;
@@ -212,7 +216,7 @@ function buildModelCatalogMessage(
   includeProgress = false,
   totalCount = rows.length,
   page = 0,
-  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string }
+  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string; quotaPending?: number; cappedPending?: number }
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
@@ -279,9 +283,13 @@ function buildModelCatalogMessage(
       text: testSummary
         ? (fa
             ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی` +
-              (testSummary.imageTotal ? `\nمدل‌های تصویرساز: ${testSummary.imageVerified ?? 0} تأییدشده از ${testSummary.imageTotal} مدل شناسایی‌شده (بقیه تست ساخت تصویر را رد کردند و نمایش داده نمی‌شوند)` : "")
+              (testSummary.imageTotal ? `\nمدل‌های تصویرساز: ${testSummary.imageVerified ?? 0} تأییدشده از ${testSummary.imageTotal} مدل شناسایی‌شده (بقیه تست ساخت تصویر را رد کردند و نمایش داده نمی‌شوند)` : "") +
+              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(true, testSummary.quotaPending!) : "") +
+              ((testSummary.cappedPending ?? 0) > 0 ? "\n" + testCapMessage(true, testSummary.cappedPending!) : "")
             : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat` +
-              (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : "")) +
+              (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : "") +
+              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(false, testSummary.quotaPending!) : "") +
+              ((testSummary.cappedPending ?? 0) > 0 ? "\n" + testCapMessage(false, testSummary.cappedPending!) : "")) +
             (testSummary.topError
               ? (fa ? "\nدلیل رایج ناموفق بودن تست‌ها: " : "\nMost common test failure: ") + testSummary.topError +
                 (/HTTP 401|HTTP 403|authentication|permission/i.test(testSummary.topError)
@@ -394,6 +402,9 @@ interface ModelSmokeTestSummary {
   remaining: number;
   imageTotal: number;
   imageVerified: number;
+  quotaPending: number;
+  cappedPending: number;
+  batchTested: number;
 }
 
 async function testDiscoveredModels(
@@ -403,7 +414,8 @@ async function testDiscoveredModels(
   apiKey: string,
   keyId: string,
   language: Language,
-  onProgress: (detail: string) => Promise<void>
+  onProgress: (detail: string) => Promise<void>,
+  budget: number = MAX_MODEL_TESTS_PER_RUN
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.status, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
@@ -419,9 +431,14 @@ async function testDiscoveredModels(
   // awaiting a probe (fresh discovery resets status to 'untested'; rows from
   // before image probing sit at 'not_chat') are queued; already-probed models
   // (available/unavailable) are not re-probed within this verification run.
-  const chatQueue = allChatModels.filter((model) => model.status === "untested");
-  const imageQueue = allImageModels.filter((model) =>
-    model.status === "untested" || model.status === "not_chat");
+  // Already-verified models are not re-tested: rediscovery preserves
+  // 'available', so re-tests only check new/failed models and cannot burn
+  // quota re-proving models that already passed.
+  const chatQueue = sortChatModelsForTest(
+    allChatModels.filter((model) => model.status === "untested"));
+  const imageQueue = sortImageModelsForProbe(allImageModels.filter((model) =>
+    model.image_verified !== 1 &&
+    (model.status === "untested" || model.status === "not_chat")));
   const otherNonChatModels = result.results.filter((model) =>
     !capsOf(model).canChat && !capsOf(model).outputModalities.includes("image"));
   let passed = allChatModels.filter((model) => model.status === "available").length;
@@ -430,6 +447,7 @@ async function testDiscoveredModels(
   let completed = passed + failed;
   let persistenceFailed = false;
   let batchCompleted = 0;
+  let quotaHit = false;
 
   if (otherNonChatModels.length) {
     await runBatchedStatements(env.DB, otherNonChatModels.map((model) => env.DB.prepare(
@@ -455,13 +473,14 @@ async function testDiscoveredModels(
   const batch: TestJob[] = [];
   let imageInBatch = 0;
   for (const job of queue) {
-    if (batch.length >= 3) break;
+    if (batch.length >= Math.min(3, Math.max(0, budget))) break;
     if (job.kind === "image" && imageInBatch >= 1) continue;
     if (job.kind === "image") imageInBatch++;
     batch.push(job);
   }
 
   const runChatTest = async (model: ModelSmokeTestRow): Promise<void> => {
+    if (quotaHit) return;
     const startedAt = Date.now();
     let status = "failed";
     let errorCode: string | null = null;
@@ -469,7 +488,7 @@ async function testDiscoveredModels(
     try {
       const capabilities = capsOf(model);
       const tokenBudget = provider === "gemini" ? 128 :
-        provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 64;
+        provider === "groq" && /qwen3\.8-27b/i.test(model.model_id) ? 256 : 16;
       const supportsLowReasoning = capabilities.supportedParameters.includes("reasoning_effort");
       let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
       const testPromise = generateTextReply(
@@ -477,11 +496,12 @@ async function testDiscoveredModels(
         baseUrl,
         apiKey,
         model.model_id,
-        [{ role: "user", content: "Reply with exactly: OK. This is a simple response check. Do not analyze, explain, show steps, use tools, or perform extended reasoning. Output only the two letters OK." }],
+        [{ role: "user", content: "Reply with exactly: OK" }],
         "en",
         tokenBudget,
         10000,
-        supportsLowReasoning ? "low" : undefined
+        supportsLowReasoning ? "low" : undefined,
+        true
       );
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 11000);
@@ -496,6 +516,16 @@ async function testDiscoveredModels(
       status = "passed";
       passed++;
     } catch (error) {
+      if (isQuotaExhaustedError(error)) {
+        // Quota exhausted: stop the whole run, keep this model pending
+        // (not failed), and record nothing that could overwrite a pass.
+        quotaHit = true;
+        try {
+          await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
+            .bind(model.id).run();
+        } catch { /* pending state is also the pre-test state */ }
+        return;
+      }
       failed++;
       const message = error instanceof Error ? error.message : "unknown_error";
       errorDetail = sanitizeErrorDetail(error);
@@ -525,6 +555,7 @@ async function testDiscoveredModels(
   };
 
   const runImageProbe = async (model: ModelSmokeTestRow): Promise<void> => {
+    if (quotaHit) return;
     // Real minimal generation through the same dispatch /image uses. The
     // probe image is discarded; only success/failure is recorded. A model
     // whose probe fails (free-tier billing, unsupported route, auth, ...)
@@ -543,6 +574,16 @@ async function testDiscoveredModels(
         if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       }
     });
+    if (probe.status === "failed" && isQuotaExhaustedError(probe.errorDetail ?? "")) {
+      // Do not record a failed probe: it would hide a previously verified
+      // model. Keep it pending and stop testing until quota resets.
+      quotaHit = true;
+      try {
+        await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
+          .bind(model.id).run();
+      } catch { /* pending state is also the pre-test state */ }
+      return;
+    }
     if (probe.status === "passed") imageVerified++;
     batchCompleted++;
     try {
@@ -570,15 +611,21 @@ async function testDiscoveredModels(
   await onProgress(language === "fa"
     ? `${allChatModels.length} مدل گفت‌وگویی و ${allImageModels.length} مدل تصویرساز پیدا شد. مدل‌های تصویرساز فقط پس از تست موفق ساخت تصویر نمایش داده می‌شوند. این نوبت حداکثر ۳ مدل را بررسی می‌کند.`
     : `Found ${allChatModels.length} chat models and ${allImageModels.length} image models. Image models are shown only after a successful image-generation test. Checking the next batch of up to 3 models...`);
-  // Image probes are heavy; run batch jobs concurrently but a batch holds
-  // at most one image probe by construction of the interleave above (3 jobs).
-  await Promise.all(batch.map((job) =>
-    job.kind === "image" ? runImageProbe(job.model) : runChatTest(job.model)));
+  // Sequential on purpose: a quota error must stop the batch immediately
+  // instead of concurrent jobs each burning more of an exhausted quota.
+  for (const job of batch) {
+    if (quotaHit) break;
+    if (job.kind === "image") await runImageProbe(job.model);
+    else await runChatTest(job.model);
+  }
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
-  const remaining = Math.max(0, queue.length - batchCompleted);
+  const pending = Math.max(0, queue.length - batchCompleted);
+  const quotaPending = quotaHit ? pending : 0;
+  const cappedPending = !quotaHit && budget - batchCompleted <= 0 ? pending : 0;
+  const remaining = quotaHit || cappedPending > 0 ? 0 : pending;
   await onProgress(language === "fa"
-    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
-    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
+    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed} | در صف: ${pending}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(true, quotaPending) : cappedPending > 0 ? testCapMessage(true, cappedPending) : remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
+    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed} | Pending: ${pending}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(false, quotaPending) : cappedPending > 0 ? testCapMessage(false, cappedPending) : remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
   return {
     tested: completed,
     passed,
@@ -586,7 +633,10 @@ async function testDiscoveredModels(
     skipped: otherNonChatModels.length,
     remaining,
     imageTotal: allImageModels.length,
-    imageVerified
+    imageVerified,
+    quotaPending,
+    cappedPending,
+    batchTested: batchCompleted
   };
 }
 
@@ -596,6 +646,7 @@ interface ModelTestContinuationPayload {
   keyId: string;
   language: Language;
   progressMessageId: number;
+  testsRun?: number;
   reportState?: { fingerprint: string; at: number };
 }
 
@@ -628,7 +679,8 @@ async function finalizeModelCatalog(
   chatId: number,
   keyId: string,
   language: Language,
-  progressMessageId: number
+  progressMessageId: number,
+  testOutcome?: { quotaPending: number; cappedPending: number }
 ): Promise<void> {
   const fa = language === "fa";
   const modelRows = await env.DB.prepare(
@@ -651,7 +703,10 @@ async function finalizeModelCatalog(
       failed: chatModels.filter((row) => row.status === "unavailable").length,
       nonChat: modelRows.results.length - chatModels.length,
       imageTotal: imageRows.length,
-      imageVerified: imageRows.filter((row) => isVerifiedImageModel(row)).length
+      imageVerified: imageRows.filter((row) => isVerifiedImageModel(row)).length,
+      quotaPending: testOutcome?.quotaPending ?? 0,
+      cappedPending: testOutcome?.cappedPending ?? 0,
+      topError: mostCommonError(modelRows.results)
     };
     const firstPageRows = visibleRows.slice(0, MODEL_PAGE_SIZE);
     await tg.editRichMessage(
@@ -710,7 +765,8 @@ async function runModelTestContinuation(
           tg, payload.chatId, payload.progressMessageId, payload.language,
           "done", "done", "running", detail
         );
-      }
+      },
+      MAX_MODEL_TESTS_PER_RUN - (payload.testsRun ?? 0)
     );
     console.log("Model test batch:", {
       provider: savedKey.provider_name,
@@ -721,14 +777,18 @@ async function runModelTestContinuation(
     });
 
     if (smokeTest.remaining > 0) {
-      const nextPayload: ModelTestContinuationPayload = { ...payload };
+      const nextPayload: ModelTestContinuationPayload = {
+        ...payload,
+        testsRun: (payload.testsRun ?? 0) + smokeTest.batchTested
+      };
       const reportState = getTelegramEditState(payload.chatId, payload.progressMessageId);
       if (reportState) nextPayload.reportState = reportState;
       await scheduleModelTestContinuation(origin, env, nextPayload);
       return;
     }
     await finalizeModelCatalog(
-      env, tg, payload.chatId, payload.keyId, payload.language, payload.progressMessageId
+      env, tg, payload.chatId, payload.keyId, payload.language, payload.progressMessageId,
+      { quotaPending: smokeTest.quotaPending, cappedPending: smokeTest.cappedPending }
     );
   } catch (error) {
     console.error("Model test continuation failed:", error instanceof Error ? error.message : "unknown error");
@@ -915,7 +975,10 @@ async function verifyKeyAndReport(
           "INSERT INTO models (provider_key_id, model_id, display_name, status, last_discovered_at) " +
           "VALUES (?, ?, ?, 'untested', strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
           "ON CONFLICT(provider_key_id, model_id) DO UPDATE SET display_name=excluded.display_name, " +
-          "status='untested', last_discovered_at=excluded.last_discovered_at"
+          // Keep verified models verified across re-discovery so a re-test
+          // does not re-burn quota re-proving them.
+          "status=CASE WHEN models.status='available' THEN 'available' ELSE 'untested' END, " +
+          "last_discovered_at=excluded.last_discovered_at"
         ).bind(keyId, model.id, model.displayName)
       );
       await runBatchedStatements(env.DB, statements);

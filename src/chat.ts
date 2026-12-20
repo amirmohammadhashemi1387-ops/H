@@ -82,9 +82,12 @@ export async function generateTextReply(
   language: Language,
   maxOutputTokens = 1200,
   timeoutMs = 45000,
-  reasoningEffort?: "low" | "medium" | "high"
+  reasoningEffort?: "low" | "medium" | "high",
+  // Minimal smoke-test probe: tiny system prompt so verifying many models
+  // does not burn provider quota on input tokens.
+  probe = false
 ): Promise<ChatCompletionResult> {
-  const systemPrompt =
+  const systemPrompt = probe ? "Reply with exactly: OK" :
     "You are a helpful and accurate assistant. Always reply in the same language as the user's latest message, regardless of the bot or app interface language. If the latest message contains Persian, reply in Persian; if it contains English, reply in English; otherwise match the language the user is using. If the message is multilingual, prefer the language used for the actual request. Only use " +
     languageName(language) +
     " when the latest user message contains no readable language (for example, an image-only message). Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability. Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
