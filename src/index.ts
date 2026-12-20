@@ -1900,7 +1900,6 @@ async function sendAdminUsage(
   period: UsagePeriod
 ): Promise<void> {
   const fa = language === "fa";
-  await ensureOptimizationMetricsSchema(env);
   const filters: Record<UsagePeriod, string> = {
     today: "WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z','now')",
     week: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
@@ -1909,13 +1908,11 @@ async function sendAdminUsage(
   };
   const where = filters[period];
   const summary = await env.DB.prepare(
-    "SELECT COUNT(*) AS requests, " +
-    "COALESCE(SUM(input_tokens),0) AS input_tokens, " +
+    "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens),0) AS input_tokens, " +
     "COALESCE(SUM(output_tokens),0) AS output_tokens, " +
     "COALESCE(SUM(CASE WHEN request_status='success' THEN 1 ELSE 0 END),0) AS successes, " +
     "COALESCE(SUM(CASE WHEN request_status='failed' THEN 1 ELSE 0 END),0) AS failures, " +
-    "COALESCE(SUM(used_fallback),0) AS fallbacks, " +
-    "AVG(latency_ms) AS avg_latency, " +
+    "COALESCE(SUM(used_fallback),0) AS fallbacks, AVG(latency_ms) AS avg_latency, " +
     "SUM(estimated_cost) AS known_cost, " +
     "SUM(CASE WHEN estimated_cost IS NOT NULL THEN 1 ELSE 0 END) AS priced_requests " +
     "FROM usage_logs " + where
@@ -1924,39 +1921,18 @@ async function sendAdminUsage(
     successes: number; failures: number; fallbacks: number;
     avg_latency: number | null; known_cost: number | null; priced_requests: number;
   }>();
-  const optimization = await env.DB.prepare(
-    "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
-    "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
-    "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
-    "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
-    "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost " +
-    "FROM optimization_metrics " + where
-  ).first<{
-    cache_hits: number; cache_misses: number; compacted_tokens: number;
-    cached_tokens: number; estimated_saved_cost: number;
-  }>();
-  const optimizationModels = await env.DB.prepare(
-    "SELECT model_id, COUNT(*) AS cache_hits, COALESCE(SUM(tokens_saved),0) AS tokens_saved " +
-    "FROM optimization_metrics " + (where ? where + " AND" : "WHERE") +
-    " event_type='cache_hit' GROUP BY model_id ORDER BY cache_hits DESC LIMIT 5"
-  ).all<{ model_id: string; cache_hits: number; tokens_saved: number }>();
   const models = await env.DB.prepare(
-    "SELECT model_id, COUNT(*) AS requests, " +
-    "COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
-    "COALESCE(SUM(used_fallback),0) AS fallbacks " +
-    "FROM usage_logs " + where +
-    " GROUP BY model_id ORDER BY requests DESC LIMIT 5"
+    "SELECT model_id, COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
+    "COALESCE(SUM(used_fallback),0) AS fallbacks FROM usage_logs " + where +
+    " GROUP BY model_id ORDER BY requests DESC LIMIT 10"
   ).all<{ model_id: string | null; requests: number; tokens: number; fallbacks: number }>();
   const n = (value: number | null | undefined) => (value ?? 0).toLocaleString(fa ? "fa-IR" : "en-US");
   const periodLabel: Record<UsagePeriod, string> = {
-    today: fa ? "امروز" : "Today",
-    week: fa ? "۷ روز اخیر" : "Last 7 days",
-    month: fa ? "۳۰ روز اخیر" : "Last 30 days",
-    all: fa ? "کل زمان" : "All time"
+    today: fa ? "امروز" : "Today", week: fa ? "۷ روز اخیر" : "Last 7 days",
+    month: fa ? "۳۰ روز اخیر" : "Last 30 days", all: fa ? "کل زمان" : "All time"
   };
   const lines = [
-    fa ? "📊 گزارش مصرف API — " + periodLabel[period] : "📊 API Usage — " + periodLabel[period],
-    "",
+    (fa ? "📊 گزارش مصرف API — " : "📊 API Usage — ") + periodLabel[period], "",
     (fa ? "درخواست‌ها: " : "Requests: ") + n(summary?.requests),
     (fa ? "موفق: " : "Successful: ") + n(summary?.successes) + " | " +
       (fa ? "ناموفق: " : "Failed: ") + n(summary?.failures),
@@ -1969,34 +1945,19 @@ async function sendAdminUsage(
     (fa ? "هزینه تخمینیِ قابل محاسبه: " : "Known estimated cost: ") +
       (summary?.known_cost == null ? (fa ? "نامشخص" : "N/A") : "$" + summary.known_cost.toFixed(6)),
     (fa ? "درخواست‌های دارای قیمت معتبر: " : "Requests with known pricing: ") + n(summary?.priced_requests),
-    "",
-    fa ? "📉 پایش کاهش هزینه:" : "📉 Cost optimization monitor:",
-    (fa ? "Cache Hit / Miss: " : "Cache Hit / Miss: ") + n(optimization?.cache_hits) + " / " + n(optimization?.cache_misses),
-    (fa ? "توکن‌های ذخیره‌شده با Cache: " : "Tokens saved by cache: ") + n(optimization?.cached_tokens),
-    (fa ? "توکن‌های حذف‌شده از تاریخچه: " : "Estimated tokens removed from history: ") + n(optimization?.compacted_tokens),
-    (fa ? "صرفه‌جویی تخمینی Cache: " : "Estimated cache savings: ") + "$" + (optimization?.estimated_saved_cost ?? 0).toFixed(6),
-    "",
-    fa ? "مدل‌های دارای Cache Hit:" : "Models with cache hits:"
+    "", fa ? "مصرف مدل‌ها:" : "Model usage:"
   ];
-  if (optimizationModels.results.length) {
-    for (const row of optimizationModels.results) {
-      lines.push("• " + row.model_id + " — " + n(row.cache_hits) +
-        (fa ? " پاسخ کش‌شده، " : " cached replies, ") + n(row.tokens_saved) + (fa ? " توکن" : " tokens"));
-    }
-  } else {
-    lines.push(fa ? "هنوز Cache Hit ثبت نشده است." : "No cache hits recorded yet.");
-  }
-  lines.push("", fa ? "بیشترین استفاده از مدل‌ها:" : "Top models:");
   if (models.results.length) {
     for (const row of models.results) {
-      lines.push("• " + (row.model_id || (fa ? "نامشخص" : "Unknown")) +
-        " — " + n(row.requests) + (fa ? " درخواست، " : " requests, ") +
+      lines.push("• " + (row.model_id || (fa ? "نامشخص" : "Unknown")) + " — " +
+        n(row.requests) + (fa ? " درخواست، " : " requests, ") +
         n(row.tokens) + (fa ? " توکن" : " tokens"));
     }
   } else {
     lines.push(fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.");
   }
   const keyboard = [
+    [{ text: fa ? "📉 آمار بهینه‌سازی" : "📉 Optimization stats", callback_data: "admin:optimization:" + period }],
     [
       { text: fa ? "امروز" : "Today", callback_data: "admin:usage:today" },
       { text: fa ? "۷ روز" : "7 days", callback_data: "admin:usage:week" }
@@ -2005,6 +1966,108 @@ async function sendAdminUsage(
       { text: fa ? "۳۰ روز" : "30 days", callback_data: "admin:usage:month" },
       { text: fa ? "همه" : "All", callback_data: "admin:usage:all" }
     ],
+    [{ text: fa ? "↩️ پنل مدیریت" : "↩️ Admin panel", callback_data: "admin:panel" }]
+  ];
+  await tg.editMessageText(chatId, messageId, lines.join("\n"), { inline_keyboard: keyboard });
+}
+
+async function sendAdminOptimization(
+  env: Env,
+  tg: TelegramApi,
+  chatId: number,
+  messageId: number,
+  language: Language,
+  period: UsagePeriod
+): Promise<void> {
+  const fa = language === "fa";
+  await ensureOptimizationMetricsSchema(env);
+  const filters: Record<UsagePeriod, string> = {
+    today: "WHERE created_at >= strftime('%Y-%m-%dT00:00:00Z','now')",
+    week: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')",
+    month: "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')",
+    all: ""
+  };
+  const where = filters[period];
+  const usageWhere = where ? where.replaceAll("created_at", "created_at") : "";
+  const optimization = await env.DB.prepare(
+    "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
+    "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
+    "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
+    "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
+    "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost FROM optimization_metrics " + where
+  ).first<{
+    cache_hits: number; cache_misses: number; compacted_tokens: number;
+    cached_tokens: number; estimated_saved_cost: number;
+  }>();
+  const usage = await env.DB.prepare(
+    "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
+    "COALESCE(SUM(estimated_cost),0) AS estimated_cost FROM usage_logs " + where
+  ).first<{ requests: number; tokens: number; estimated_cost: number }>();
+  const rows = await env.DB.prepare(
+    "WITH model_ids AS (" +
+    " SELECT model_id FROM usage_logs " + usageWhere +
+    " UNION SELECT model_id FROM optimization_metrics " + usageWhere +
+    "), usage AS (" +
+    " SELECT model_id, COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
+    " COALESCE(SUM(estimated_cost),0) AS cost FROM usage_logs " + where + " GROUP BY model_id" +
+    "), opt AS (" +
+    " SELECT model_id, COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS hits, " +
+    " COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS misses, " +
+    " COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
+    " COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
+    " COALESCE(SUM(estimated_cost_saved),0) AS saved_cost FROM optimization_metrics " + where + " GROUP BY model_id" +
+    ") SELECT model_ids.model_id, COALESCE(usage.requests,0) AS requests, COALESCE(usage.tokens,0) AS tokens, " +
+    "COALESCE(usage.cost,0) AS cost, COALESCE(opt.hits,0) AS hits, COALESCE(opt.misses,0) AS misses, " +
+    "COALESCE(opt.cached_tokens,0) AS cached_tokens, COALESCE(opt.compacted_tokens,0) AS compacted_tokens, " +
+    "COALESCE(opt.saved_cost,0) AS saved_cost FROM model_ids " +
+    "LEFT JOIN usage ON usage.model_id=model_ids.model_id LEFT JOIN opt ON opt.model_id=model_ids.model_id " +
+    "ORDER BY requests DESC, hits DESC LIMIT 15"
+  ).all<{
+    model_id: string; requests: number; tokens: number; cost: number; hits: number; misses: number;
+    cached_tokens: number; compacted_tokens: number; saved_cost: number;
+  }>();
+  const n = (value: number | null | undefined) => (value ?? 0).toLocaleString(fa ? "fa-IR" : "en-US");
+  const periodLabel: Record<UsagePeriod, string> = {
+    today: fa ? "امروز" : "Today", week: fa ? "۷ روز اخیر" : "Last 7 days",
+    month: fa ? "۳۰ روز اخیر" : "Last 30 days", all: fa ? "کل زمان" : "All time"
+  };
+  const lines = [
+    (fa ? "📉 گزارش بهینه‌سازی — " : "📉 Optimization report — ") + periodLabel[period], "",
+    fa ? "خلاصه کل:" : "Overall summary:",
+    (fa ? "مصرف API: " : "API usage: ") + n(usage?.requests) + (fa ? " درخواست، " : " requests, ") +
+      n(usage?.tokens) + (fa ? " توکن" : " tokens"),
+    (fa ? "هزینه تخمینی مصرف: $" : "Estimated API cost: $") + (usage?.estimated_cost ?? 0).toFixed(6),
+    (fa ? "Cache Hit / Miss: " : "Cache Hit / Miss: ") + n(optimization?.cache_hits) + " / " + n(optimization?.cache_misses),
+    (fa ? "توکن ذخیره‌شده با Cache: " : "Tokens saved by cache: ") + n(optimization?.cached_tokens),
+    (fa ? "توکن فشرده‌شده از تاریخچه: " : "History tokens compacted: ") + n(optimization?.compacted_tokens),
+    (fa ? "صرفه‌جویی تخمینی Cache: $" : "Estimated cache savings: $") + (optimization?.estimated_saved_cost ?? 0).toFixed(6),
+    "", fa ? "جدول مدل‌ها (مصرف و بهینه‌سازی):" : "Per-model usage & optimization table:",
+    fa ? "مدل | درخواست | توکن مصرفی | Hit | توکن Cache | فشرده | صرفه‌جویی $" :
+      "Model | Requests | Used tokens | Hit | Cached tokens | Compacted | Saved $"
+  ];
+  if (rows.results.length) {
+    for (const row of rows.results) {
+      const model = row.model_id.length > 22 ? row.model_id.slice(0, 19) + "..." : row.model_id;
+      lines.push(model + " | " + n(row.requests) + " | " + n(row.tokens) + " | " +
+        n(row.hits) + "/" + n(row.misses) + " | " + n(row.cached_tokens) + " | " +
+        n(row.compacted_tokens) + " | " + row.saved_cost.toFixed(6));
+    }
+  } else {
+    lines.push(fa ? "هنوز داده‌ای ثبت نشده است." : "No metrics recorded yet.");
+  }
+  lines.push("", fa
+    ? "هزینه‌ها تخمینی و بر اساس قیمت کاتالوگ‌اند؛ پاسخ Cache شده در مصرف واقعی API شمرده نمی‌شود."
+    : "Costs are estimates based on catalogue pricing; cached replies are not counted as actual provider API usage.");
+  const keyboard = [
+    [
+      { text: fa ? "امروز" : "Today", callback_data: "admin:optimization:today" },
+      { text: fa ? "۷ روز" : "7 days", callback_data: "admin:optimization:week" }
+    ],
+    [
+      { text: fa ? "۳۰ روز" : "30 days", callback_data: "admin:optimization:month" },
+      { text: fa ? "همه" : "All", callback_data: "admin:optimization:all" }
+    ],
+    [{ text: fa ? "📊 گزارش مصرف API" : "📊 API usage report", callback_data: "admin:usage:" + period }],
     [{ text: fa ? "↩️ پنل مدیریت" : "↩️ Admin panel", callback_data: "admin:panel" }]
   ];
   await tg.editMessageText(chatId, messageId, lines.join("\n"), { inline_keyboard: keyboard });
@@ -2167,6 +2230,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
       : "⚙️ Admin panel\n\nView API usage reports from here.", {
         inline_keyboard: [
           [{ text: fa ? "📊 آمار مصرف API" : "📊 API usage analytics", callback_data: "admin:usage:today" }],
+          [{ text: fa ? "📉 آمار بهینه‌سازی و مصرف" : "📉 Optimization & usage", callback_data: "admin:optimization:today" }],
           [{ text: tr(lang, "back"), callback_data: "home" }]
         ]
       });
@@ -2175,6 +2239,11 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
     const period = data.slice("admin:usage:".length) as UsagePeriod;
     if (!["today", "week", "month", "all"].includes(period)) return;
     await sendAdminUsage(env, tg, chatId, messageId, lang, period);
+  } else if (data.startsWith("admin:optimization:")) {
+    if (!isAdmin(env, callback.from.id)) return;
+    const period = data.slice("admin:optimization:".length) as UsagePeriod;
+    if (!["today", "week", "month", "all"].includes(period)) return;
+    await sendAdminOptimization(env, tg, chatId, messageId, lang, period);
   } else if (data.startsWith("image:model:") && user) {
     const modelRowId = Number(data.slice("image:model:".length));
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) return;
