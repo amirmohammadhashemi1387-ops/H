@@ -1,6 +1,9 @@
 name: Apply Preview D1 Migrations
 
 on:
+  push:
+    branches:
+      - feature/litellm-smart-routing
   workflow_dispatch:
     inputs:
       confirm_preview_only:
@@ -17,7 +20,7 @@ concurrency:
 
 jobs:
   apply-preview:
-    if: ${{ inputs.confirm_preview_only == 'APPLY-PREVIEW' }}
+    if: ${{ github.event_name == 'push' || inputs.confirm_preview_only == 'APPLY-PREVIEW' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
