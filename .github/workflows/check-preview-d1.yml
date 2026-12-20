@@ -2,6 +2,9 @@ name: Check Preview D1 Migrations
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feature/litellm-smart-routing
 
 permissions:
   contents: read
