@@ -13,8 +13,7 @@ const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   anthropic: { label: "Anthropic", baseUrl: "https://api.anthropic.com/v1" },
   deepseek: { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
   openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
-  groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
-  litellm: { label: "LiteLLM Proxy", baseUrl: "" }
+  groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1" }
 };
 
 type ReportStatus = "done" | "running" | "waiting" | "failed" | "skipped";
@@ -422,8 +421,7 @@ function buildModelCatalogMessage(
         openrouter: "OpenRouter",
         groq: "Groq",
         cloudflare: "Cloudflare Workers AI",
-        custom: fa ? "سفارشی" : "Custom",
-        litellm: "LiteLLM Proxy"
+        custom: fa ? "سفارشی" : "Custom"
       } as Record<string, string>)[(row.provider_name ?? "").toLowerCase()] ?? row.provider_name ?? "—",
         align: fa ? "right" : "left", valign: "middle" },
       { text: displayName + "\n" +
@@ -841,7 +839,7 @@ async function verifyKeyAndReport(
     return;
   }
 
-  const check = provider === "custom" || provider === "litellm"
+  const check = provider === "custom"
     ? await checkCustomProviderAndDiscoverModels(baseUrl, apiKey)
     : provider === "cloudflare"
       ? await checkCloudflareProviderAndDiscoverModels(baseUrl, apiKey)
@@ -869,7 +867,17 @@ async function verifyKeyAndReport(
   }
 
   let centralRouting: { teamId: string; virtualKey: string; aliases: Array<{ modelId: string; alias: string }> } | null = null;
-  if (env.LITELLM_BASE_URL && env.LITELLM_MASTER_KEY && provider !== "cloudflare" && provider !== "litellm") {
+  if (provider !== "cloudflare") {
+    if (!env.LITELLM_BASE_URL || !env.LITELLM_MASTER_KEY) {
+      await updateLiveReport(
+        tg, chatId, progressMessageId, language,
+        "done", "done", "failed",
+        fa
+          ? "مسیر مرکزی LiteLLM روی سرور تنظیم نشده است؛ برای جلوگیری از ارسال مستقیم کلید، اتصال فعال نشد."
+          : "Central LiteLLM is not configured on the server; the connection was not enabled to prevent direct provider calls."
+      );
+      return;
+    }
     try {
       const existing = await env.DB.prepare(
         "SELECT litellm_team_id FROM user_api_keys WHERE id=? AND user_id=?"
@@ -1488,21 +1496,19 @@ async function handleActiveChatMessage(
       let lastError: unknown;
       const primaryStartedAt = Date.now();
       try {
-        const apiKey = await decryptSecret(
-          conversation.api_key_ciphertext,
-          conversation.api_key_iv,
-          env.ENCRYPTION_MASTER_KEY
-        );
-        const useCentralProxy = !!(env.LITELLM_BASE_URL && conversation.litellm_key_ciphertext &&
-          conversation.litellm_key_iv && conversation.litellm_model_alias);
-        const requestKey = useCentralProxy
-          ? await decryptSecret(conversation.litellm_key_ciphertext!, conversation.litellm_key_iv!, env.ENCRYPTION_MASTER_KEY)
-          : apiKey;
+        const isCloudflareModel = conversation.provider_name === "cloudflare";
+        if (!isCloudflareModel && (!env.LITELLM_BASE_URL || !conversation.litellm_key_ciphertext ||
+            !conversation.litellm_key_iv || !conversation.litellm_model_alias)) {
+          throw new Error("This model has not been provisioned in the central LiteLLM proxy. Reconnect its provider API key and run model discovery again.");
+        }
+        const requestKey = isCloudflareModel
+          ? await decryptSecret(conversation.api_key_ciphertext, conversation.api_key_iv, env.ENCRYPTION_MASTER_KEY)
+          : await decryptSecret(conversation.litellm_key_ciphertext!, conversation.litellm_key_iv!, env.ENCRYPTION_MASTER_KEY);
         result = await generateTextReply(
-          useCentralProxy ? "litellm" : conversation.provider_name,
-          useCentralProxy ? env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1" : conversation.base_url,
+          isCloudflareModel ? "cloudflare" : "litellm",
+          isCloudflareModel ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
           requestKey,
-          useCentralProxy ? conversation.litellm_model_alias! : conversation.model_id,
+          isCloudflareModel ? conversation.model_id : conversation.litellm_model_alias!,
           requestHistory,
           language,
           maxOutputTokens
@@ -1550,11 +1556,7 @@ async function handleActiveChatMessage(
         for (const backup of backups.slice(0, 3)) {
           const attemptStartedAt = Date.now();
           try {
-            const backupKey = await decryptSecret(
-              backup.api_key_ciphertext,
-              backup.api_key_iv,
-              env.ENCRYPTION_MASTER_KEY
-            );
+            if (!env.LITELLM_BASE_URL || !backup.litellm_key_ciphertext || !backup.litellm_key_iv || !backup.litellm_model_alias) continue;
             const backupCapabilities = readCapabilities(backup.capabilities_json);
             const backupMaxOutput = Math.max(
               64,
@@ -1567,16 +1569,14 @@ async function handleActiveChatMessage(
             });
             const backupHistory = backupOptimized.history;
             if (!backupHistory.length) continue;
-            const useBackupProxy = !!(env.LITELLM_BASE_URL && backup.litellm_key_ciphertext &&
-              backup.litellm_key_iv && backup.litellm_model_alias);
-            const backupRequestKey = useBackupProxy
-              ? await decryptSecret(backup.litellm_key_ciphertext!, backup.litellm_key_iv!, env.ENCRYPTION_MASTER_KEY)
-              : backupKey;
+            const backupRequestKey = await decryptSecret(
+              backup.litellm_key_ciphertext, backup.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
+            );
             const backupResult = await generateTextReply(
-              useBackupProxy ? "litellm" : backup.provider_name,
-              useBackupProxy ? env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1" : backup.base_url,
+              "litellm",
+              env.LITELLM_BASE_URL.replace(/\/+$/, "") + "/v1",
               backupRequestKey,
-              useBackupProxy ? backup.litellm_model_alias! : backup.model_id,
+              backup.litellm_model_alias,
               backupHistory,
               language,
               backupMaxOutput
@@ -1942,14 +1942,12 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
         : "Send your 32-character Cloudflare Account ID.", {
           inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
         });
-    } else if (provider === "custom" || provider === "litellm") {
+    } else if (provider === "custom") {
       await env.DB.prepare(
         "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_base_url', ?, NULL) " +
         "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_base_url', provider=excluded.provider, base_url=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
       ).bind(String(callback.from.id), provider).run();
-      await tg.editMessageText(chatId, messageId, provider === "litellm"
-        ? (fa ? "آدرس LiteLLM Proxy را بفرست (مثلاً https://gateway.example.com/v1). سپس Virtual Key را ارسال کن؛ کلید Master را استفاده نکن." : "Send your LiteLLM Proxy Base URL (for example https://gateway.example.com/v1), then send a Virtual Key. Do not use the master key.")
-        : (fa ? "Base URL را با https:// ارسال کن. آدرس‌های داخلی و localhost پذیرفته نمی‌شوند." : "Send the HTTPS Base URL. Local and private network hosts are blocked."), {
+      await tg.editMessageText(chatId, messageId, fa ? "Base URL را با https:// ارسال کن. آدرس‌های داخلی و localhost پذیرفته نمی‌شوند." : "Send the HTTPS Base URL. Local and private network hosts are blocked.", {
           inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
         });
     } else if (PROVIDERS[provider]) {
