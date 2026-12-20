@@ -159,6 +159,7 @@ export function providerKeyboard(language: Language) {
         { text: "Groq", callback_data: "provider:groq" }
       ],
       [{ text: "☁️ Cloudflare Workers AI", callback_data: "provider:cloudflare" }],
+      [{ text: "🔀 LiteLLM Proxy", callback_data: "provider:litellm" }],
       [{ text: tr(language, "custom"), callback_data: "provider:custom" }],
       [{ text: tr(language, "back"), callback_data: "home" }]
     ]
