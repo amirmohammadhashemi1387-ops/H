@@ -1571,7 +1571,7 @@ async function handleActiveChatMessage(
               : backupKey;
             const backupResult = await generateTextReply(
               useBackupProxy ? "litellm" : backup.provider_name,
-              useBackupProxy ? env.LITELLM_BASE_URL!.replace(/\\/+$/, "") + "/v1" : backup.base_url,
+              useBackupProxy ? env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1" : backup.base_url,
               backupRequestKey,
               useBackupProxy ? backup.litellm_model_alias! : backup.model_id,
               backupHistory,
