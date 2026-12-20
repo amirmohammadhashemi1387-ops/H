@@ -394,7 +394,6 @@ function buildModelCatalogMessage(
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
-    { text: fa ? "دسته‌بندی" : "Category", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ارائه‌دهنده" : "Provider", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "ورودی / خروجی" : "Input / Output", is_header: true, align: fa ? "right" : "left", valign: "middle" },
@@ -404,7 +403,6 @@ function buildModelCatalogMessage(
 
   for (const row of rows) {
     const caps = readCapabilities(row.capabilities_json);
-    const categories = caps.categories.slice(0, 3).map((value) => modelCategoryLabel(value, fa));
     const uses = caps.useCases.slice(0, 3).map((value) => useCaseLabel(value, fa));
     const inputOutput = (fa ? "ورودی: " : "In: ") + joinLabels(caps.inputModalities, fa) +
       "\n" + (fa ? "خروجی: " : "Out: ") + joinLabels(caps.outputModalities, fa);
@@ -422,7 +420,6 @@ function buildModelCatalogMessage(
       ? row.display_name + "\n" + row.model_id
       : row.model_id;
     cells.push([
-      { text: categories.join("، ") || modelCategoryLabel("other", fa), align: fa ? "right" : "left", valign: "middle" },
       { text: ({
         openai: "OpenAI",
         gemini: "Google Gemini",
@@ -1256,17 +1253,25 @@ async function startModelChat(
     model.display_name || model.model_id
   ).run();
 
+  const thinkingSupported = capabilities.supportedParameters.includes("reasoning_effort");
+  const chatKeyboard: Record<string, unknown>[][] = [];
+  if (thinkingSupported) chatKeyboard.push([
+    { text: fa ? "🧠 تفکر: خاموش" : "🧠 Thinking: Off", callback_data: "chat:thinking:off" },
+    { text: fa ? "کم" : "Low", callback_data: "chat:thinking:low" },
+    { text: fa ? "متوسط" : "Medium", callback_data: "chat:thinking:normal" },
+    { text: fa ? "زیاد" : "High", callback_data: "chat:thinking:high" }
+  ]);
+  chatKeyboard.push([
+    { text: fa ? "⏹ پایان گفتگو" : "⏹ End chat", callback_data: "chat:stop" },
+    { text: fa ? "🧠 انتخاب مدل دیگر" : "🧠 Choose another model", callback_data: "models:list" }
+  ]);
   await tg.sendMessage(
     chatId,
     (fa ? "💬 گفتگو با مدل فعال شد: " : "💬 Chat started with: ") +
       (model.display_name || model.model_id) +
-      (fa ? "\nپیامت را بفرست. برای پایان گفتگو /exit را ارسال کن." : "\nSend a message. Send /exit to end this chat."),
-    {
-      inline_keyboard: [[
-        { text: fa ? "⏹ پایان گفتگو" : "⏹ End chat", callback_data: "chat:stop" },
-        { text: fa ? "🧠 انتخاب مدل دیگر" : "🧠 Choose another model", callback_data: "models:list" }
-      ]]
-    }
+      (fa ? "\nپیامت را بفرست. برای پایان گفتگو /exit را ارسال کن." : "\nSend a message. Send /exit to end this chat.") +
+      (thinkingSupported ? (fa ? "\nسطح تفکر را از گزینه‌های زیر انتخاب کن؛ حالت پیش‌فرض خاموش است." : "\nChoose a thinking level below; it is off by default.") : ""),
+    { inline_keyboard: chatKeyboard }
   );
 }
 
@@ -1293,7 +1298,7 @@ async function handleActiveChatMessage(
 ): Promise<boolean> {
   let textValue = message.text ?? message.caption ?? "";
   const conversation = await env.DB.prepare(
-    "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, k.base_url, " +
+    "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, c.thinking_level, k.base_url, " +
     "k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, " +
     "m.litellm_model_alias, k.status AS key_status, mc.capabilities_json " +
     "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
@@ -1313,6 +1318,7 @@ async function handleActiveChatMessage(
     litellm_model_alias: string | null;
     key_status: string;
     capabilities_json: string | null;
+    thinking_level: "low" | "normal" | "high" | null;
   }>();
 
   if (!conversation) return false;
@@ -1461,7 +1467,7 @@ async function handleActiveChatMessage(
   }
 
   let cacheKey: string | null = null;
-  if (!requestHistory.some((turn) => turn.attachments?.length)) {
+  if (!conversation.thinking_level && !requestHistory.some((turn) => turn.attachments?.length)) {
     try {
       cacheKey = await createChatCacheKey({
         userId,
@@ -1521,7 +1527,10 @@ async function handleActiveChatMessage(
           isCloudflareModel ? conversation.model_id : conversation.litellm_model_alias!,
           requestHistory,
           language,
-          maxOutputTokens
+          maxOutputTokens,
+          45000,
+          conversation.thinking_level === "normal" ? "medium" :
+            conversation.thinking_level ?? undefined
         );
         await logModelRequest(
           env, userId, {
@@ -1589,7 +1598,11 @@ async function handleActiveChatMessage(
               backup.litellm_model_alias,
               backupHistory,
               language,
-              backupMaxOutput
+              backupMaxOutput,
+              45000,
+              backupCapabilities.supportedParameters.includes("reasoning_effort")
+                ? (conversation.thinking_level === "normal" ? "medium" : conversation.thinking_level ?? undefined)
+                : undefined
             );
             await logModelRequest(
               env, userId, {
@@ -2111,6 +2124,25 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
       return;
     }
     await startModelChat(env, tg, chatId, user.id, modelRowId, lang);
+  } else if (data.startsWith("chat:thinking:") && user) {
+    const level = data.slice("chat:thinking:".length);
+    if (!["off", "low", "normal", "high"].includes(level)) return;
+    const active = await env.DB.prepare(
+      "SELECT c.id, mc.capabilities_json FROM conversations c " +
+      "LEFT JOIN models m ON m.provider_key_id=c.provider_key_id AND m.model_id=c.model_id " +
+      "LEFT JOIN model_capabilities mc ON mc.model_id=m.id " +
+      "WHERE c.user_id=? AND c.status='active' ORDER BY c.updated_at DESC LIMIT 1"
+    ).bind(user.id).first<{ id: string; capabilities_json: string | null }>();
+    if (!active || !readCapabilities(active.capabilities_json).supportedParameters.includes("reasoning_effort")) return;
+    await env.DB.prepare(
+      "UPDATE conversations SET thinking_level=?, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=?"
+    ).bind(level === "off" ? null : level, active.id, user.id).run();
+    const labels: Record<string, [string, string]> = {
+      off: ["خاموش", "Off"], low: ["کم", "Low"], normal: ["متوسط", "Medium"], high: ["زیاد", "High"]
+    };
+    await tg.sendMessage(chatId, lang === "fa"
+      ? "سطح تفکر مدل روی «" + labels[level]![0] + "» تنظیم شد."
+      : "Model thinking level set to " + labels[level]![1] + ".");
   } else if (data === "chat:stop" && user) {
     await env.DB.prepare(
       "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
