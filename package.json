@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && npm test",
     "db:local": "wrangler d1 migrations apply api-getaway-db --local",
     "db:remote": "wrangler d1 migrations apply api-getaway-db --remote",
     "test": "node --test \"test/*.test.mjs\""
