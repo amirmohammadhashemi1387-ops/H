@@ -54,10 +54,11 @@ function estimateTurnTokens(turn: OptimizableChatTurn): number {
 }
 
 function trimToTokenBudget(value: string, tokenBudget: number): string {
-  const maxCharacters = Math.max(256, Math.floor(tokenBudget * 1.8));
+  const marker = "[Earlier part omitted.]\n";
+  const maxCharacters = Math.max(0, Math.floor(tokenBudget * 1.55));
   if (value.length <= maxCharacters) return value;
-  return "[Earlier part of this message omitted to fit the model context.]\n" +
-    value.slice(-maxCharacters);
+  if (maxCharacters <= marker.length) return value.slice(-maxCharacters);
+  return marker + value.slice(-(maxCharacters - marker.length));
 }
 
 export function compactChatHistory<T extends OptimizableChatTurn>(
@@ -82,7 +83,14 @@ export function compactChatHistory<T extends OptimizableChatTurn>(
     ? Math.floor(options.maxOutputTokens!)
     : 1200;
   const outputReserve = Math.min(requestedOutput, Math.floor(contextWindow * 0.4));
-  const budgetTokens = Math.max(256, Math.floor(contextWindow * 0.72) - outputReserve - 256);
+  // Never let the input budget exceed the model's remaining context after output
+  // reservation and a safety margin for provider-side message/token overhead.
+  const safetyMargin = Math.min(256, Math.max(16, Math.floor(contextWindow * 0.04)));
+  const contextBound = contextWindow - outputReserve - safetyMargin;
+  const budgetTokens = Math.max(1, Math.min(
+    contextBound,
+    Math.floor(contextWindow * 0.72) - outputReserve - safetyMargin
+  ));
   const maxTurns = Math.max(2, Math.min(20, Math.floor(options.maxTurns ?? 12)));
   const originalEstimatedInputTokens = history.reduce((sum, turn) => sum + estimateTurnTokens(turn), 0);
 
@@ -97,7 +105,7 @@ export function compactChatHistory<T extends OptimizableChatTurn>(
 
     if (selected.length === 0 && cost > budgetTokens) {
       const attachmentCost = (candidate.attachments?.length ?? 0) * 1024 + 4;
-      const availableForText = Math.max(128, budgetTokens - attachmentCost);
+      const availableForText = Math.max(0, budgetTokens - attachmentCost);
       candidate = {
         ...candidate,
         content: trimToTokenBudget(candidate.content, availableForText)
@@ -107,7 +115,22 @@ export function compactChatHistory<T extends OptimizableChatTurn>(
 
     // Keep the newest contiguous context. Once an older turn does not fit,
     // do not skip over it and accidentally produce a misleading conversation.
-    if (usedTokens + cost > budgetTokens) break;
+    if (usedTokens + cost > budgetTokens) {
+      // If the newest turn is text-only, retain a strictly bounded tail instead
+      // of falling back to an oversized, uncompacted history at the call site.
+      if (selected.length === 0 && !(candidate.attachments?.length)) {
+        const bounded = {
+          ...candidate,
+          content: trimToTokenBudget(candidate.content, budgetTokens)
+        } as T;
+        const boundedCost = estimateTurnTokens(bounded);
+        if (boundedCost <= budgetTokens) {
+          selected.push({ index, turn: bounded, tokens: boundedCost });
+          usedTokens += boundedCost;
+        }
+      }
+      break;
+    }
     selected.push({ index, turn: candidate, tokens: cost });
     usedTokens += cost;
   }
