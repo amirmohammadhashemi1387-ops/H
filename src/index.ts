@@ -1920,6 +1920,7 @@ async function sendAdminUsage(
     all: ""
   };
   const where = filters[period];
+
   const summary = await env.DB.prepare(
     "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens),0) AS input_tokens, " +
     "COALESCE(SUM(output_tokens),0) AS output_tokens, " +
@@ -2017,6 +2018,62 @@ async function sendAdminOptimization(
     all: ""
   };
   const where = filters[period];
+
+  // Compare the period after the latest optimization checkpoint with an equally
+  // long period immediately before it. This avoids mixing pre-deploy traffic into
+  // post-deploy optimization results.
+  const latestRelease = await env.DB.prepare(
+    "SELECT label, activated_at FROM optimization_releases ORDER BY activated_at DESC LIMIT 1"
+  ).first<{ label: string; activated_at: string }>();
+  const periodDurationMs: Record<UsagePeriod, number> = {
+    today: 24 * 60 * 60 * 1000,
+    week: 7 * 24 * 60 * 60 * 1000,
+    month: 30 * 24 * 60 * 60 * 1000,
+    all: 7 * 24 * 60 * 60 * 1000
+  };
+  const comparisonNow = Date.now();
+  const releaseTime = latestRelease ? Date.parse(latestRelease.activated_at) : Number.NaN;
+  const afterStartTime = Number.isFinite(releaseTime)
+    ? Math.max(releaseTime, comparisonNow - periodDurationMs[period])
+    : Number.NaN;
+  const comparisonDuration = comparisonNow - afterStartTime;
+  const hasComparisonWindow = Number.isFinite(comparisonDuration) && comparisonDuration >= 60_000;
+  const afterStart = hasComparisonWindow ? new Date(afterStartTime).toISOString() : "";
+  const afterEnd = hasComparisonWindow ? new Date(comparisonNow).toISOString() : "";
+  const beforeStart = hasComparisonWindow
+    ? new Date(releaseTime - comparisonDuration).toISOString()
+    : "";
+  const beforeEnd = hasComparisonWindow ? new Date(releaseTime).toISOString() : "";
+  const readComparisonUsage = async (start: string, end: string) => env.DB.prepare(
+    "SELECT COUNT(*) AS requests, " +
+    "COALESCE(SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)),0) AS tokens, " +
+    "COALESCE(SUM(estimated_cost),0) AS estimated_cost, " +
+    "COUNT(estimated_cost) AS priced_requests " +
+    "FROM usage_logs WHERE created_at >= ? AND created_at < ?"
+  ).bind(start, end).first<{
+    requests: number; tokens: number; estimated_cost: number; priced_requests: number;
+  }>();
+  const readComparisonOptimization = async (start: string, end: string) => env.DB.prepare(
+    "SELECT " +
+    "COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
+    "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
+    "COALESCE(SUM(CASE WHEN event_type='cache_hit' THEN tokens_saved ELSE 0 END),0) AS cached_tokens, " +
+    "COALESCE(SUM(CASE WHEN event_type='history_compaction' THEN tokens_saved ELSE 0 END),0) AS compacted_tokens, " +
+    "COALESCE(SUM(estimated_cost_saved),0) AS estimated_saved_cost " +
+    "FROM optimization_metrics WHERE created_at >= ? AND created_at < ?"
+  ).bind(start, end).first<{
+    cache_hits: number; cache_misses: number; cached_tokens: number;
+    compacted_tokens: number; estimated_saved_cost: number;
+  }>();
+  const comparison = hasComparisonWindow
+    ? await Promise.all([
+        readComparisonUsage(beforeStart, beforeEnd),
+        readComparisonUsage(afterStart, afterEnd),
+        readComparisonOptimization(beforeStart, beforeEnd),
+        readComparisonOptimization(afterStart, afterEnd)
+      ])
+    : [];
+  const [beforeUsage, afterUsage, beforeOptimization, afterOptimization] = comparison;
   const optimization = await env.DB.prepare(
     "SELECT COUNT(CASE WHEN event_type='cache_hit' THEN 1 END) AS cache_hits, " +
     "COUNT(CASE WHEN event_type='cache_miss' THEN 1 END) AS cache_misses, " +
@@ -2105,11 +2162,87 @@ async function sendAdminOptimization(
       { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }, { text: "—" }
     ]);
   }
+  const comparisonCells: Record<string, unknown>[][] = [[
+    { text: fa ? "شاخص" : "Metric", is_header: true, align, valign: "middle" },
+    { text: fa ? "قبل از بهینه‌سازی" : "Before", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "بعد از بهینه‌سازی" : "After", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "تغییر" : "Change", is_header: true, align: "center", valign: "middle" }
+  ]];
+  const comparisonNumber = (value: number | null | undefined) => value ?? 0;
+  const comparisonChange = (before: number, after: number, lowerIsBetter = true) => {
+    if (before === 0) return after === 0 ? "0%" : (fa ? "مبنای صفر" : "New baseline");
+    const percent = ((after - before) / Math.abs(before)) * 100;
+    const sign = percent > 0 ? "+" : "";
+    const formatted = sign + percent.toFixed(1) + "%";
+    return lowerIsBetter ? formatted : formatted;
+  };
+  const addComparisonRow = (label: string, before: number, after: number, formatter: (value: number) => string, lowerIsBetter = true) => {
+    const delta = before === 0
+      ? (after === 0 ? "0%" : (fa ? "مبنای صفر" : "New baseline"))
+      : comparisonChange(before, after, lowerIsBetter);
+    comparisonCells.push([
+      { text: label, align, valign: "middle" },
+      { text: formatter(before), align: "center", valign: "middle" },
+      { text: formatter(after), align: "center", valign: "middle" },
+      { text: delta, align: "center", valign: "middle" }
+    ]);
+  };
+  if (hasComparisonWindow && beforeUsage && afterUsage && beforeOptimization && afterOptimization) {
+    const beforeRequests = comparisonNumber(beforeUsage.requests);
+    const afterRequests = comparisonNumber(afterUsage.requests);
+    const beforeTokens = comparisonNumber(beforeUsage.tokens);
+    const afterTokens = comparisonNumber(afterUsage.tokens);
+    const beforeCost = comparisonNumber(beforeUsage.estimated_cost);
+    const afterCost = comparisonNumber(afterUsage.estimated_cost);
+    const beforePriced = comparisonNumber(beforeUsage.priced_requests);
+    const afterPriced = comparisonNumber(afterUsage.priced_requests);
+    addComparisonRow(fa ? "درخواست‌های API" : "API requests", beforeRequests, afterRequests, n);
+    addComparisonRow(fa ? "مجموع توکن مصرفی" : "Total tokens used", beforeTokens, afterTokens, n);
+    addComparisonRow(
+      fa ? "میانگین توکن به‌ازای درخواست" : "Average tokens per request",
+      beforeRequests ? beforeTokens / beforeRequests : 0,
+      afterRequests ? afterTokens / afterRequests : 0,
+      (value) => n(Math.round(value))
+    );
+    addComparisonRow(fa ? "هزینه تخمینی" : "Estimated cost", beforeCost, afterCost, money);
+    addComparisonRow(
+      fa ? "میانگین هزینه هر درخواستِ قیمت‌گذاری‌شده" : "Average cost per priced request",
+      beforePriced ? beforeCost / beforePriced : 0,
+      afterPriced ? afterCost / afterPriced : 0,
+      money
+    );
+    addComparisonRow(fa ? "Cache Hit" : "Cache hits", comparisonNumber(beforeOptimization.cache_hits), comparisonNumber(afterOptimization.cache_hits), n, false);
+    const beforeCacheAttempts = comparisonNumber(beforeOptimization.cache_hits) + comparisonNumber(beforeOptimization.cache_misses);
+    const afterCacheAttempts = comparisonNumber(afterOptimization.cache_hits) + comparisonNumber(afterOptimization.cache_misses);
+    addComparisonRow(
+      fa ? "نرخ موفقیت Cache" : "Cache hit rate",
+      beforeCacheAttempts ? comparisonNumber(beforeOptimization.cache_hits) / beforeCacheAttempts * 100 : 0,
+      afterCacheAttempts ? comparisonNumber(afterOptimization.cache_hits) / afterCacheAttempts * 100 : 0,
+      (value) => value.toFixed(1) + "%"
+    , false);
+    addComparisonRow(fa ? "توکن ذخیره‌شده با Cache" : "Tokens saved by cache", comparisonNumber(beforeOptimization.cached_tokens), comparisonNumber(afterOptimization.cached_tokens), n, false);
+    addComparisonRow(fa ? "توکن ذخیره‌شده با فشرده‌سازی" : "Tokens saved by compaction", comparisonNumber(beforeOptimization.compacted_tokens), comparisonNumber(afterOptimization.compacted_tokens), n, false);
+    addComparisonRow(fa ? "صرفه‌جویی تخمینی" : "Estimated savings", comparisonNumber(beforeOptimization.estimated_saved_cost), comparisonNumber(afterOptimization.estimated_saved_cost), money, false);
+  } else {
+    comparisonCells.push([
+      { text: fa ? "برای مقایسه، حداقل یک دقیقه داده پس از فعال‌شدن نسخه جدید لازم است." : "At least one minute of post-release data is required for comparison.", align, valign: "middle", colspan: 4 }
+    ]);
+  }
+  const comparisonDurationLabel = hasComparisonWindow
+    ? (comparisonDuration / 3600000).toFixed(1) + (fa ? " ساعت" : " hours")
+    : "—";
   const richMessage = {
     blocks: [
       { type: "heading", size: 2, text: (fa ? "📉 گزارش بهینه‌سازی — " : "📉 Optimization report — ") + periodLabel[period] },
       { type: "heading", size: 3, text: fa ? "📊 مصرف و آمار کلی" : "📊 Overall usage & statistics" },
       { type: "table", caption: fa ? "خلاصه مصرف و بهینه‌سازی" : "Usage and optimization summary", is_bordered: true, is_striped: true, is_compact: true, cells: overallCells },
+      { type: "heading", size: 3, text: fa ? "📈 مقایسه قبل و بعد از آخرین بهینه‌سازی" : "📈 Before/after latest optimization" },
+      { type: "paragraph", text: hasComparisonWindow
+        ? (fa ? "نسخه: " : "Release: ") + (latestRelease?.label ?? "—") + " | " +
+          (fa ? "مدت هر بازه: " : "Length of each window: ") + comparisonDurationLabel +
+          (fa ? "؛ بازه قبل بلافاصله پیش از فعال‌سازی و بازه بعد از زمان فعال‌سازی محاسبه شده است." : "; the before window ends at activation and the after window starts at activation.")
+        : (fa ? "هنوز داده کافی پس از آخرین فعال‌سازی برای مقایسه وجود ندارد." : "Not enough post-release data is available yet.") },
+      { type: "table", caption: fa ? "شاخص‌های واقعی قبل و بعد" : "Measured before/after metrics", is_bordered: true, is_striped: true, is_compact: true, cells: comparisonCells },
       { type: "heading", size: 3, text: fa ? "جزئیات مصرف هر مدل" : "Per-model breakdown" },
       { type: "table", caption: fa ? "جدول جزئیات مدل‌ها" : "Per-model details", is_bordered: true, is_striped: true, is_compact: true, cells: modelCells },
       { type: "paragraph", text: fa
