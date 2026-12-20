@@ -2001,8 +2001,8 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
   } else if (data === "admin:panel") {
     if (!isAdmin(env, callback.from.id)) return;
     await tg.editMessageText(chatId, messageId, fa
-      ? "⚙️ پنل مدیریت\\n\\nاز این بخش می‌توانی گزارش مصرف API را مشاهده کنی."
-      : "⚙️ Admin panel\\n\\nView API usage reports from here.", {
+      ? "⚙️ پنل مدیریت\n\nاز این بخش می‌توانی گزارش مصرف API را مشاهده کنی."
+      : "⚙️ Admin panel\n\nView API usage reports from here.", {
         inline_keyboard: [
           [{ text: fa ? "📊 آمار مصرف API" : "📊 API usage analytics", callback_data: "admin:usage:today" }],
           [{ text: tr(lang, "back"), callback_data: "home" }]
