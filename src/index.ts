@@ -1499,17 +1499,22 @@ async function handleActiveChatMessage(
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
     const cacheHit = !!cached;
-    await logOptimizationMetric(
-      env,
-      userId,
-      conversation.model_id,
-      cacheHit ? "cache_hit" : "cache_miss",
-      cacheHit ? ((cached?.input_tokens ?? 0) + (cached?.output_tokens ?? 0)) : 0,
-      cacheHit
-        ? estimateModelCost(conversation.capabilities_json, conversation.provider_name,
-            cached?.input_tokens ?? undefined, cached?.output_tokens ?? undefined)?.cost ?? 0
-        : 0
-    );
+    // A miss is meaningful only when the cache was eligible and actually queried.
+    // Thinking requests and image requests intentionally bypass the response cache;
+    // counting them as misses would inflate the miss rate and mislead the admin report.
+    if (cacheKey) {
+      await logOptimizationMetric(
+        env,
+        userId,
+        conversation.model_id,
+        cacheHit ? "cache_hit" : "cache_miss",
+        cacheHit ? ((cached?.input_tokens ?? 0) + (cached?.output_tokens ?? 0)) : 0,
+        cacheHit
+          ? estimateModelCost(conversation.capabilities_json, conversation.provider_name,
+              cached?.input_tokens ?? undefined, cached?.output_tokens ?? undefined)?.cost ?? 0
+          : 0
+      );
+    }
     let usedProviderName = conversation.provider_name;
     let usedModelId = conversation.model_id;
     let usedProviderKeyId = conversation.provider_key_id;
