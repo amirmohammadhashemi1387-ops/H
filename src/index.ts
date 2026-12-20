@@ -1931,8 +1931,9 @@ async function sendAdminUsage(
     today: fa ? "امروز" : "Today", week: fa ? "۷ روز اخیر" : "Last 7 days",
     month: fa ? "۳۰ روز اخیر" : "Last 30 days", all: fa ? "کل زمان" : "All time"
   };
-  const lines = [
-    (fa ? "📊 گزارش مصرف API — " : "📊 API Usage — ") + periodLabel[period], "",
+  const summaryLines = [
+    (fa ? "📊 گزارش مصرف API — " : "📊 API Usage — ") + periodLabel[period],
+    "",
     (fa ? "درخواست‌ها: " : "Requests: ") + n(summary?.requests),
     (fa ? "موفق: " : "Successful: ") + n(summary?.successes) + " | " +
       (fa ? "ناموفق: " : "Failed: ") + n(summary?.failures),
@@ -1944,21 +1945,33 @@ async function sendAdminUsage(
     (fa ? "تعداد Fallback: " : "Fallback count: ") + n(summary?.fallbacks),
     (fa ? "هزینه تخمینیِ قابل محاسبه: " : "Known estimated cost: ") +
       (summary?.known_cost == null ? (fa ? "نامشخص" : "N/A") : "$" + summary.known_cost.toFixed(6)),
-    (fa ? "درخواست‌های دارای قیمت معتبر: " : "Requests with known pricing: ") + n(summary?.priced_requests),
-    "", fa ? "مصرف مدل‌ها:" : "Model usage:"
+    (fa ? "درخواست‌های دارای قیمت معتبر: " : "Requests with known pricing: ") + n(summary?.priced_requests)
   ];
-  if (models.results.length) {
-    models.results.forEach((row, index) => {
-      lines.push(
-        "",
-        String(index + 1) + ". " + (row.model_id || (fa ? "نامشخص" : "Unknown")),
-        (fa ? "تعداد درخواست: " : "Requests: ") + n(row.requests),
-        (fa ? "توکن مصرف‌شده: " : "Used tokens: ") + n(row.tokens)
-      );
-    });
-  } else {
-    lines.push(fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.");
+  const modelCells: Record<string, unknown>[][] = [[
+    { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
+    { text: fa ? "تعداد درخواست" : "Requests", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "توکن مصرف‌شده" : "Used tokens", is_header: true, align: "center", valign: "middle" },
+    { text: fa ? "Fallback" : "Fallbacks", is_header: true, align: "center", valign: "middle" }
+  ]];
+  for (const row of models.results) {
+    modelCells.push([
+      { text: row.model_id || (fa ? "نامشخص" : "Unknown"), align: fa ? "right" : "left", valign: "middle" },
+      { text: n(row.requests), align: "center", valign: "middle" },
+      { text: n(row.tokens), align: "center", valign: "middle" },
+      { text: n(row.fallbacks), align: "center", valign: "middle" }
+    ]);
   }
+  if (!models.results.length) {
+    modelCells.push([{ text: fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.", align: fa ? "right" : "left", valign: "middle" }, { text: "—" }, { text: "—" }, { text: "—" }]);
+  }
+  const richMessage = {
+    blocks: [
+      { type: "heading", size: 2, text: (fa ? "📊 گزارش مصرف API — " : "📊 API Usage — ") + periodLabel[period] },
+      { type: "paragraph", text: summaryLines.slice(2).join("\\n") },
+      { type: "table", caption: fa ? "جدول مصرف هر مدل" : "Per-model usage", is_bordered: true, is_striped: true, is_compact: true, cells: modelCells }
+    ],
+    is_rtl: fa
+  };
   const keyboard = [
     [
       { text: fa ? "امروز" : "Today", callback_data: "admin:usage:today" },
@@ -1971,7 +1984,7 @@ async function sendAdminUsage(
     [{ text: fa ? "📉 آمار بهینه‌سازی" : "📉 Optimization stats", callback_data: "admin:optimization:" + period }],
     [{ text: fa ? "↩️ پنل مدیریت" : "↩️ Admin panel", callback_data: "admin:panel" }]
   ];
-  await tg.editMessageText(chatId, messageId, lines.join("\n"), { inline_keyboard: keyboard });
+  await tg.editRichMessage(chatId, messageId, richMessage, { inline_keyboard: keyboard });
 }
 
 async function sendAdminOptimization(
