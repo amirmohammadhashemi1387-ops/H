@@ -11,6 +11,8 @@ export interface StoredModelRow {
   confidence: string | null;
   /** 1 when the latest image-generation probe for this model passed. */
   image_verified?: number | null;
+  /** Sanitized reason from the latest failed test, when recorded. */
+  last_error_detail?: string | null;
 }
 
 export function readCapabilities(json: string | null): ModelCapabilities {

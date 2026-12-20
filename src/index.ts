@@ -7,7 +7,7 @@ import {
 import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
-import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
+import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
 import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
@@ -30,6 +30,9 @@ const D1_BATCH_CHUNK_SIZE = 50;
 // models (never probed, or probe failed e.g. free-tier billing) stay hidden.
 const IMAGE_VERIFIED_SQL =
   "(SELECT CASE WHEN (SELECT t.status FROM model_tests t WHERE t.model_id=m.id AND t.test_kind='image' ORDER BY t.id DESC LIMIT 1)='passed' THEN 1 ELSE 0 END) AS image_verified";
+// Sanitized reason from the model's latest failed test (chat or image).
+const LAST_ERROR_SQL =
+  "(SELECT t.error_detail FROM model_tests t WHERE t.model_id=m.id AND t.status='failed' AND t.error_detail IS NOT NULL ORDER BY t.id DESC LIMIT 1) AS last_error_detail";
 
 /** Unverified image models are hidden from every catalog; only counts show. */
 function isHiddenUnverifiedImageRow(row: StoredModelRow): boolean {
@@ -115,6 +118,17 @@ function getModelKeyboard(
   return { inline_keyboard: inlineKeyboard };
 }
 
+/** Most frequent sanitized failure reason among this connection's models. */
+function mostCommonError(rows: StoredModelRow[]): string | undefined {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (row.status === "unavailable" && row.last_error_detail) {
+      counts.set(row.last_error_detail, (counts.get(row.last_error_detail) ?? 0) + 1);
+    }
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+}
+
 async function sendModelCatalogPage(
   env: Env,
   tg: TelegramApi,
@@ -128,7 +142,7 @@ async function sendModelCatalogPage(
   const result = providerKeyId
     ? await env.DB.prepare(
       "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, " +
-      "k.status AS key_status, c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + " " +
+      "k.status AS key_status, c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + ", " + LAST_ERROR_SQL + " " +
       "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
       "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
       "WHERE k.user_id=? AND m.provider_key_id=? " +
@@ -181,7 +195,8 @@ async function sendModelCatalogPage(
     failed: apiChatRows.filter((row) => row.status === "unavailable").length,
     nonChat: result.results.length - apiChatRows.length,
     imageTotal: apiImageRows.length,
-    imageVerified: apiImageRows.filter((row) => isVerifiedImageModel(row)).length
+    imageVerified: apiImageRows.filter((row) => isVerifiedImageModel(row)).length,
+    topError: mostCommonError(result.results)
   } : undefined;
   await tg.editRichMessage(
     chatId,
@@ -197,7 +212,7 @@ function buildModelCatalogMessage(
   includeProgress = false,
   totalCount = rows.length,
   page = 0,
-  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number }
+  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string }
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
@@ -242,7 +257,8 @@ function buildModelCatalogMessage(
         (row.status === "available" && caps.outputModalities.includes("image") && !caps.canChat
           ? (fa ? "🟢 تست ساخت تصویر: موفق" : "🟢 Image test: passed") :
           row.status === "available" ? (fa ? "🟢 تست پاسخ: موفق" : "🟢 Reply test: passed") :
-          row.status === "unavailable" ? (fa ? "🔴 تست پاسخ: ناموفق" : "🔴 Reply test: failed") :
+          row.status === "unavailable" ? (fa ? "🔴 تست ناموفق" : "🔴 Test failed") +
+            (row.last_error_detail ? ": " + row.last_error_detail.slice(0, 110) : "") :
           row.status === "not_chat" ? (fa ? "⚪ غیرچتی" : "⚪ Non-chat") :
           (fa ? "🟡 تست‌نشده" : "🟡 Not tested")), align: fa ? "right" : "left", valign: "middle" },
       { text: inputOutput, align: fa ? "right" : "left", valign: "middle" },
@@ -265,7 +281,15 @@ function buildModelCatalogMessage(
             ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی` +
               (testSummary.imageTotal ? `\nمدل‌های تصویرساز: ${testSummary.imageVerified ?? 0} تأییدشده از ${testSummary.imageTotal} مدل شناسایی‌شده (بقیه تست ساخت تصویر را رد کردند و نمایش داده نمی‌شوند)` : "")
             : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat` +
-              (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : ""))
+              (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : "")) +
+            (testSummary.topError
+              ? (fa ? "\nدلیل رایج ناموفق بودن تست‌ها: " : "\nMost common test failure: ") + testSummary.topError +
+                (/HTTP 401|HTTP 403|authentication|permission/i.test(testSummary.topError)
+                  ? (fa
+                      ? "\nبه نظر می‌رسد توکن اجازه اجرای مدل ندارد؛ برای Cloudflare توکن Workers AI با دسترسی Read و Write و Account ID درست لازم است."
+                      : "\nThis looks like a token permission problem: for Cloudflare, use a Workers AI API token with Read and Write access and the matching Account ID.")
+                  : "")
+              : "")
         : (fa ? "مدل‌های تأییدشده: " : "Approved models: ") + String(totalCount)
     },
     {
@@ -441,6 +465,7 @@ async function testDiscoveredModels(
     const startedAt = Date.now();
     let status = "failed";
     let errorCode: string | null = null;
+    let errorDetail: string | null = null;
     try {
       const capabilities = capsOf(model);
       const tokenBudget = provider === "gemini" ? 128 :
@@ -473,6 +498,7 @@ async function testDiscoveredModels(
     } catch (error) {
       failed++;
       const message = error instanceof Error ? error.message : "unknown_error";
+      errorDetail = sanitizeErrorDetail(error);
       errorCode = /HTTP 401|HTTP 403/i.test(message) ? "auth_error"
         : /HTTP 404/i.test(message) ? "model_not_found"
         : /HTTP 429|rate.?limit/i.test(message) ? "rate_limited"
@@ -488,8 +514,8 @@ async function testDiscoveredModels(
           "UPDATE models SET status=? WHERE id=?"
         ).bind(status === "passed" ? "available" : "unavailable", model.id),
         env.DB.prepare(
-          "INSERT INTO model_tests (model_id, status, latency_ms, error_code, test_kind) VALUES (?, ?, ?, ?, 'chat')"
-        ).bind(model.id, status, Math.max(0, Date.now() - startedAt), errorCode)
+          "INSERT INTO model_tests (model_id, status, latency_ms, error_code, test_kind, error_detail) VALUES (?, ?, ?, ?, 'chat', ?)"
+        ).bind(model.id, status, Math.max(0, Date.now() - startedAt), errorCode, errorDetail)
       ]);
     } catch (error) {
       persistenceFailed = true;
@@ -522,8 +548,8 @@ async function testDiscoveredModels(
     try {
       const statements = [
         env.DB.prepare(
-          "INSERT INTO model_tests (model_id, status, latency_ms, error_code, test_kind) VALUES (?, ?, ?, ?, 'image')"
-        ).bind(model.id, probe.status, probe.latencyMs, probe.errorCode)
+          "INSERT INTO model_tests (model_id, status, latency_ms, error_code, test_kind, error_detail) VALUES (?, ?, ?, ?, 'image', ?)"
+        ).bind(model.id, probe.status, probe.latencyMs, probe.errorCode, probe.errorDetail)
       ];
       // Image-only models mirror probe outcome in models.status. A model
       // that is also chat-capable keeps the status its chat test decides;

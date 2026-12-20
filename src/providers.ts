@@ -390,7 +390,9 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
       /^(image|image generation|image-generation|text to image|text-to-image|text2image)$/i.test(value)
     );
     const taskText = [modality, task, ...tags].join(" ").toLowerCase();
-    const isImage = imageTask || /flux|stable[ -]diffusion|text-to-image/i.test(id + " " + displayName);
+    // Deepgram "flux" is speech recognition, not FLUX image generation.
+    const isImage = (imageTask || /flux|stable[ -]diffusion|text-to-image/i.test(id + " " + displayName)) &&
+      !/deepgram/i.test(id + " " + displayName);
     const isEmbedding = /embedding|embed|\bbge[-/]|\be5[-/]|\bgte[-/]/i.test(taskText + " " + id);
     const isRerank = /rerank|re-rank/i.test(taskText + " " + id);
     const isTranslation = /translat|indictrans|nllb|m2m100|seamless-m4t/i.test(taskText + " " + id);
@@ -563,7 +565,11 @@ export async function generateCloudflareImage(
       const payload = getObject(await response.json());
       const errors = Array.isArray(payload?.errors) ? payload.errors : [];
       const first = getObject(errors[0]);
-      if (typeof first?.message === "string") detail = first.message.slice(0, 300);
+      if (typeof first?.message === "string") {
+        detail = "HTTP " + response.status + ": " +
+          (typeof first.code === "number" ? "[" + first.code + "] " : "") +
+          first.message.slice(0, 300);
+      }
     } catch { /* Keep the status-based message. */ }
     throw new Error(detail);
   }
