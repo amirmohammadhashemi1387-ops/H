@@ -1385,7 +1385,13 @@ async function handleActiveChatMessage(
     maxOutputTokens,
     maxTurns: 12
   });
-  const requestHistory = optimized.history.length ? optimized.history : history.slice(-1);
+  const requestHistory = optimized.history;
+  if (!requestHistory.length) {
+    await tg.sendMessage(chatId, language === "fa"
+      ? "این پیام یا تصویر از بودجه ورودی مدل انتخاب‌شده بزرگ‌تر است. لطفاً تصویر کوچک‌تری بفرست یا پیام را کوتاه‌تر کن."
+      : "This message or image exceeds the selected model's input budget. Send a smaller image or shorten the message.");
+    return true;
+  }
   if (optimized.droppedTurns > 0) {
     console.log("Prompt context optimized:", {
       model: conversation.model_id,
@@ -1514,9 +1520,8 @@ async function handleActiveChatMessage(
               maxOutputTokens: backupMaxOutput,
               maxTurns: 12
             });
-            const backupHistory = backupOptimized.history.length
-              ? backupOptimized.history
-              : history.slice(-1);
+            const backupHistory = backupOptimized.history;
+            if (!backupHistory.length) continue;
             const backupResult = await generateTextReply(
               backup.provider_name,
               backup.base_url,
