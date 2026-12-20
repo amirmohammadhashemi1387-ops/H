@@ -12,7 +12,8 @@ const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   anthropic: { label: "Anthropic", baseUrl: "https://api.anthropic.com/v1" },
   deepseek: { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
   openrouter: { label: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
-  groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1" }
+  groq: { label: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
+  litellm: { label: "LiteLLM Proxy", baseUrl: "" }
 };
 
 type ReportStatus = "done" | "running" | "waiting" | "failed" | "skipped";
@@ -282,6 +283,12 @@ function getModelKeyboard(
   const pageCallbackPrefix = providerKeyId
     ? "models:keypage:" + providerKeyId + ":"
     : "models:page:";
+  if (!providerKeyId) {
+    inlineKeyboard.unshift([{
+      text: fa ? "✨ انتخاب هوشمند مدل" : "✨ Smart model selection",
+      callback_data: "models:smart"
+    }]);
+  }
   inlineKeyboard.push([{
     text: fa ? "🖼️ مدل‌های تصویرساز" : "🖼️ Image generation models",
     callback_data: "models:images"
@@ -414,7 +421,8 @@ function buildModelCatalogMessage(
         openrouter: "OpenRouter",
         groq: "Groq",
         cloudflare: "Cloudflare Workers AI",
-        custom: fa ? "سفارشی" : "Custom"
+        custom: fa ? "سفارشی" : "Custom",
+        litellm: "LiteLLM Proxy"
       } as Record<string, string>)[(row.provider_name ?? "").toLowerCase()] ?? row.provider_name ?? "—",
         align: fa ? "right" : "left", valign: "middle" },
       { text: displayName + "\n" +
@@ -832,7 +840,7 @@ async function verifyKeyAndReport(
     return;
   }
 
-  const check = provider === "custom"
+  const check = provider === "custom" || provider === "litellm"
     ? await checkCustomProviderAndDiscoverModels(baseUrl, apiKey)
     : provider === "cloudflare"
       ? await checkCloudflareProviderAndDiscoverModels(baseUrl, apiKey)
@@ -947,6 +955,191 @@ interface ChatModelRecord {
   capabilities_json: string | null;
 }
 
+interface RankedChatModel extends ChatModelRecord {
+  api_key_ciphertext: string;
+  api_key_iv: string;
+  avg_latency_ms: number | null;
+  usage_reliability: number | null;
+  test_latency_ms: number | null;
+  test_reliability: number | null;
+  route_score: number;
+}
+
+function clamp01(value: number): number {
+  return Math.max(0, Math.min(1, value));
+}
+
+/**
+ * Converts known provider catalogue prices to USD per million tokens.
+ * OpenRouter publishes raw USD-per-token decimals; other formats must
+ * explicitly state their 1K/1M unit before they are trusted.
+ */
+function parseUsdPerMillion(price: string | undefined, provider: string): number | undefined {
+  if (!price) return undefined;
+  const match = price.match(/(?:USD\\s*|\\$\\s*)?([0-9]+(?:\\.[0-9]+)?)/i);
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount < 0) return undefined;
+  if (/1\\s*m(?:illion)?/i.test(price)) return amount;
+  if (/1\\s*k|thousand/i.test(price)) return amount * 1000;
+  if (provider === "openrouter" && /^\\s*\\$?\\s*[0-9]*\\.?[0-9]+\\s*$/.test(price)) {
+    return amount * 1_000_000;
+  }
+  return undefined;
+}
+
+function getModelRates(capabilitiesJson: string | null, provider: string) {
+  const caps = readCapabilities(capabilitiesJson);
+  const input = parseUsdPerMillion(caps.promptPrice, provider);
+  const output = parseUsdPerMillion(caps.completionPrice, provider);
+  return input !== undefined && output !== undefined ? { input, output } : null;
+}
+
+function estimateModelCost(
+  capabilitiesJson: string | null,
+  provider: string,
+  inputTokens: number | undefined,
+  outputTokens: number | undefined
+): { cost: number; source: string } | null {
+  if (inputTokens === undefined || outputTokens === undefined) return null;
+  const rates = getModelRates(capabilitiesJson, provider);
+  if (!rates) return null;
+  const cost = (inputTokens * rates.input + outputTokens * rates.output) / 1_000_000;
+  if (!Number.isFinite(cost) || cost < 0) return null;
+  return { cost: Math.round(cost * 1_000_000_000) / 1_000_000_000, source: "provider_catalog" };
+}
+
+function scoreChatModel(row: Omit<RankedChatModel, "route_score">): number {
+  const caps = readCapabilities(row.capabilities_json);
+  const reliability = clamp01(
+    row.usage_reliability ?? row.test_reliability ?? 0.82
+  );
+  const contextScore = clamp01((caps.contextWindow ?? 8192) / 131072);
+  const metadataScore =
+    (caps.confidence === "provider" ? 1 : caps.confidence === "inferred" ? 0.72 : 0.45) * 0.5 +
+    contextScore * 0.25 +
+    (caps.features.includes("reasoning") ? 1 : 0.45) * 0.25;
+  // This is a capability/reliability estimate, not a benchmark of model intelligence.
+  const qualityScore = reliability * 0.65 + metadataScore * 0.35;
+  const latency = row.avg_latency_ms ?? row.test_latency_ms;
+  const speedScore = latency && latency > 0
+    ? clamp01(10000 / Math.max(1000, latency))
+    : 0.55;
+  const rates = getModelRates(row.capabilities_json, row.provider_name);
+  const averageRate = rates ? (rates.input + rates.output) / 2 : undefined;
+  const costScore = averageRate !== undefined
+    ? clamp01(1 - Math.log10(1 + averageRate) / 3)
+    : 0.5;
+  return qualityScore * 0.45 + speedScore * 0.30 + costScore * 0.25;
+}
+
+async function rankChatModels(
+  env: Env,
+  userId: number,
+  excludedProviderKeyId?: string,
+  excludedModelId?: string,
+  requiredImageCount = 0
+): Promise<RankedChatModel[]> {
+  const result = await env.DB.prepare(
+    "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
+    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, c.capabilities_json, " +
+    "(SELECT AVG(ul.latency_ms) FROM usage_logs ul WHERE ul.provider_key_id=k.id AND ul.model_id=m.model_id " +
+    "AND ul.request_status='success' AND ul.latency_ms IS NOT NULL) AS avg_latency_ms, " +
+    "(SELECT AVG(CASE WHEN ul.request_status='success' THEN 1.0 ELSE 0.0 END) FROM usage_logs ul " +
+    "WHERE ul.provider_key_id=k.id AND ul.model_id=m.model_id) AS usage_reliability, " +
+    "(SELECT AVG(mt.latency_ms) FROM model_tests mt WHERE mt.model_id=m.id AND mt.status='passed') AS test_latency_ms, " +
+    "(SELECT AVG(CASE WHEN mt.status='passed' THEN 1.0 ELSE 0.0 END) FROM model_tests mt WHERE mt.model_id=m.id) AS test_reliability " +
+    "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
+    "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
+    "WHERE k.user_id=? AND k.status='saved' AND m.status='available' " +
+    "AND (? IS NULL OR NOT (k.id=? AND m.model_id=?)) " +
+    "ORDER BY m.id DESC LIMIT 150"
+  ).bind(
+    userId,
+    excludedProviderKeyId ?? null,
+    excludedProviderKeyId ?? null,
+    excludedModelId ?? null
+  ).all<{
+    id: number;
+    model_id: string;
+    display_name: string | null;
+    provider_key_id: string;
+    provider_name: string;
+    base_url: string;
+    key_status: string;
+    api_key_ciphertext: string;
+    api_key_iv: string;
+    capabilities_json: string | null;
+    avg_latency_ms: number | null;
+    usage_reliability: number | null;
+    test_latency_ms: number | null;
+    test_reliability: number | null;
+  }>();
+
+  return result.results
+    .filter((row) => {
+      const caps = readCapabilities(row.capabilities_json);
+      return caps.canChat &&
+        (requiredImageCount === 0 || (
+          caps.inputModalities.includes("image") &&
+          requiredImageCount <= (caps.maxImagesPerRequest ?? 3)
+        ));
+    })
+    .map((row) => {
+      const candidate = { ...row, route_score: 0 };
+      candidate.route_score = scoreChatModel(candidate);
+      return candidate;
+    })
+    .sort((a, b) => b.route_score - a.route_score);
+}
+
+async function logModelRequest(
+  env: Env,
+  userId: number,
+  model: {
+    provider_key_id: string;
+    model_id: string;
+    provider_name: string;
+    capabilities_json: string | null;
+  },
+  status: "success" | "failed",
+  latencyMs: number,
+  inputTokens?: number,
+  outputTokens?: number,
+  usedFallback = false
+): Promise<void> {
+  const cost = status === "success"
+    ? estimateModelCost(model.capabilities_json, model.provider_name, inputTokens, outputTokens)
+    : null;
+  try {
+    await env.DB.prepare(
+      "INSERT INTO usage_logs " +
+      "(user_id, provider_key_id, model_id, input_tokens, output_tokens, estimated_cost, latency_ms, request_status, cost_source, used_fallback) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    ).bind(
+      userId,
+      model.provider_key_id,
+      model.model_id,
+      inputTokens ?? null,
+      outputTokens ?? null,
+      cost?.cost ?? null,
+      Math.max(0, Math.floor(latencyMs)),
+      status,
+      cost?.source ?? null,
+      usedFallback ? 1 : 0
+    ).run();
+  } catch (error) {
+    // Metrics must never turn a successful model response into a failed chat.
+    console.warn("Could not save model usage metrics:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+function shouldTryFallback(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (/HTTP\\s+(401|403)\\b/i.test(message)) return false;
+  return /HTTP\\s+(408|409|425|429|5\\d\\d)\\b|timeout|timed out|could not be reached|provider returned an unreadable response|model returned no text/i.test(message);
+}
+
 async function startModelChat(
   env: Env,
   tg: TelegramApi,
@@ -984,7 +1177,7 @@ async function startModelChat(
       : "This model is not suitable for text chat.\nInput: " + input + "\nOutput: " + output);
     return;
   }
-  if (!["openai", "gemini", "anthropic", "deepseek", "openrouter", "groq", "custom", "cloudflare"].includes(model.provider_name)) {
+  if (!["openai", "gemini", "anthropic", "deepseek", "openrouter", "groq", "custom", "litellm", "cloudflare"].includes(model.provider_name)) {
     await tg.sendMessage(chatId, fa
       ? "گفتگو با این ارائه‌دهنده هنوز فعال نشده است."
       : "Chat is not enabled for this provider yet.");
@@ -1233,6 +1426,11 @@ async function handleActiveChatMessage(
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
     const cacheHit = !!cached;
+    let usedProviderName = conversation.provider_name;
+    let usedModelId = conversation.model_id;
+    let usedProviderKeyId = conversation.provider_key_id;
+    let usedCapabilitiesJson = conversation.capabilities_json;
+    let usedFallback = false;
 
     if (cached) {
       responseText = cached.response_text;
@@ -1241,25 +1439,139 @@ async function handleActiveChatMessage(
         model: conversation.model_id
       });
     } else {
-      const apiKey = await decryptSecret(
-        conversation.api_key_ciphertext,
-        conversation.api_key_iv,
-        env.ENCRYPTION_MASTER_KEY
-      );
-      const result = await generateTextReply(
-        conversation.provider_name,
-        conversation.base_url,
-        apiKey,
-        conversation.model_id,
-        requestHistory,
-        language,
-        maxOutputTokens
-      );
+      let result: Awaited<ReturnType<typeof generateTextReply>> | null = null;
+      let lastError: unknown;
+      const primaryStartedAt = Date.now();
+      try {
+        const apiKey = await decryptSecret(
+          conversation.api_key_ciphertext,
+          conversation.api_key_iv,
+          env.ENCRYPTION_MASTER_KEY
+        );
+        result = await generateTextReply(
+          conversation.provider_name,
+          conversation.base_url,
+          apiKey,
+          conversation.model_id,
+          requestHistory,
+          language,
+          maxOutputTokens
+        );
+        await logModelRequest(
+          env, userId, {
+            provider_key_id: conversation.provider_key_id,
+            model_id: conversation.model_id,
+            provider_name: conversation.provider_name,
+            capabilities_json: conversation.capabilities_json
+          },
+          "success",
+          Date.now() - primaryStartedAt,
+          result.inputTokens,
+          result.outputTokens
+        );
+      } catch (error) {
+        lastError = error;
+        await logModelRequest(
+          env, userId, {
+            provider_key_id: conversation.provider_key_id,
+            model_id: conversation.model_id,
+            provider_name: conversation.provider_name,
+            capabilities_json: conversation.capabilities_json
+          },
+          "failed",
+          Date.now() - primaryStartedAt
+        );
+      }
+
+      if (!result && shouldTryFallback(lastError)) {
+        await tg.editMessageText(chatId, progress.message_id, language === "fa"
+          ? "⚠️ مدل فعلی پاسخ نداد؛ در حال امتحان مدل‌های جایگزین متصل به حساب تو..."
+          : "⚠️ The selected model failed. Trying your other verified chat models...");
+        const imageCount = requestHistory.reduce(
+          (sum, turn) => sum + (turn.attachments?.length ?? 0), 0
+        );
+        const backups = await rankChatModels(
+          env,
+          userId,
+          conversation.provider_key_id,
+          conversation.model_id,
+          imageCount
+        );
+        for (const backup of backups.slice(0, 3)) {
+          const attemptStartedAt = Date.now();
+          try {
+            const backupKey = await decryptSecret(
+              backup.api_key_ciphertext,
+              backup.api_key_iv,
+              env.ENCRYPTION_MASTER_KEY
+            );
+            const backupCapabilities = readCapabilities(backup.capabilities_json);
+            const backupMaxOutput = Math.max(
+              64,
+              Math.min(backupCapabilities.maxOutputTokens ?? 1200, 1200)
+            );
+            const backupOptimized = compactChatHistory(history, {
+              contextWindow: backupCapabilities.contextWindow,
+              maxOutputTokens: backupMaxOutput,
+              maxTurns: 12
+            });
+            const backupHistory = backupOptimized.history.length
+              ? backupOptimized.history
+              : history.slice(-1);
+            const backupResult = await generateTextReply(
+              backup.provider_name,
+              backup.base_url,
+              backupKey,
+              backup.model_id,
+              backupHistory,
+              language,
+              backupMaxOutput
+            );
+            await logModelRequest(
+              env, userId, {
+                provider_key_id: backup.provider_key_id,
+                model_id: backup.model_id,
+                provider_name: backup.provider_name,
+                capabilities_json: backup.capabilities_json
+              },
+              "success",
+              Date.now() - attemptStartedAt,
+              backupResult.inputTokens,
+              backupResult.outputTokens,
+              true
+            );
+            result = backupResult;
+            usedProviderName = backup.provider_name;
+            usedModelId = backup.model_id;
+            usedProviderKeyId = backup.provider_key_id;
+            usedCapabilitiesJson = backup.capabilities_json;
+            usedFallback = true;
+            break;
+          } catch (backupError) {
+            lastError = backupError;
+            await logModelRequest(
+              env, userId, {
+                provider_key_id: backup.provider_key_id,
+                model_id: backup.model_id,
+                provider_name: backup.provider_name,
+                capabilities_json: backup.capabilities_json
+              },
+              "failed",
+              Date.now() - attemptStartedAt,
+              undefined,
+              undefined,
+              true
+            );
+          }
+        }
+      }
+
+      if (!result) throw lastError instanceof Error ? lastError : new Error("The model request failed.");
       responseText = result.text;
       inputTokens = result.inputTokens;
       outputTokens = result.outputTokens;
 
-      if (cacheKey) {
+      if (cacheKey && !usedFallback) {
         await writeChatResponseCache(env.DB, cacheKey, userId, conversation.provider_key_id, result);
       }
     }
@@ -1268,25 +1580,22 @@ async function handleActiveChatMessage(
       "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'assistant', ?)"
     ).bind(crypto.randomUUID(), conversation.id, responseText).run();
     await env.DB.prepare(
-      "UPDATE conversations SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?"
-    ).bind(conversation.id).run();
-
-    // Cached replies do not create provider usage; only billable calls are logged.
-    if (!cacheHit && (inputTokens !== undefined || outputTokens !== undefined)) {
-      await env.DB.prepare(
-        "INSERT INTO usage_logs (user_id, provider_key_id, model_id, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?)"
-      ).bind(
-        userId,
-        conversation.provider_key_id,
-        conversation.model_id,
-        inputTokens ?? null,
-        outputTokens ?? null
-      ).run();
-    }
+      "UPDATE conversations SET provider_key_id=?, provider_name=?, model_id=?, " +
+      "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=?"
+    ).bind(
+      usedProviderKeyId,
+      usedProviderName,
+      usedModelId,
+      conversation.id,
+      userId
+    ).run();
 
     const [firstChunk, ...remainingChunks] = splitTelegramText(responseText);
     if (firstChunk !== undefined) {
-      await tg.editMessageText(chatId, progress.message_id, firstChunk);
+      const finalText = usedFallback
+        ? (language === "fa" ? "✅ پاسخ از مدل جایگزین دریافت شد.\n\n" : "✅ Replied using a fallback model.\n\n") + firstChunk
+        : firstChunk;
+      await tg.editMessageText(chatId, progress.message_id, finalText);
       for (const chunk of remainingChunks) {
         await tg.sendMessage(chatId, chunk);
       }
@@ -1486,14 +1795,14 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
         : "Send your 32-character Cloudflare Account ID.", {
           inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
         });
-    } else if (provider === "custom") {
+    } else if (provider === "custom" || provider === "litellm") {
       await env.DB.prepare(
-        "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_base_url', 'custom', NULL) " +
-        "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_base_url', provider='custom', base_url=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-      ).bind(String(callback.from.id)).run();
-      await tg.editMessageText(chatId, messageId, fa
-        ? "Base URL را با https:// ارسال کن. آدرس‌های داخلی و localhost پذیرفته نمی‌شوند."
-        : "Send the HTTPS Base URL. Local and private network hosts are blocked.", {
+        "INSERT INTO user_sessions (telegram_id, step, provider, base_url) VALUES (?, 'awaiting_base_url', ?, NULL) " +
+        "ON CONFLICT(telegram_id) DO UPDATE SET step='awaiting_base_url', provider=excluded.provider, base_url=NULL, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+      ).bind(String(callback.from.id), provider).run();
+      await tg.editMessageText(chatId, messageId, provider === "litellm"
+        ? (fa ? "آدرس LiteLLM Proxy را بفرست (مثلاً https://gateway.example.com/v1). سپس Virtual Key را ارسال کن؛ کلید Master را استفاده نکن." : "Send your LiteLLM Proxy Base URL (for example https://gateway.example.com/v1), then send a Virtual Key. Do not use the master key.")
+        : (fa ? "Base URL را با https:// ارسال کن. آدرس‌های داخلی و localhost پذیرفته نمی‌شوند." : "Send the HTTPS Base URL. Local and private network hosts are blocked."), {
           inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
         });
     } else if (PROVIDERS[provider]) {
@@ -1657,6 +1966,26 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
         });
     } else {
       await sendModelCatalogPage(env, tg, chatId, messageId, user.id, lang, 0);
+    }
+  } else if (data === "models:smart" && user) {
+    const ranked = await rankChatModels(env, user.id);
+    const selected = ranked[0];
+    if (!selected) {
+      await tg.editMessageText(chatId, messageId, fa
+        ? "مدل گفت‌وگویی تأییدشده‌ای برای انتخاب هوشمند پیدا نشد. ابتدا یک ارائه‌دهنده را متصل و مدل‌هایش را آزمایش کن."
+        : "No verified chat model is available for smart selection. Connect a provider and test its models first.", {
+          inline_keyboard: [[{ text: tr(lang, "back"), callback_data: "home" }]]
+        });
+    } else {
+      const caps = readCapabilities(selected.capabilities_json);
+      const latency = selected.avg_latency_ms ?? selected.test_latency_ms;
+      const latencyText = latency ? `${Math.round(latency)} ms` : (fa ? "داده کافی نیست" : "not enough data");
+      await tg.editMessageText(chatId, messageId, fa
+        ? `✨ انتخاب هوشمند مدل\n\n${selected.display_name || selected.model_id}\nارائه‌دهنده: ${selected.provider_name}\nامتیاز مسیریابی: ${Math.round(selected.route_score * 100)}/100\nسرعت ثبت‌شده: ${latencyText}\nارزیابی: ترکیبی از پایداری، قابلیت‌ها، سرعت و قیمت کاتالوگ (در صورت وجود).`
+        : `✨ Smart model selection\n\n${selected.display_name || selected.model_id}\nProvider: ${selected.provider_name}\nRouting score: ${Math.round(selected.route_score * 100)}/100\nRecorded latency: ${latencyText}\nRanking combines reliability, declared capabilities, latency and catalogue pricing when available.`, {
+          inline_keyboard: [[{ text: fa ? "💬 شروع گفتگو با این مدل" : "💬 Start chat with this model", callback_data: "model:chat:" + String(selected.id) }],
+            [{ text: tr(lang, "back"), callback_data: "models:list" }]]
+        });
     }
   } else if (data === "models:images" && user) {
     await sendImageModelCatalog(env, tg, chatId, messageId, user.id, lang);
