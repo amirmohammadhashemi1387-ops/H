@@ -8,11 +8,15 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "db:local": "wrangler d1 migrations apply api-getaway-db --local",
-    "db:remote": "wrangler d1 migrations apply api-getaway-db --remote"
+    "db:remote": "wrangler d1 migrations apply api-getaway-db --remote",
+    "test": "node --test \"test/*.test.mjs\""
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
     "typescript": "^5.9.3",
     "wrangler": "^4.50.0"
+  },
+  "engines": {
+    "node": ">=22.18"
   }
 }
