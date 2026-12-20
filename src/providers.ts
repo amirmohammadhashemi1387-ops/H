@@ -1,9 +1,9 @@
-import { validateBaseUrl } from "./security";
-import { isImageGenerationModelName } from "./image-models";
-import { inferCapabilities } from "./model-capabilities";
-export { inferCapabilities } from "./model-capabilities";
+import { validateBaseUrl } from "./security.ts";
+import { isImageGenerationModelName } from "./image-models.ts";
+import { inferCapabilities } from "./model-capabilities.ts";
+export { inferCapabilities } from "./model-capabilities.ts";
 
-export { isImageGenerationModelName } from "./image-models";
+export { isImageGenerationModelName } from "./image-models.ts";
 
 export type ModelCapabilityConfidence = "provider" | "inferred" | "unknown";
 
