@@ -8,9 +8,7 @@
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
     "db:local": "wrangler d1 migrations apply api-getaway-db --local",
-    "db:remote": "wrangler d1 migrations apply api-getaway-db --remote",
-    "db:preview:list": "wrangler d1 migrations list PREVIEW_DB --remote --config wrangler.preview-migrations.toml",
-    "db:preview": "wrangler d1 migrations apply PREVIEW_DB --remote --config wrangler.preview-migrations.toml"
+    "db:remote": "wrangler d1 migrations apply api-getaway-db --remote"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
