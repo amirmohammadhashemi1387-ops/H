@@ -12,6 +12,20 @@ import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from 
 
 const MAX_NEW_LITELLM_MODELS_PER_VERIFY = 8;
 const LIVE_REPORT_MIN_EDIT_INTERVAL_MS = 1500;
+// D1 allows at most 100 bound parameters per query and prefers smaller write
+// transactions, so model catalogue writes are split into bounded batches.
+const D1_BATCH_CHUNK_SIZE = 50;
+
+async function runBatchedStatements(
+  db: Env["DB"],
+  statements: D1PreparedStatement[],
+  chunkSize = D1_BATCH_CHUNK_SIZE
+): Promise<void> {
+  for (let offset = 0; offset < statements.length; offset += chunkSize) {
+    const chunk = statements.slice(offset, offset + chunkSize);
+    if (chunk.length) await db.batch(chunk);
+  }
+}
 
 const PROVIDERS: Record<string, { label: string; baseUrl: string }> = {
   openai: { label: "OpenAI", baseUrl: "https://api.openai.com/v1" },
@@ -588,7 +602,7 @@ async function testDiscoveredModels(
   let batchCompleted = 0;
 
   if (nonChatModels.length) {
-    await env.DB.batch(nonChatModels.map((model) => env.DB.prepare(
+    await runBatchedStatements(env.DB, nonChatModels.map((model) => env.DB.prepare(
       "UPDATE models SET status='not_chat' WHERE id=?"
     ).bind(model.id)));
   }
@@ -962,7 +976,7 @@ async function verifyKeyAndReport(
               .bind(error.partial.teamId, keyId, userId).run();
           }
           if (error.partial.registeredAliases.length) {
-            await env.DB.batch(error.partial.registeredAliases.map((item) => {
+            await runBatchedStatements(env.DB, error.partial.registeredAliases.map((item) => {
               const discovered = check.models.find((model) => model.id === item.modelId);
               return env.DB.prepare(
                 "INSERT INTO models (provider_key_id, model_id, display_name, status, last_discovered_at, litellm_model_alias) " +
@@ -1005,24 +1019,29 @@ async function verifyKeyAndReport(
           "status='untested', last_discovered_at=excluded.last_discovered_at"
         ).bind(keyId, model.id, model.displayName)
       );
-      await env.DB.batch(statements);
+      await runBatchedStatements(env.DB, statements);
       if (centralRouting?.registeredAliases.length) {
-        await env.DB.batch(centralRouting.registeredAliases.map((item) => env.DB.prepare(
+        await runBatchedStatements(env.DB, centralRouting.registeredAliases.map((item) => env.DB.prepare(
           "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
         ).bind(item.alias, keyId, item.modelId)));
       }
 
-      // Remove models no longer advertised by the provider so the report is current.
-      const currentModelIds = check.models.map((model) => model.id);
-      const placeholders = currentModelIds.map(() => "?").join(", ");
-      await env.DB.prepare(
-        "DELETE FROM models WHERE provider_key_id=? AND model_id NOT IN (" + placeholders + ")"
-      ).bind(keyId, ...currentModelIds).run();
-
       const storedModels = await env.DB.prepare(
         "SELECT id, model_id FROM models WHERE provider_key_id=?"
       ).bind(keyId).all<{ id: number; model_id: string }>();
+      // Remove models no longer advertised by the provider so the report is current.
+      // The diff is computed in JS and each stale row is deleted by primary key so
+      // no query ever binds more than one model ID (D1 caps bound parameters at 100).
+      const currentModelIdSet = new Set(check.models.map((model) => model.id));
+      const staleModels = storedModels.results.filter((stored) => !currentModelIdSet.has(stored.model_id));
+      if (staleModels.length) {
+        await runBatchedStatements(env.DB, staleModels.map((stale) =>
+          env.DB.prepare("DELETE FROM models WHERE id=?").bind(stale.id)
+        ));
+      }
+
       const capabilityStatements = storedModels.results.flatMap((stored) => {
+        if (!currentModelIdSet.has(stored.model_id)) return [];
         const discovered = check.models.find((model) => model.id === stored.model_id);
         if (!discovered) return [];
         return [env.DB.prepare(
@@ -1035,7 +1054,7 @@ async function verifyKeyAndReport(
           discovered.capabilities.confidence
         )];
       });
-      if (capabilityStatements.length) await env.DB.batch(capabilityStatements);
+      await runBatchedStatements(env.DB, capabilityStatements);
 
       const continuationPayload: ModelTestContinuationPayload = {
         chatId,
@@ -1190,7 +1209,7 @@ async function ensureLiteLLMModelsProvisioned(
       ).bind(provisioned.teamId, providerKeyId, userId).run();
     }
     if (provisioned.registeredAliases.length) {
-      await env.DB.batch(provisioned.registeredAliases.map((item) => env.DB.prepare(
+      await runBatchedStatements(env.DB, provisioned.registeredAliases.map((item) => env.DB.prepare(
         "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
       ).bind(item.alias, providerKeyId, item.modelId)));
       for (const item of provisioned.registeredAliases) {
@@ -1211,7 +1230,7 @@ async function ensureLiteLLMModelsProvisioned(
             .bind(error.partial.teamId, providerKeyId, userId).run();
         }
         if (error.partial.registeredAliases.length) {
-          await env.DB.batch(error.partial.registeredAliases.map((item) => env.DB.prepare(
+          await runBatchedStatements(env.DB, error.partial.registeredAliases.map((item) => env.DB.prepare(
             "UPDATE models SET litellm_model_alias=? WHERE provider_key_id=? AND model_id=?"
           ).bind(item.alias, providerKeyId, item.modelId)));
         }
