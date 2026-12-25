@@ -1,6 +1,7 @@
 import { validateBaseUrl } from "./security.ts";
 import { isImageGenerationModelName } from "./image-models.ts";
 import { inferCapabilities } from "./model-capabilities.ts";
+import { isFreeModel } from "./model-test-quota.ts";
 export { inferCapabilities } from "./model-capabilities.ts";
 
 export { isImageGenerationModelName } from "./image-models.ts";
@@ -261,9 +262,23 @@ function normalizeModels(payload: unknown, provider: string): DiscoveredModel[] 
         capabilities: normalizeCapabilities(item, provider, id, displayName)
       });
     }
-    if (unique.size >= MAX_MODELS) break;
   }
-  return [...unique.values()];
+  return prioritizeFreeModels([...unique.values()]);
+}
+
+/**
+ * Stable partition: free models (:free, /free, or zero prompt+completion
+ * pricing) come first, with the provider's own order preserved inside each
+ * group. Applied before the MAX_MODELS cut so an alphabetical catalogue
+ * cannot push its free models out of the discovered list.
+ */
+function prioritizeFreeModels(models: DiscoveredModel[]): DiscoveredModel[] {
+  const free: DiscoveredModel[] = [];
+  const paid: DiscoveredModel[] = [];
+  for (const model of models) {
+    (isFreeModel(model.id, model.capabilities) ? free : paid).push(model);
+  }
+  return [...free, ...paid].slice(0, MAX_MODELS);
 }
 
 function endpointFor(provider: string): { url: string; headers: Record<string, string> } | null {
@@ -464,9 +479,8 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
         completionPrice: getString(getObject(item.pricing)?.completion)
       }
     });
-    if (models.length >= MAX_MODELS) break;
   }
-  return models;
+  return prioritizeFreeModels(models);
 }
 
 /** Verifies a Cloudflare Workers AI token and discovers models from the paginated account catalog. */
