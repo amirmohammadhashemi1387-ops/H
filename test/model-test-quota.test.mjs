@@ -1,9 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  MODEL_TEST_BATCH_SIZE, isQuotaExhaustedError, quotaExhaustedMessage,
+  MODEL_TEST_BATCH_SIZE, MODEL_TEST_CONCURRENCY, MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH,
+  MAX_SELF_CONTINUATION_HOPS, MODEL_TEST_FREE_SUBREQUEST_LIMIT,
+  isQuotaExhaustedError, isPaymentRequiredError, quotaExhaustedMessage, paymentRequiredMessage,
   isZeroPrice, isFreeModel, isFreeStoredModel,
-  sortChatModelsForTest, sortImageModelsForProbe, buildModelTestQueue
+  sortChatModelsForTest, sortImageModelsForProbe, buildModelTestQueue,
+  planModelTestBatch, nextContinuationMode, estimateModelTestSubrequests
 } from "../src/model-test-quota.ts";
 
 const caps = (promptPrice, completionPrice) => JSON.stringify({
@@ -34,8 +37,189 @@ test("quota message explains reset and pending models in fa/en", () => {
   assert.match(quotaExhaustedMessage(true, 7), /۰۰:۰۰ UTC/);
 });
 
-test("per-invocation batch stays small enough for Worker subrequest budgets", () => {
-  assert.ok(MODEL_TEST_BATCH_SIZE > 0 && MODEL_TEST_BATCH_SIZE <= 3);
+test("batch size, concurrency and hop cap stay inside Workers Free plan limits", () => {
+  // Free plan: 50 subrequests per invocation, 6 simultaneous outbound connections,
+  // and the 16-invocation self-call loop limit (error 1019).
+  assert.ok(MODEL_TEST_BATCH_SIZE > 3, "batch must be far larger than the old 3-model batch");
+  assert.ok(estimateModelTestSubrequests(MODEL_TEST_BATCH_SIZE, 0) <= MODEL_TEST_FREE_SUBREQUEST_LIMIT);
+  assert.ok(estimateModelTestSubrequests(MODEL_TEST_BATCH_SIZE - 1, 1) <= MODEL_TEST_FREE_SUBREQUEST_LIMIT);
+  assert.ok(MODEL_TEST_CONCURRENCY <= 6);
+  // With an image probe in the batch, chats run with concurrency - 1 so
+  // chats + 1 image probe stays <= 6 simultaneous connections.
+  assert.ok(MODEL_TEST_CONCURRENCY - 1 + 1 <= 6);
+  assert.ok(MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH === 1);
+  assert.ok(MAX_SELF_CONTINUATION_HOPS <= 10 && MAX_SELF_CONTINUATION_HOPS < 16);
+});
+
+test("payment/credit refusals are detected without stopping on ordinary auth errors", () => {
+  assert.equal(isPaymentRequiredError(new Error("HTTP 402: Insufficient credits")), true);
+  assert.equal(isPaymentRequiredError(new Error("Provider returned HTTP 402.")), true);
+  assert.equal(isPaymentRequiredError(new Error(
+    "HTTP 403: free_tier_not_activated. Free models need a one-time GitHub check.")), true);
+  assert.equal(isPaymentRequiredError(new Error("HTTP 402: payment required")), true);
+  assert.equal(isPaymentRequiredError(new Error("HTTP 401: invalid_api_key")), false);
+  assert.equal(isPaymentRequiredError(new Error("HTTP 403: authentication error")), false);
+  assert.equal(isPaymentRequiredError(new Error("HTTP 404: model not found")), false);
+  assert.equal(isPaymentRequiredError(new Error("HTTP 500: internal error")), false);
+  assert.equal(isPaymentRequiredError(new Error("model returned no text")), false);
+  assert.match(paymentRequiredMessage(false, 141), /141 model\(s\) remain pending/);
+  assert.match(paymentRequiredMessage(true, 141), /141 مدل در صف ماندند/);
+});
+
+test("planModelTestBatch fills to the limit and keeps at most one slow image probe", () => {
+  const queue = [
+    { kind: "image", model: { id: 1 } },
+    { kind: "image", model: { id: 2 } },
+    ...Array.from({ length: 15 }, (_, index) => ({ kind: "chat", model: { id: 10 + index } }))
+  ];
+  const batch = planModelTestBatch(queue);
+  assert.equal(batch.length, MODEL_TEST_BATCH_SIZE);
+  assert.equal(batch.filter((job) => job.kind === "image").length, 1);
+  assert.equal(batch.filter((job) => job.kind === "chat").length, MODEL_TEST_BATCH_SIZE - 1);
+  const rest = queue.filter((job) => !batch.includes(job));
+  const second = planModelTestBatch(rest);
+  assert.equal(second.filter((job) => job.kind === "image").length, 1);
+  assert.equal(second[0].model.id, 2);
+  assert.equal(planModelTestBatch(queue, 4).length, 4);
+});
+
+test("continuation mode never chains past the hop cap and hands off to cron instead", () => {
+  assert.equal(nextContinuationMode({ remaining: 5, hop: 1, nextBatchHasImage: false }), "self");
+  assert.equal(nextContinuationMode({ remaining: 5, hop: MAX_SELF_CONTINUATION_HOPS, nextBatchHasImage: false }), "cron");
+  assert.equal(nextContinuationMode({ remaining: 5, hop: MAX_SELF_CONTINUATION_HOPS + 1, nextBatchHasImage: false }), "cron");
+  assert.equal(nextContinuationMode({ remaining: 5, hop: 1, nextBatchHasImage: true }), "cron");
+  assert.equal(nextContinuationMode({ remaining: 0, hop: 3, nextBatchHasImage: false }), "done");
+  assert.equal(nextContinuationMode({ remaining: 0, hop: 0, nextBatchHasImage: true }), "done");
+});
+
+/**
+ * Simulates the full scheduler (runModelTestContinuation + every-minute cron)
+ * for a catalog of `chatCount` chat models and `imageCount` image models:
+ *   - http invocations run chat-only batches (hop 1..MAX_SELF_CONTINUATION_HOPS)
+ *   - a paused run is resumed by the next cron tick (fresh chain, hop 0, 15-min
+ *     budget) which may run one image probe plus chats
+ *   - every batch respects the Free-plan subrequest and connection budgets
+ * Returns the observed chain depth and batch accounting.
+ */
+function simulateModelTestRun(chatCount, imageCount = 0) {
+  const chatModels = Array.from({ length: chatCount }, (_, index) => ({
+    model_id: `vendor-${String(index).padStart(3, "0")}/chat-${index}`, id: index + 1
+  }));
+  const imageModels = Array.from({ length: imageCount }, (_, index) => ({
+    model_id: `vendor/image-${index}`, id: 100000 + index
+  }));
+  const sortedChats = sortChatModelsForTest(chatModels);
+  const sortedImages = sortImageModelsForProbe(imageModels);
+  let queue = buildModelTestQueue(sortedChats, sortedImages);
+  const total = queue.length;
+
+  let mode = "http";        // invocation kind: "http" (30 s waitUntil) or "cron" (15 min)
+  let hop = 1;              // self-fetch depth in the current chain (0 = cron root)
+  let batches = 0;
+  let cronTicks = 0;
+  let deferredInvocations = 0;
+  let maxChainSelfHops = 0;
+  let maxChainDepthIncludingRoot = 1;
+  let chainSelfHops = mode === "http" ? 1 : 0;
+  const tested = [];
+
+  while (queue.length) {
+    const batch = planModelTestBatch(queue);
+    const hasImage = batch.some((job) => job.kind === "image");
+    if (mode === "http" && hasImage) {
+      // Image probe cannot finish inside the 30 s waitUntil window: the
+      // invocation defers the batch and pauses the run for the cron trigger.
+      deferredInvocations++;
+      cronTicks++;
+      mode = "cron";
+      hop = 0;
+      chainSelfHops = 0;
+      continue;
+    }
+    const chatJobs = batch.filter((job) => job.kind === "chat").length;
+    const imageJobs = batch.filter((job) => job.kind === "image").length;
+    // Free-plan budgets for this invocation.
+    assert.ok(imageJobs <= MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH);
+    assert.ok(estimateModelTestSubrequests(chatJobs, imageJobs) <= MODEL_TEST_FREE_SUBREQUEST_LIMIT,
+      `subrequests ${estimateModelTestSubrequests(chatJobs, imageJobs)} exceed 50`);
+    const chatConcurrency = imageJobs ? Math.max(1, MODEL_TEST_CONCURRENCY - 1) : MODEL_TEST_CONCURRENCY;
+    assert.ok(chatConcurrency + imageJobs <= 6, "simultaneous connections exceed 6");
+    if (mode === "http") {
+      assert.ok(hop >= 1 && hop <= MAX_SELF_CONTINUATION_HOPS, `illegal hop ${hop}`);
+      maxChainSelfHops = Math.max(maxChainSelfHops, chainSelfHops);
+      maxChainDepthIncludingRoot = Math.max(maxChainDepthIncludingRoot, chainSelfHops + 1);
+    }
+
+    batches++;
+    tested.push(...batch.map((job) => job.model.model_id));
+    const testedIds = new Set(batch.map((job) => job.model.model_id));
+    queue = queue.filter((job) => !testedIds.has(job.model.model_id));
+
+    const nextPlan = planModelTestBatch(queue);
+    const decision = nextContinuationMode({
+      remaining: queue.length,
+      hop,
+      nextBatchHasImage: nextPlan.some((job) => job.kind === "image")
+    });
+    if (decision === "self") {
+      hop += 1;
+      chainSelfHops += 1;
+      mode = "http";
+    } else if (decision === "cron") {
+      // Paused in D1 -> the next cron tick resumes with a fresh chain (hop 0).
+      cronTicks++;
+      mode = "cron";
+      hop = 0;
+      chainSelfHops = 0;
+    }
+  }
+
+  return {
+    total, batches, cronTicks, deferredInvocations, tested,
+    maxChainSelfHops, maxChainDepthIncludingRoot
+  };
+}
+
+test("148-model Vaaya catalog finishes with a chain of at most 8 hops and respects Free-plan budgets", () => {
+  const run = simulateModelTestRun(148, 0);
+  assert.equal(run.total, 148);
+  assert.equal(new Set(run.tested).size, 148);
+  assert.equal(run.batches, Math.ceil(148 / MODEL_TEST_BATCH_SIZE)); // 15 batches
+  assert.ok(run.maxChainSelfHops <= MAX_SELF_CONTINUATION_HOPS);
+  assert.ok(run.maxChainSelfHops <= 10);
+  assert.ok(run.maxChainDepthIncludingRoot <= 10, `chain depth ${run.maxChainDepthIncludingRoot} must stay well below 16`);
+  assert.ok(run.maxChainDepthIncludingRoot < 16);
+  assert.equal(run.cronTicks, 1, "one cron handoff between the two chains");
+});
+
+test("300+ model catalog (Telegram closed) never exceeds the hop cap and always hands off to cron", () => {
+  const run = simulateModelTestRun(320, 0);
+  assert.equal(run.total, 320);
+  assert.equal(new Set(run.tested).size, 320);
+  assert.equal(run.batches, 32);
+  assert.ok(run.maxChainSelfHops <= MAX_SELF_CONTINUATION_HOPS);
+  assert.ok(run.maxChainDepthIncludingRoot <= 10);
+  assert.ok(run.cronTicks >= 3, "cron resumes the paused run after each 8-hop burst");
+});
+
+test("image probes only run in cron batches, one per batch, and still cover the whole catalog", () => {
+  const run = simulateModelTestRun(40, 6);
+  assert.equal(run.total, 46);
+  assert.equal(new Set(run.tested).size, 46);
+  assert.ok(run.cronTicks >= 6, "each image batch pauses for the next cron minute");
+  assert.ok(run.maxChainDepthIncludingRoot <= 10);
+});
+
+test("a catalog where the very first batch contains an image defers to cron instead of failing", () => {
+  const run = simulateModelTestRun(0, 3);
+  assert.equal(run.total, 3);
+  assert.equal(new Set(run.tested).size, 3);
+  assert.equal(run.deferredInvocations, 1);
+  assert.ok(run.cronTicks >= 3);
+});
+
+test("per-invocation batches stay within Worker subrequest budgets", () => {
+  assert.ok(MODEL_TEST_BATCH_SIZE > 0 && estimateModelTestSubrequests(MODEL_TEST_BATCH_SIZE, 0) <= 50);
 });
 
 test("zero price parser accepts catalogue zero formats and rejects paid prices", () => {
@@ -119,16 +303,21 @@ test("Vaaya-style 148-model alphabetical catalogue tests its free models first",
   }
 
   // Simulate the per-invocation batches: every model is eventually covered,
-  // and both the first and second 3-model batches are entirely free models.
+  // and the free models are the first jobs of the very first batch.
   const queue = buildModelTestQueue(sorted, []);
   assert.equal(queue.length, 148);
   const batches = [];
-  for (let index = 0; index < queue.length; index += MODEL_TEST_BATCH_SIZE) {
-    batches.push(queue.slice(index, index + MODEL_TEST_BATCH_SIZE));
+  let rest = queue;
+  while (rest.length) {
+    const batch = planModelTestBatch(rest);
+    batches.push(batch);
+    const ids = new Set(batch.map((job) => job.model.model_id));
+    rest = rest.filter((job) => !ids.has(job.model.model_id));
   }
-  assert.equal(batches.length, 50);
-  for (const batch of batches.slice(0, 2)) {
-    for (const job of batch) assert.ok(freeIds.includes(job.model.model_id));
+  assert.equal(batches.length, Math.ceil(148 / MODEL_TEST_BATCH_SIZE));
+  const firstBatch = batches[0];
+  for (let index = 0; index < freeIds.length; index++) {
+    assert.ok(freeIds.includes(firstBatch[index].model.model_id), `expected free model at first-batch position ${index}`);
   }
   const covered = batches.flat().map((job) => job.model.model_id);
   assert.equal(new Set(covered).size, 148);

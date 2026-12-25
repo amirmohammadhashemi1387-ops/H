@@ -4,16 +4,45 @@
 // Cloudflare Workers AI's 10,000 neurons/day) in one connection re-test.
 //
 // Every discovered model is eventually checked (free, paid, or otherwise).
-// Each Worker invocation only runs a small sequential batch of
-// MODEL_TEST_BATCH_SIZE checks to stay far below Cloudflare's per-invocation
-// subrequest and CPU budgets; the end of each batch self-schedules the next
-// invocation until the queue is empty. Free models are ordered ahead of paid
-// ones so working free models are verified first.
+// Each Worker invocation runs at most MODEL_TEST_BATCH_SIZE checks with
+// bounded concurrency (MODEL_TEST_CONCURRENCY simultaneous provider requests,
+// well inside the Workers Free plan's 6-connection limit) so a single
+// invocation stays inside the Free-plan subrequest (50) and waitUntil (30 s)
+// budgets; the end of each batch continues the queue:
+//   - up to MAX_SELF_CONTINUATION_HOPS chained `env.SELF.fetch` hops per
+//     chain (Cloudflare errors 1019 when a worker calls itself 16 times, so
+//     the chain stops at 8 hops / depth 9), then
+//   - a D1-persisted `paused` run row that the every-minute Cron Trigger
+//     resumes with a fresh chain (hop 0). Image probes (slow, 45 s timeout)
+//     always run in the cron invocation, which has a 15-minute wall budget,
+//     never inside a 30-second waitUntil continuation.
+// Free models are ordered ahead of paid ones so working free models are
+// verified first.
 
 import { readCapabilities } from "./model-labels.ts";
 
 /** Maximum model checks executed inside one Worker invocation. */
-export const MODEL_TEST_BATCH_SIZE = 3;
+export const MODEL_TEST_BATCH_SIZE = 10;
+
+/** Maximum simultaneous provider requests from one invocation (Free plan: 6). */
+export const MODEL_TEST_CONCURRENCY = 5;
+
+/** At most one slow (45 s) image probe per batch. */
+export const MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH = 1;
+
+/**
+ * Maximum chained `env.SELF.fetch` hops per continuation chain. Cloudflare
+ * Workers reject the 16th invocation of a self-call chain with error 1019
+ * (the webhook or cron invocation that starts the chain also counts), so a
+ * chain stays at depth <= 1 + 8 = 9 and then hands off to the cron trigger.
+ */
+export const MAX_SELF_CONTINUATION_HOPS = 8;
+
+/** A run row untouched this long is treated as abandoned and resumed by cron. */
+export const MODEL_TEST_STALE_RUN_MS = 2 * 60 * 1000;
+
+/** How many paused/abandoned runs one cron tick resumes (keeps cron < 50 subrequests). */
+export const MAX_CRON_RESUMED_RUNS_PER_TICK = 2;
 
 /**
  * True for quota-exhaustion / rate-limit failures: Cloudflare Workers AI
@@ -30,6 +59,26 @@ export function quotaExhaustedMessage(fa: boolean, pending: number): string {
   return fa
     ? `⚠️ سهمیه رایگان روزانه ارائه‌دهنده تمام شده است (برای Cloudflare ساعت ۰۰:۰۰ UTC ریست می‌شود). تست مدل‌ها متوقف شد؛ ${pending} مدل در صف ماندند و ناموفق حساب نمی‌شوند. بعد از ریست سهمیه، اتصال را دوباره تست کن.`
     : `⚠️ The provider's daily free quota is exhausted (Cloudflare resets at 00:00 UTC). Model testing stopped; ${pending} model(s) remain pending and are not counted as failed. Re-test the connection after the quota resets.`;
+}
+
+/**
+ * True when the provider answers with a billing/payment refusal: HTTP 402
+ * Payment Required, insufficient credit/balance, or an account-level lock
+ * such as Vaaya's `free_tier_not_activated` (HTTP 403). Every further model
+ * would fail the same way, so the run stops early and keeps the remaining
+ * models pending instead of burning requests (and crashing).
+ */
+export function isPaymentRequiredError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (/\bHTTP\s*402\b/i.test(message)) return true;
+  return /insufficient[ _-]?(?:credits?|balance|funds)|payment[ _-]?required|credit balance|not enough (?:credits?|balance|funds)|out of credits|billing (?:hard )?limit|requires? (?:a )?(?:paid|pro)\b|(?:paid|pro) (?:plan|tier|subscription) (?:is )?required|upgrade (?:your )?plan|free[ _-]tier[ _-]not[ _-]activated|free tier (?:is )?not activated/i
+    .test(message);
+}
+
+export function paymentRequiredMessage(fa: boolean, pending: number): string {
+  return fa
+    ? `⚠️ حساب ارائه‌دهنده اعتبار کافی ندارد یا به پلن/دسترسی لازم (مثلاً فعال‌سازی طرح رایگان) وصل نیست. تست مدل‌ها متوقف شد؛ ${pending} مدل در صف ماندند و ناموفق حساب نمی‌شوند. بعد از شارژ حساب یا فعال‌شدن دسترسی، اتصال را دوباره تست کن.`
+    : `⚠️ The provider account has no remaining credit or lacks the required plan/access (for example free-tier activation). Model testing stopped; ${pending} model(s) remain pending and are not counted as failed. Re-test the connection after topping up or activating access.`;
 }
 
 /** A catalogue price that is zero ("0", "$0.00 / 1M tokens", "0.000000", "free"). */
@@ -114,6 +163,65 @@ export function sortChatModelsForTest<T extends TestOrderModel>(models: T[]): T[
 export interface ModelTestJob<T> {
   model: T;
   kind: "chat" | "image";
+}
+
+/**
+ * Picks the next batch from an ordered queue: up to `limit` jobs with at most
+ * MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH slow image probes, so one invocation
+ * never runs several 45-second probes at once.
+ */
+export function planModelTestBatch<T>(
+  queue: Array<ModelTestJob<T>>,
+  limit = MODEL_TEST_BATCH_SIZE
+): Array<ModelTestJob<T>> {
+  const batch: Array<ModelTestJob<T>> = [];
+  let images = 0;
+  for (const job of queue) {
+    if (batch.length >= limit) break;
+    if (job.kind === "image") {
+      if (images >= MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH) continue;
+      images++;
+    }
+    batch.push(job);
+  }
+  return batch;
+}
+
+/** Workers Free plan: subrequests allowed per Worker invocation. */
+export const MODEL_TEST_FREE_SUBREQUEST_LIMIT = 50;
+
+/**
+ * Conservative subrequest estimate for one invocation running this batch on
+ * the Workers Free plan (50 subrequests per invocation). Counts every D1
+ * statement as a subrequest, which is stricter than the platform's split
+ * between 50 external and 1,000 Cloudflare-service subrequests.
+ *   baseline: key SELECT, models SELECT, run-row write, 2 Telegram edits,
+ *             1 continuation (self-fetch or cron/pause path)
+ *   chat test: 1 provider fetch + 2 D1 statements (UPDATE + INSERT)
+ *   image probe: 1 provider fetch + 2 D1 statements (INSERT + UPDATE)
+ */
+export function estimateModelTestSubrequests(chatTests: number, imageTests: number): number {
+  const baseline = 6;
+  return baseline + (chatTests + imageTests) * 3;
+}
+
+/**
+ * How the invocation that just finished a batch should continue the queue:
+ *   "self" - one more `env.SELF.fetch` hop (safe depth, chat-only next batch)
+ *   "cron" - persist as paused in D1; the next cron minute resumes with hop 0
+ *   "done" - nothing left to test (finalize or stopped by quota/payment)
+ * A next batch containing an image probe always goes to cron because a 45 s
+ * probe cannot finish inside the 30 s waitUntil window of an HTTP chain.
+ */
+export function nextContinuationMode(input: {
+  remaining: number;
+  hop: number;
+  nextBatchHasImage: boolean;
+}): "self" | "cron" | "done" {
+  if (input.remaining <= 0) return "done";
+  if (input.hop >= MAX_SELF_CONTINUATION_HOPS) return "cron";
+  if (input.nextBatchHasImage) return "cron";
+  return "self";
 }
 
 /**
