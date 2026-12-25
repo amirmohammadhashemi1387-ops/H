@@ -16,6 +16,13 @@ migrations_dir = "migrations"
 [observability]
 enabled = true
 
+# Every-minute pickup for paused model-test runs (see model_test_runs).
+# Keeps self-fetch continuation chains <= 8 hops so Cloudflare's 16-invocation
+# loop limit (error 1019) is never reached, and gives image probes a 15-minute
+# cron execution budget instead of the 30-second waitUntil window.
+[triggers]
+crons = ["* * * * *"]
+
 [[services]]
 binding = "SELF"
 service = "api-getaway"

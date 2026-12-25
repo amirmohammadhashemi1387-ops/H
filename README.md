@@ -6,7 +6,7 @@ API getaway is a Telegram bot and AI gateway that runs on Cloudflare Workers wit
 
 - Saves provider API keys encrypted with AES-256-GCM in D1.
 - Checks provider credentials and discovers up to 150 models per provider.
-- Smoke-tests chat models in small batches and classifies each model's capabilities.
+- Smoke-tests every discovered model (free models first) in bounded batches of up to 10 checks with at most 5 simultaneous requests. Each batch self-continues through the `SELF` service binding for at most 8 hops, then the every-minute Cron Trigger (`* * * * *`) resumes from D1 (`model_test_runs`) with a fresh chain, so Cloudflare's 16-invocation loop limit (error 1019) is never reached and image probes get the 15-minute cron budget. A quota or payment/credit refusal stops the run early and leaves the remaining models pending.
 - Routes every provider except Cloudflare Workers AI through a central **LiteLLM Proxy**: the Worker provisions a per-connection LiteLLM team, scoped model aliases and a limited virtual key automatically.
 - Offers Telegram chat with image input, prompt-history compaction, a short-lived exact-response cache, thinking-level controls and automatic fallback to up to three other verified chat models.
 - Generates images with Cloudflare Workers AI via `/image`.

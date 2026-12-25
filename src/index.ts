@@ -21,10 +21,17 @@ import {
 } from "./model-ranking";
 import { splitTelegramText, safeEqual } from "./text-utils";
 import {
-  MODEL_TEST_BATCH_SIZE, isQuotaExhaustedError, quotaExhaustedMessage,
+  MODEL_TEST_BATCH_SIZE, MODEL_TEST_CONCURRENCY, MODEL_TEST_FREE_SUBREQUEST_LIMIT, MAX_SELF_CONTINUATION_HOPS,
+  MAX_CRON_RESUMED_RUNS_PER_TICK, MODEL_TEST_STALE_RUN_MS,
+  isQuotaExhaustedError, isPaymentRequiredError, quotaExhaustedMessage, paymentRequiredMessage,
+  planModelTestBatch, nextContinuationMode, estimateModelTestSubrequests,
   buildModelTestQueue, sortChatModelsForTest, sortImageModelsForProbe,
   type ModelTestJob
 } from "./model-test-quota";
+
+// Host placeholder for service-binding continuation requests. env.SELF.fetch
+// resolves through the binding, the hostname is never looked up.
+const INTERNAL_SERVICE_ORIGIN = "https://api-getaway.internal";
 
 const MAX_NEW_LITELLM_MODELS_PER_VERIFY = 8;
 const LIVE_REPORT_MIN_EDIT_INTERVAL_MS = 1500;
@@ -217,7 +224,7 @@ function buildModelCatalogMessage(
   includeProgress = false,
   totalCount = rows.length,
   page = 0,
-  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string; quotaPending?: number }
+  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string; quotaPending?: number; paymentPending?: number }
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
@@ -285,10 +292,12 @@ function buildModelCatalogMessage(
         ? (fa
             ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی` +
               (testSummary.imageTotal ? `\nمدل‌های تصویرساز: ${testSummary.imageVerified ?? 0} تأییدشده از ${testSummary.imageTotal} مدل شناسایی‌شده (بقیه تست ساخت تصویر را رد کردند و نمایش داده نمی‌شوند)` : "") +
-              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(true, testSummary.quotaPending!) : "")
+              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(true, testSummary.quotaPending!) : "") +
+              ((testSummary.paymentPending ?? 0) > 0 ? "\n" + paymentRequiredMessage(true, testSummary.paymentPending!) : "")
             : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat` +
               (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : "") +
-              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(false, testSummary.quotaPending!) : "")) +
+              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(false, testSummary.quotaPending!) : "") +
+              ((testSummary.paymentPending ?? 0) > 0 ? "\n" + paymentRequiredMessage(false, testSummary.paymentPending!) : "")) +
             (testSummary.topError
               ? (fa ? "\nدلیل رایج ناموفق بودن تست‌ها: " : "\nMost common test failure: ") + testSummary.topError +
                 (/HTTP 401|HTTP 403|authentication|permission/i.test(testSummary.topError)
@@ -402,6 +411,11 @@ interface ModelSmokeTestSummary {
   imageTotal: number;
   imageVerified: number;
   quotaPending: number;
+  paymentPending: number;
+  /** The batch contained an image probe and needs the 15-minute cron budget. */
+  deferred: boolean;
+  /** The batch after this one contains an image probe (run it via cron). */
+  nextBatchHasImage: boolean;
 }
 
 async function testDiscoveredModels(
@@ -411,7 +425,8 @@ async function testDiscoveredModels(
   apiKey: string,
   keyId: string,
   language: Language,
-  onProgress: (detail: string) => Promise<void>
+  onProgress: (detail: string) => Promise<void>,
+  options: { allowImageProbe: boolean }
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.status, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
@@ -444,32 +459,55 @@ async function testDiscoveredModels(
   let persistenceFailed = false;
   let batchCompleted = 0;
   let quotaHit = false;
+  let paymentHit = false;
+  const stopRequested = () => quotaHit || paymentHit;
 
   if (otherNonChatModels.length) {
-    await runBatchedStatements(env.DB, otherNonChatModels.map((model) => env.DB.prepare(
-      "UPDATE models SET status='not_chat' WHERE id=?"
-    ).bind(model.id)));
+    // Only rows not already marked: after the first invocation this is empty,
+    // so later hops spend no D1 statements re-marking the same models.
+    const unmarked = otherNonChatModels.filter((model) => model.status !== "not_chat");
+    if (unmarked.length) {
+      await runBatchedStatements(env.DB, unmarked.map((model) => env.DB.prepare(
+        "UPDATE models SET status='not_chat' WHERE id=?"
+      ).bind(model.id)));
+    }
   }
 
   // Interleave chat and image checks so image models get verified early
   // instead of waiting behind a long chat queue; free models (chat and image)
-  // are always queued ahead of paid ones. Each Worker invocation checks only
-  // MODEL_TEST_BATCH_SIZE models to respect Worker subrequest/time budgets,
-  // and the run self-schedules the next invocation until every pending model
-  // has been tested.
+  // are always queued ahead of paid ones. Each invocation runs at most
+  // MODEL_TEST_BATCH_SIZE checks with MODEL_TEST_CONCURRENCY simultaneous
+  // provider requests (estimateModelTestSubrequests stays below the Free-plan
+  // 50-subrequest limit); the scheduler chains a bounded number of hops and
+  // then hands the queue to the every-minute Cron Trigger.
   const queue = buildModelTestQueue(chatQueue, imageQueue);
-  // At most one (heavy) image probe per batch, plus up to two chat checks.
-  const batch: Array<ModelTestJob<ModelSmokeTestRow>> = [];
-  let imageInBatch = 0;
-  for (const job of queue) {
-    if (batch.length >= MODEL_TEST_BATCH_SIZE) break;
-    if (job.kind === "image" && imageInBatch >= 1) continue;
-    if (job.kind === "image") imageInBatch++;
-    batch.push(job);
+  const batch = planModelTestBatch(queue);
+  const batchIds = new Set(batch.map((job) => job.model.id));
+  const nextBatch = planModelTestBatch(queue.filter((job) => !batchIds.has(job.model.id)));
+  const nextBatchHasImage = nextBatch.some((job) => job.kind === "image");
+
+  if (!options.allowImageProbe && batch.some((job) => job.kind === "image")) {
+    // A 45-second image probe does not fit the 30-second waitUntil window of a
+    // self-chained HTTP continuation. Leave the batch untouched and let the
+    // scheduler persist it as paused so the cron invocation (15-minute wall
+    // budget) runs it.
+    return {
+      tested: completed,
+      passed,
+      failed,
+      skipped: otherNonChatModels.length,
+      remaining: queue.length,
+      imageTotal: allImageModels.length,
+      imageVerified,
+      quotaPending: 0,
+      paymentPending: 0,
+      deferred: true,
+      nextBatchHasImage: true
+    };
   }
 
   const runChatTest = async (model: ModelSmokeTestRow): Promise<void> => {
-    if (quotaHit) return;
+    if (stopRequested()) return;
     const startedAt = Date.now();
     let status = "failed";
     let errorCode: string | null = null;
@@ -515,6 +553,17 @@ async function testDiscoveredModels(
         } catch { /* pending state is also the pre-test state */ }
         return;
       }
+      if (isPaymentRequiredError(error)) {
+        // Payment/credit refusal (HTTP 402, insufficient balance, locked free
+        // tier): every further model would fail the same way, so stop early
+        // and keep this and the remaining models pending (never failed).
+        paymentHit = true;
+        try {
+          await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
+            .bind(model.id).run();
+        } catch { /* pending state is also the pre-test state */ }
+        return;
+      }
       failed++;
       const message = error instanceof Error ? error.message : "unknown_error";
       errorDetail = sanitizeErrorDetail(error);
@@ -544,7 +593,7 @@ async function testDiscoveredModels(
   };
 
   const runImageProbe = async (model: ModelSmokeTestRow): Promise<void> => {
-    if (quotaHit) return;
+    if (stopRequested()) return;
     // Real minimal generation through the same dispatch /image uses. The
     // probe image is discarded; only success/failure is recorded. A model
     // whose probe fails (free-tier billing, unsupported route, auth, ...)
@@ -598,22 +647,48 @@ async function testDiscoveredModels(
   };
 
   await onProgress(language === "fa"
-    ? `${allChatModels.length} مدل گفت‌وگویی و ${allImageModels.length} مدل تصویرساز پیدا شد. مدل‌های تصویرساز فقط پس از تست موفق ساخت تصویر نمایش داده می‌شوند. مدل‌های رایگان اول آزمایش می‌شوند و این دسته حداکثر ${MODEL_TEST_BATCH_SIZE} مدل را بررسی می‌کند.`
-    : `Found ${allChatModels.length} chat models and ${allImageModels.length} image models. Image models are shown only after a successful image-generation test. Free models are tested first; checking the next batch of up to ${MODEL_TEST_BATCH_SIZE} models...`);
-  // Sequential on purpose: a quota error must stop the batch immediately
-  // instead of concurrent jobs each burning more of an exhausted quota.
-  for (const job of batch) {
-    if (quotaHit) break;
-    if (job.kind === "image") await runImageProbe(job.model);
-    else await runChatTest(job.model);
+    ? `${allChatModels.length} مدل گفت‌وگویی و ${allImageModels.length} مدل تصویرساز پیدا شد. مدل‌های تصویرساز فقط پس از تست موفق ساخت تصویر نمایش داده می‌شوند. مدل‌های رایگان اول آزمایش می‌شوند و این دسته حداکثر ${MODEL_TEST_BATCH_SIZE} مدل را با حداکثر ${MODEL_TEST_CONCURRENCY} درخواست هم‌زمان بررسی می‌کند.`
+    : `Found ${allChatModels.length} chat models and ${allImageModels.length} image models. Image models are shown only after a successful image-generation test. Free models are tested first; checking the next batch of up to ${MODEL_TEST_BATCH_SIZE} models with at most ${MODEL_TEST_CONCURRENCY} simultaneous requests...`);
+  // Bounded concurrency: at most MODEL_TEST_CONCURRENCY provider requests are
+  // in flight (Workers Free plan allows 6 simultaneously waiting for headers,
+  // and an image probe adds one more connection: 4 chats + 1 image = 5).
+  // A quota/credit stop sets stopRequested(), after which no new job starts;
+  // at most the already in-flight requests (<= concurrency) finish. That
+  // keeps the early stop intact without serialising the whole batch.
+  const chatJobs = batch.filter((job) => job.kind === "chat");
+  const imageJobs = batch.filter((job) => job.kind === "image");
+  // Hard guard: a batch must never exceed the Workers Free-plan subrequest
+  // budget (50), counting every D1 statement and Telegram edit.
+  const estimatedSubrequests = estimateModelTestSubrequests(chatJobs.length, imageJobs.length);
+  if (estimatedSubrequests > MODEL_TEST_FREE_SUBREQUEST_LIMIT) {
+    throw new Error(`Model test batch would exceed the Workers Free plan subrequest budget (${estimatedSubrequests}/${MODEL_TEST_FREE_SUBREQUEST_LIMIT}).`);
   }
+  const chatConcurrency = imageJobs.length
+    ? Math.max(1, MODEL_TEST_CONCURRENCY - 1)
+    : MODEL_TEST_CONCURRENCY;
+  const runPool = async (jobs: Array<ModelTestJob<ModelSmokeTestRow>>, limit: number, worker: (job: ModelTestJob<ModelSmokeTestRow>) => Promise<void>): Promise<void> => {
+    let cursor = 0;
+    const runner = async (): Promise<void> => {
+      while (!stopRequested()) {
+        const index = cursor++;
+        if (index >= jobs.length) return;
+        await worker(jobs[index]!);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, jobs.length) }, () => runner()));
+  };
+  await Promise.all([
+    runPool(chatJobs, chatConcurrency, (job) => runChatTest(job.model)),
+    runPool(imageJobs, 1, (job) => runImageProbe(job.model))
+  ]);
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
   const pending = Math.max(0, queue.length - batchCompleted);
   const quotaPending = quotaHit ? pending : 0;
-  const remaining = quotaHit ? 0 : pending;
+  const paymentPending = paymentHit ? pending : 0;
+  const remaining = quotaHit || paymentHit ? 0 : pending;
   await onProgress(language === "fa"
-    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed} | در صف: ${pending}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(true, quotaPending) : remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
-    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed} | Pending: ${pending}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(false, quotaPending) : remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
+    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed} | در صف: ${pending}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(true, quotaPending) : paymentPending > 0 ? paymentRequiredMessage(true, paymentPending) : remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
+    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed} | Pending: ${pending}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(false, quotaPending) : paymentPending > 0 ? paymentRequiredMessage(false, paymentPending) : remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
   return {
     tested: completed,
     passed,
@@ -622,7 +697,10 @@ async function testDiscoveredModels(
     remaining,
     imageTotal: allImageModels.length,
     imageVerified,
-    quotaPending
+    quotaPending,
+    paymentPending,
+    deferred: false,
+    nextBatchHasImage
   };
 }
 
@@ -633,13 +711,88 @@ interface ModelTestContinuationPayload {
   language: Language;
   progressMessageId: number;
   reportState?: { fingerprint: string; at: number };
+  /** Depth of this invocation inside the current self-fetch chain (1 = first hop). */
+  hop?: number;
+  /** Identifies the active run in `model_test_runs` (a newer test supersedes older chains). */
+  runId?: string;
 }
 
+interface ModelTestRunRow {
+  key_id: string;
+  run_id: string;
+  user_id: number;
+  chat_id: number;
+  progress_message_id: number;
+  language: string;
+  report_state_json: string | null;
+  hop: number;
+  state: string;
+}
+
+interface ModelTestRunInput {
+  keyId: string;
+  runId: string;
+  userId: number;
+  chatId: number;
+  progressMessageId: number;
+  language: Language;
+  reportState?: { fingerprint: string; at: number };
+  hop: number;
+  state: "active" | "paused";
+}
+
+/**
+ * Upserts the durable continuation state for a model-test run. The row is the
+ * source of truth for the every-minute Cron Trigger: a paused row (hop cap
+ * reached, image batch awaiting the 15-minute cron budget, self-fetch failed)
+ * or an active row untouched for MODEL_TEST_STALE_RUN_MS is resumed from here.
+ */
+async function writeModelTestRun(env: Env, run: ModelTestRunInput, options: { allowReplace?: boolean } = {}): Promise<void> {
+  const guard = options.allowReplace ? "" : " WHERE model_test_runs.run_id=excluded.run_id";
+  await env.DB.prepare(
+    "INSERT INTO model_test_runs (key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+    "ON CONFLICT(key_id) DO UPDATE SET run_id=excluded.run_id, user_id=excluded.user_id, chat_id=excluded.chat_id, " +
+    "progress_message_id=excluded.progress_message_id, language=excluded.language, report_state_json=excluded.report_state_json, " +
+    "hop=excluded.hop, state=excluded.state, updated_at=excluded.updated_at" + guard
+  ).bind(
+    run.keyId, run.runId, run.userId, run.chatId, run.progressMessageId, run.language,
+    run.reportState ? JSON.stringify(run.reportState) : null, run.hop, run.state
+  ).run();
+}
+
+async function loadModelTestRun(env: Env, keyId: string): Promise<ModelTestRunRow | null> {
+  return env.DB.prepare(
+    "SELECT key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state FROM model_test_runs WHERE key_id=?"
+  ).bind(keyId).first<ModelTestRunRow>();
+}
+
+/** Removes the run row only when it still belongs to this run (never a newer run's row). */
+async function deleteModelTestRun(env: Env, keyId: string, runId: string): Promise<void> {
+  await env.DB.prepare("DELETE FROM model_test_runs WHERE key_id=? AND run_id=?").bind(keyId, runId).run();
+}
+
+function parseReportState(json: string | null): { fingerprint: string; at: number } | undefined {
+  if (!json) return undefined;
+  try {
+    const parsed = JSON.parse(json) as { fingerprint?: unknown; at?: unknown };
+    if (typeof parsed.fingerprint === "string" && typeof parsed.at === "number" && Number.isFinite(parsed.at)) {
+      return { fingerprint: parsed.fingerprint, at: parsed.at };
+    }
+  } catch { /* ignore malformed state */ }
+  return undefined;
+}
+
+/**
+ * Schedules the next self-fetch hop through the SELF service binding. Returns
+ * false (instead of throwing) when the hop could not be scheduled, so the
+ * caller can pause the run for cron pickup and log the exact platform error.
+ */
 async function scheduleModelTestContinuation(
   origin: string,
   env: Env,
   payload: ModelTestContinuationPayload
-): Promise<void> {
+): Promise<boolean> {
   const continuationRequest = new Request(new URL("/internal/model-tests", origin), {
     method: "POST",
     headers: {
@@ -651,10 +804,23 @@ async function scheduleModelTestContinuation(
   });
   // Use a self service binding instead of public fetch to avoid workers.dev
   // same-zone routing restrictions and keep continuation requests internal.
-  const response = await env.SELF.fetch(continuationRequest);
-  if (!response.ok) {
-    const responseDetail = (await response.text()).slice(0, 300);
-    throw new Error(`Could not schedule the next model-test batch (HTTP ${response.status}): ${responseDetail}`);
+  try {
+    const response = await env.SELF.fetch(continuationRequest);
+    if (!response.ok) {
+      const responseDetail = (await response.text().catch(() => "")).slice(0, 300);
+      console.error("Model test self-continuation rejected:", {
+        keyId: payload.keyId, hop: payload.hop, status: response.status,
+        statusText: response.statusText, detail: responseDetail
+      });
+      return false;
+    }
+    return true;
+  } catch (error) {
+    console.error("Model test self-continuation request failed:", {
+      keyId: payload.keyId, hop: payload.hop,
+      error: error instanceof Error ? error.message : String(error ?? "unknown error")
+    });
+    return false;
   }
 }
 
@@ -665,7 +831,7 @@ async function finalizeModelCatalog(
   keyId: string,
   language: Language,
   progressMessageId: number,
-  testOutcome?: { quotaPending: number }
+  testOutcome?: { quotaPending: number; paymentPending?: number }
 ): Promise<void> {
   const fa = language === "fa";
   const modelRows = await env.DB.prepare(
@@ -690,6 +856,7 @@ async function finalizeModelCatalog(
       imageTotal: imageRows.length,
       imageVerified: imageRows.filter((row) => isVerifiedImageModel(row)).length,
       quotaPending: testOutcome?.quotaPending ?? 0,
+      paymentPending: testOutcome?.paymentPending ?? 0,
       topError: mostCommonError(modelRows.results)
     };
     const firstPageRows = visibleRows.slice(0, MODEL_PAGE_SIZE);
@@ -712,15 +879,51 @@ async function finalizeModelCatalog(
   }
 }
 
+const PAUSED_CONTINUATION_DETAIL_FA =
+  "ادامهٔ آزمایش مدل‌ها در دقیقهٔ بعد به‌صورت خودکار اجرا می‌شود...";
+const PAUSED_CONTINUATION_DETAIL_EN =
+  "The next batch of model tests will run automatically on the next scheduled minute...";
+
 async function runModelTestContinuation(
   env: Env,
   tg: TelegramApi,
   payload: ModelTestContinuationPayload,
-  origin: string
+  origin: string,
+  mode: "http" | "cron" = "http"
 ): Promise<void> {
   const fa = payload.language === "fa";
   seedTelegramEditState(payload.chatId, payload.progressMessageId, payload.reportState);
   try {
+    const existingRun = await loadModelTestRun(env, payload.keyId);
+    if (mode === "http" && existingRun && payload.runId && existingRun.run_id !== payload.runId) {
+      // A newer test (or key deletion + re-add) superseded this chain.
+      console.log("Model test continuation skipped: superseded by a newer run.", {
+        keyId: payload.keyId, runId: payload.runId
+      });
+      return;
+    }
+    if (mode === "http" && existingRun && payload.runId &&
+        existingRun.run_id === payload.runId && existingRun.state === "paused") {
+      // Already handed to the cron trigger; the stale hop must not double-run it.
+      console.log("Model test continuation skipped: run is paused for cron pickup.", {
+        keyId: payload.keyId, runId: payload.runId
+      });
+      return;
+    }
+    const runId = payload.runId ?? existingRun?.run_id ?? crypto.randomUUID();
+    // hop 0 = cron-root invocation; HTTP hops are 1..MAX_SELF_CONTINUATION_HOPS.
+    const hop = mode === "cron" ? 0
+      : Math.min(Math.max(1, Math.trunc(payload.hop ?? existingRun?.hop ?? 1)), MAX_SELF_CONTINUATION_HOPS);
+    const writeRun = async (state: "active" | "paused", nextHop: number, reportState?: { fingerprint: string; at: number }) => {
+      await writeModelTestRun(env, {
+        keyId: payload.keyId, runId, userId: payload.userId, chatId: payload.chatId,
+        progressMessageId: payload.progressMessageId, language: payload.language,
+        reportState: reportState ?? getTelegramEditState(payload.chatId, payload.progressMessageId),
+        hop: nextHop, state
+      });
+    };
+    if (mode === "http") await writeRun("active", hop);
+
     const savedKey = await env.DB.prepare(
       "SELECT provider_name, base_url, api_key_ciphertext, api_key_iv " +
       "FROM user_api_keys WHERE id=? AND user_id=?"
@@ -749,29 +952,74 @@ async function runModelTestContinuation(
           tg, payload.chatId, payload.progressMessageId, payload.language,
           "done", "done", "running", detail
         );
-      }
+      },
+      { allowImageProbe: mode === "cron" }
     );
     console.log("Model test batch:", {
       provider: savedKey.provider_name,
+      mode,
+      hop,
       tested: smokeTest.tested,
       passed: smokeTest.passed,
       failed: smokeTest.failed,
-      remaining: smokeTest.remaining
+      remaining: smokeTest.remaining,
+      quotaPending: smokeTest.quotaPending,
+      paymentPending: smokeTest.paymentPending,
+      deferred: smokeTest.deferred,
+      nextBatchHasImage: smokeTest.nextBatchHasImage
     });
 
-    if (smokeTest.remaining > 0) {
-      const nextPayload: ModelTestContinuationPayload = { ...payload };
-      const reportState = getTelegramEditState(payload.chatId, payload.progressMessageId);
-      if (reportState) nextPayload.reportState = reportState;
-      await scheduleModelTestContinuation(origin, env, nextPayload);
+    if (smokeTest.deferred) {
+      // The next batch starts with an image probe (45 s timeout): it must run
+      // in the cron invocation (15-minute wall budget), not in a 30 s waitUntil hop.
+      await writeRun("paused", 0);
+      await updateLiveReport(
+        tg, payload.chatId, payload.progressMessageId, payload.language,
+        "done", "done", "running", fa ? PAUSED_CONTINUATION_DETAIL_FA : PAUSED_CONTINUATION_DETAIL_EN
+      );
       return;
     }
+
+    const decision = nextContinuationMode({
+      remaining: smokeTest.remaining,
+      hop,
+      nextBatchHasImage: smokeTest.nextBatchHasImage
+    });
+    if (decision === "self") {
+      const nextPayload: ModelTestContinuationPayload = { ...payload, hop: hop + 1, runId };
+      const reportState = getTelegramEditState(payload.chatId, payload.progressMessageId);
+      if (reportState) nextPayload.reportState = reportState;
+      else delete nextPayload.reportState;
+      await writeRun("active", hop + 1, reportState);
+      const scheduled = await scheduleModelTestContinuation(origin, env, nextPayload);
+      if (scheduled) return;
+      // The self-fetch hop failed (for example a platform limit): never end the
+      // run with an error - persist it as paused so the cron trigger resumes it
+      // within a minute with a fresh chain.
+      await writeRun("paused", 0, reportState);
+      await updateLiveReport(
+        tg, payload.chatId, payload.progressMessageId, payload.language,
+        "done", "done", "running", fa ? PAUSED_CONTINUATION_DETAIL_FA : PAUSED_CONTINUATION_DETAIL_EN
+      );
+      return;
+    }
+    if (decision === "cron") {
+      await writeRun("paused", 0);
+      await updateLiveReport(
+        tg, payload.chatId, payload.progressMessageId, payload.language,
+        "done", "done", "running", fa ? PAUSED_CONTINUATION_DETAIL_FA : PAUSED_CONTINUATION_DETAIL_EN
+      );
+      return;
+    }
+    await deleteModelTestRun(env, payload.keyId, runId);
     await finalizeModelCatalog(
       env, tg, payload.chatId, payload.keyId, payload.language, payload.progressMessageId,
-      { quotaPending: smokeTest.quotaPending }
+      { quotaPending: smokeTest.quotaPending, paymentPending: smokeTest.paymentPending }
     );
   } catch (error) {
-    console.error("Model test continuation failed:", error instanceof Error ? error.message : "unknown error");
+    console.error("Model test continuation failed:", error instanceof Error ? error.message : "unknown error", {
+      keyId: payload.keyId, hop: payload.hop, mode
+    });
     await updateLiveReport(
       tg, payload.chatId, payload.progressMessageId, payload.language,
       "done", "done", "failed",
@@ -779,6 +1027,47 @@ async function runModelTestContinuation(
         ? "آزمایش مدل‌ها متوقف شد. می‌توانی از گزینه تست مجدد API دوباره شروع کنی."
         : "Model testing stopped unexpectedly. You can restart it with Test API.",
     );
+  }
+}
+
+/**
+ * Every-minute Cron Trigger: resumes runs that paused (hop cap reached, image
+ * batch, self-fetch failure) and recovers active runs abandoned for longer
+ * than MODEL_TEST_STALE_RUN_MS (for example an isolate killed mid-batch).
+ * A cron invocation is a fresh top-level request, so the resumed run starts a
+ * new self-fetch chain at hop 0 and never approaches Cloudflare's 16-invocation
+ * loop limit. The cron invocation has a 15-minute wall budget and awaits each
+ * resumed batch directly.
+ */
+async function resumeModelTestRunsFromCron(env: Env): Promise<void> {
+  const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
+  const staleBefore = new Date(Date.now() - MODEL_TEST_STALE_RUN_MS).toISOString();
+  const rows = await env.DB.prepare(
+    "SELECT key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state " +
+    "FROM model_test_runs WHERE state='paused' OR updated_at < ? ORDER BY updated_at LIMIT ?"
+  ).bind(staleBefore, MAX_CRON_RESUMED_RUNS_PER_TICK).all<ModelTestRunRow>();
+  for (const row of rows.results) {
+    // Claim the row first so an overlapping tick cannot pick it up twice.
+    const claim = await env.DB.prepare(
+      "UPDATE model_test_runs SET state='active', hop=0, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
+      "WHERE key_id=? AND run_id=?"
+    ).bind(row.key_id, row.run_id).run();
+    if (!claim.meta.changes) continue;
+    console.log("Resuming paused model test run from cron:", {
+      keyId: row.key_id, runId: row.run_id, previousState: row.state, previousHop: row.hop
+    });
+    const payload: ModelTestContinuationPayload = {
+      chatId: row.chat_id,
+      userId: row.user_id,
+      keyId: row.key_id,
+      language: (row.language === "en" ? "en" : "fa") as Language,
+      progressMessageId: row.progress_message_id,
+      hop: 0,
+      runId: row.run_id
+    };
+    const reportState = parseReportState(row.report_state_json);
+    if (reportState) payload.reportState = reportState;
+    await runModelTestContinuation(env, telegram, payload, INTERNAL_SERVICE_ORIGIN, "cron");
   }
 }
 
@@ -998,16 +1287,35 @@ async function verifyKeyAndReport(
       });
       await runBatchedStatements(env.DB, capabilityStatements);
 
+      // Durable run row + first continuation hop. The run row lets the cron
+      // trigger resume this run if the first self-fetch hop cannot be scheduled
+      // or a later chain stops (hop cap, image batch, failure).
+      const runId = crypto.randomUUID();
+      const reportState = getTelegramEditState(chatId, progressMessageId);
       const continuationPayload: ModelTestContinuationPayload = {
         chatId,
         userId,
         keyId,
         language,
-        progressMessageId
+        progressMessageId,
+        hop: 1,
+        runId
       };
-      const reportState = getTelegramEditState(chatId, progressMessageId);
       if (reportState) continuationPayload.reportState = reportState;
-      await scheduleModelTestContinuation(origin, env, continuationPayload);
+      await writeModelTestRun(env, {
+        keyId, runId, userId, chatId, progressMessageId, language,
+        reportState, hop: 1, state: "active"
+      }, { allowReplace: true });
+      const scheduled = await scheduleModelTestContinuation(origin, env, continuationPayload);
+      if (!scheduled) {
+        await writeModelTestRun(env, {
+          keyId, runId, userId, chatId, progressMessageId, language,
+          reportState, hop: 0, state: "paused"
+        }, { allowReplace: true });
+        console.error("Initial model-test batch could not be scheduled; paused for cron pickup.", {
+          keyId, runId
+        });
+      }
       return;
     } else {
       await env.DB.prepare(
@@ -3009,6 +3317,22 @@ export default {
           return new Response("Bad Request", { status: 400 });
         }
         payload = body as ModelTestContinuationPayload;
+        const rawHop = (body as { hop?: unknown }).hop;
+        if (rawHop === undefined) {
+          delete payload.hop;
+        } else if (typeof rawHop === "number" && Number.isSafeInteger(rawHop) && rawHop >= 0 && rawHop <= 64) {
+          payload.hop = rawHop;
+        } else {
+          return new Response("Bad Request", { status: 400 });
+        }
+        const rawRunId = (body as { runId?: unknown }).runId;
+        if (rawRunId === undefined) {
+          delete payload.runId;
+        } else if (typeof rawRunId === "string" && rawRunId.length > 0 && rawRunId.length <= 64) {
+          payload.runId = rawRunId;
+        } else {
+          return new Response("Bad Request", { status: 400 });
+        }
         const rawReportState = (body as { reportState?: unknown }).reportState;
         if (rawReportState && typeof rawReportState === "object") {
           const stateObject = rawReportState as { fingerprint?: unknown; at?: unknown };
@@ -3059,6 +3383,20 @@ export default {
     } catch (error) {
       console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
       return new Response("Internal error", { status: 500 });
+    }
+  },
+
+  /**
+   * Cron Trigger (`* * * * *`): resumes paused model-test runs with a fresh
+   * continuation chain, so testing never depends on a self-fetch chain longer
+   * than MAX_SELF_CONTINUATION_HOPS (the Cloudflare 1019 loop limit is 16).
+   * A cron invocation has a 15-minute wall budget, enough for image probes.
+   */
+  async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    try {
+      await resumeModelTestRunsFromCron(env);
+    } catch (error) {
+      console.error("Scheduled model-test resume failed:", error instanceof Error ? error.message : "unknown error");
     }
   }
 } satisfies ExportedHandler<Env>;
