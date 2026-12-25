@@ -1,5 +1,5 @@
 import { validateBaseUrl } from "./security.ts";
-import { isImageGenerationModelName } from "./image-models.ts";
+import { isImageGenerationModelName, isVideoGenerationModelName } from "./image-models.ts";
 import { inferCapabilities } from "./model-capabilities.ts";
 import { isFreeModel } from "./model-test-quota.ts";
 export { inferCapabilities } from "./model-capabilities.ts";
@@ -405,15 +405,17 @@ function normalizeCloudflareModels(payload: unknown): DiscoveredModel[] {
       /^(image|image generation|image-generation|text to image|text-to-image|text2image)$/i.test(value)
     );
     const taskText = [modality, task, ...tags].join(" ").toLowerCase();
-    // Deepgram "flux" is speech recognition, not FLUX image generation.
-    const isImage = (imageTask || /flux|stable[ -]diffusion|text-to-image/i.test(id + " " + displayName)) &&
+    const isVideo = isVideoGenerationModelName(id, displayName) ||
+      /video generation|text[. -]to[. -]video|image[. -]to[. -]video|reference[. -]to[. -]video|edit[. -]video|veo|sora|kling/i.test(taskText + " " + id);
+    // Deepgram "flux" is speech recognition, not FLUX image generation, and a
+    // video model whose name contains "image-to-video" is not an image generator.
+    const isImage = !isVideo && (imageTask || /flux|stable[ -]diffusion|text-to-image/i.test(id + " " + displayName)) &&
       !/deepgram/i.test(id + " " + displayName);
     const isEmbedding = /embedding|embed|\bbge[-/]|\be5[-/]|\bgte[-/]/i.test(taskText + " " + id);
     const isRerank = /rerank|re-rank/i.test(taskText + " " + id);
     const isTranslation = /translat|indictrans|nllb|m2m100|seamless-m4t/i.test(taskText + " " + id);
     const isTranscription = /speech recognition|transcription|automatic speech|\\basr\\b|whisper/i.test(taskText + " " + id);
     const isSpeechOutput = /text.to.speech|speech generation|\\btts\\b/i.test(taskText + " " + id);
-    const isVideo = /video generation|text.to.video|veo|sora|kling/i.test(taskText + " " + id);
     const isClassification = /classification|classifier|sentiment|toxicity/i.test(taskText + " " + id);
     const isModeration = /moderation|safety classifier|content safety/i.test(taskText + " " + id);
     // Catalog metadata is incomplete for some instruction-tuned models (for example

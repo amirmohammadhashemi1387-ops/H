@@ -4,9 +4,10 @@
 // Cloudflare Workers AI's 10,000 neurons/day) in one connection re-test.
 //
 // Every discovered model is eventually checked (free, paid, or otherwise).
-// Each Worker invocation runs at most MODEL_TEST_BATCH_SIZE checks with
-// bounded concurrency (MODEL_TEST_CONCURRENCY simultaneous provider requests,
-// well inside the Workers Free plan's 6-connection limit) so a single
+// Each Worker invocation runs at most MODEL_TEST_BATCH_SIZE checks with a
+// gentle, bounded concurrency (MODEL_TEST_CONCURRENCY simultaneous provider
+// requests, well inside the Workers Free plan's 6-connection limit and gentle
+// enough not to trigger a provider's HTTP 429 rate limit) so a single
 // invocation stays inside the Free-plan subrequest (50) and waitUntil (30 s)
 // budgets; the end of each batch continues the queue:
 //   - up to MAX_SELF_CONTINUATION_HOPS chained `env.SELF.fetch` hops per
@@ -18,14 +19,42 @@
 //     never inside a 30-second waitUntil continuation.
 // Free models are ordered ahead of paid ones so working free models are
 // verified first.
+//
+// Quota vs rate limit: Cloudflare Workers AI's daily neuron allocation (HTTP
+// 429 code 4006) is a hard daily stop. Any other provider's HTTP 429 / rate
+// limit is temporary: the run pauses and the every-minute cron tick retries it
+// a bounded number of times (MAX_MODEL_TEST_RATE_LIMIT_RETRIES) before giving
+// up with a provider-specific message that never mentions Cloudflare.
 
 import { readCapabilities } from "./model-labels.ts";
 
 /** Maximum model checks executed inside one Worker invocation. */
-export const MODEL_TEST_BATCH_SIZE = 10;
+export const MODEL_TEST_BATCH_SIZE = 4;
 
 /** Maximum simultaneous provider requests from one invocation (Free plan: 6). */
-export const MODEL_TEST_CONCURRENCY = 5;
+export const MODEL_TEST_CONCURRENCY = 2;
+
+/** Wall-clock budget of one chat smoke test (must match the timeout race in index.ts). */
+export const MODEL_TEST_CHAT_TIMEOUT_MS = 11000;
+
+/**
+ * With MODEL_TEST_CONCURRENCY parallel requests, a batch takes at most
+ * ceil(MODEL_TEST_BATCH_SIZE / MODEL_TEST_CONCURRENCY) waves of
+ * MODEL_TEST_CHAT_TIMEOUT_MS, which must stay inside the 30 s waitUntil
+ * budget of an HTTP continuation / self-fetch hop.
+ */
+export function estimateModelTestBatchMs(chatTests: number, imageTests = 0): number {
+  // Image probes only run in the cron invocation (15-minute wall budget).
+  if (imageTests > 0) return 0;
+  const waves = Math.ceil(chatTests / Math.max(1, MODEL_TEST_CONCURRENCY));
+  return waves * MODEL_TEST_CHAT_TIMEOUT_MS;
+}
+
+/**
+ * How many times the cron tick retries a paused run after a provider HTTP 429
+ * rate limit before stopping and leaving the remaining models pending.
+ */
+export const MAX_MODEL_TEST_RATE_LIMIT_RETRIES = 3;
 
 /** At most one slow (45 s) image probe per batch. */
 export const MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH = 1;
@@ -44,21 +73,57 @@ export const MODEL_TEST_STALE_RUN_MS = 2 * 60 * 1000;
 /** How many paused/abandoned runs one cron tick resumes (keeps cron < 50 subrequests). */
 export const MAX_CRON_RESUMED_RUNS_PER_TICK = 2;
 
+/** Which platform owns a quota/rate-limit stop, for the user-facing message. */
+export type ModelTestQuotaScope = "cloudflare" | "provider";
+
 /**
- * True for quota-exhaustion / rate-limit failures: Cloudflare Workers AI
- * HTTP 429 code 4006 ("used up your daily free allocation of 10,000
- * neurons"), generic HTTP 429, and quota wording from other providers.
+ * True only for Cloudflare Workers AI's daily free neuron allocation: HTTP 429
+ * with error code 4006 / "daily free allocation" wording, or any 429 from a
+ * connection that is actually Cloudflare Workers AI. Other providers'
+ * generic HTTP 429 must not be labelled as a Cloudflare limit.
  */
-export function isQuotaExhaustedError(error: unknown): boolean {
+export function isCloudflareDailyQuotaError(error: unknown, provider = ""): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
-  return /\[4006\]|\b4006\b|daily free allocation|used up your .*allocation|quota|RESOURCE_EXHAUSTED|HTTP 429|rate.?limit|too many requests/i
-    .test(message);
+  if (/\[4006\]|\b4006\b|daily free allocation|used up your .*allocation|10,000 neurons/i.test(message)) return true;
+  return provider.trim().toLowerCase() === "cloudflare" && /HTTP 429|rate.?limit|too many requests/i.test(message);
 }
 
-export function quotaExhaustedMessage(fa: boolean, pending: number): string {
+/**
+ * True for any other provider's temporary rate limit / own quota wording:
+ * generic HTTP 429, rate limit, too many requests, RESOURCE_EXHAUSTED, quota.
+ */
+export function isProviderRateLimitError(error: unknown, provider = ""): boolean {
+  if (isCloudflareDailyQuotaError(error, provider)) return false;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /quota|RESOURCE_EXHAUSTED|HTTP 429|rate.?limit|too many requests/i.test(message);
+}
+
+/** Any quota-exhaustion / rate-limit failure (Cloudflare daily or provider-side). */
+export function isQuotaExhaustedError(error: unknown, provider = ""): boolean {
+  return isCloudflareDailyQuotaError(error, provider) || isProviderRateLimitError(error, provider);
+}
+
+/**
+ * User-facing stop message. Only the "cloudflare" scope mentions Cloudflare
+ * Workers AI's 00:00 UTC reset; the "provider" scope states clearly that the
+ * limit belongs to the provider itself.
+ */
+export function quotaExhaustedMessage(fa: boolean, pending: number, scope: ModelTestQuotaScope = "provider"): string {
+  if (scope === "cloudflare") {
+    return fa
+      ? `⚠️ سهمیه رایگان روزانه Cloudflare Workers AI تمام شده است (ساعت ۰۰:۰۰ UTC ریست می‌شود). تست مدل‌ها متوقف شد؛ ${pending} مدل در صف ماندند و ناموفق حساب نمی‌شوند. بعد از ریست سهمیه، اتصال را دوباره تست کن.`
+      : `⚠️ Cloudflare Workers AI's daily free allocation is exhausted (it resets at 00:00 UTC). Model testing stopped; ${pending} model(s) remain pending and are not counted as failed. Re-test the connection after the quota resets.`;
+  }
   return fa
-    ? `⚠️ سهمیه رایگان روزانه ارائه‌دهنده تمام شده است (برای Cloudflare ساعت ۰۰:۰۰ UTC ریست می‌شود). تست مدل‌ها متوقف شد؛ ${pending} مدل در صف ماندند و ناموفق حساب نمی‌شوند. بعد از ریست سهمیه، اتصال را دوباره تست کن.`
-    : `⚠️ The provider's daily free quota is exhausted (Cloudflare resets at 00:00 UTC). Model testing stopped; ${pending} model(s) remain pending and are not counted as failed. Re-test the connection after the quota resets.`;
+    ? `⚠️ خود ارائه‌دهنده موقتاً محدودیت نرخ درخواست اعمال کرده است (خطای HTTP 429 یا سهمیهٔ خودش). تست مدل‌ها متوقف شد؛ ${pending} مدل در صف ماندند و ناموفق حساب نمی‌شوند. این محدودیت از طرف خود ارائه‌دهنده است، نه سهمیهٔ روزانهٔ Workers AI. بعداً اتصال را دوباره تست کن.`
+    : `⚠️ The provider itself rate-limited requests (HTTP 429 or its own quota). Model testing stopped; ${pending} model(s) remain pending and are not counted as failed. This is the provider's own temporary limit, not the Workers AI daily allocation. Re-test the connection later.`;
+}
+
+/** Progress message while a rate-limited run waits for the next cron retry. */
+export function rateLimitPausedMessage(fa: boolean, pending: number, attempt: number, maxAttempts: number): string {
+  return fa
+    ? `⏳ خود ارائه‌دهنده موقتاً محدودیت نرخ درخواست اعمال کرد (خطای HTTP 429). تست مدل‌ها حدوداً یک دقیقهٔ دیگر به‌صورت خودکار دوباره امتحان می‌شود (تلاش ${attempt} از ${maxAttempts})؛ ${pending} مدل در صف ماندند و ناموفق حساب نمی‌شوند.`
+    : `⏳ The provider temporarily rate-limited requests (HTTP 429). Model testing will retry automatically in about a minute (attempt ${attempt} of ${maxAttempts}); ${pending} model(s) remain pending and are not counted as failed.`;
 }
 
 /**
