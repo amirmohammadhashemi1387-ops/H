@@ -6,7 +6,10 @@ import {
   isQuotaExhaustedError, isPaymentRequiredError, quotaExhaustedMessage, paymentRequiredMessage,
   isZeroPrice, isFreeModel, isFreeStoredModel,
   sortChatModelsForTest, sortImageModelsForProbe, buildModelTestQueue,
-  planModelTestBatch, nextContinuationMode, estimateModelTestSubrequests
+  planModelTestBatch, nextContinuationMode, estimateModelTestSubrequests,
+  MODEL_TEST_CHAT_TIMEOUT_MS, MAX_MODEL_TEST_RATE_LIMIT_RETRIES,
+  estimateModelTestBatchMs, isCloudflareDailyQuotaError, isProviderRateLimitError,
+  rateLimitPausedMessage
 } from "../src/model-test-quota.ts";
 
 const caps = (promptPrice, completionPrice) => JSON.stringify({
@@ -32,23 +35,75 @@ test("detects Cloudflare daily allocation and generic 429 quota errors", () => {
 });
 
 test("quota message explains reset and pending models in fa/en", () => {
-  assert.match(quotaExhaustedMessage(false, 7), /00:00 UTC/);
-  assert.match(quotaExhaustedMessage(false, 7), /7 model\(s\) remain pending/);
-  assert.match(quotaExhaustedMessage(true, 7), /۰۰:۰۰ UTC/);
+  assert.match(quotaExhaustedMessage(false, 7, "cloudflare"), /00:00 UTC/);
+  assert.match(quotaExhaustedMessage(false, 7, "cloudflare"), /7 model\(s\) remain pending/);
+  assert.match(quotaExhaustedMessage(true, 7, "cloudflare"), /۰۰:۰۰ UTC/);
+});
+
+test("provider HTTP 429 message never mentions Cloudflare or its 00:00 UTC reset", () => {
+  // Generic provider 429 (Vaaya, OpenRouter, …) belongs to the provider, not Cloudflare.
+  for (const scope of ["provider", undefined]) {
+    const en = quotaExhaustedMessage(false, 141, scope);
+    const fa = quotaExhaustedMessage(true, 141, scope);
+    assert.doesNotMatch(en, /cloudflare/i);
+    assert.doesNotMatch(fa, /cloudflare/i);
+    assert.doesNotMatch(en, /00:00 UTC/);
+    assert.doesNotMatch(fa, /۰۰:۰۰ UTC/);
+    assert.match(en, /provider/i);
+    assert.match(en, /141 model\(s\) remain pending/);
+    assert.match(fa, /ارائه‌دهنده/);
+    assert.match(fa, /141 مدل در صف ماندند/);
+  }
+});
+
+test("Cloudflare daily allocation (4006) is separated from generic provider rate limits", () => {
+  assert.equal(isCloudflareDailyQuotaError(new Error(
+    "HTTP 429: [4006] you have used up your daily free allocation of 10,000 neurons")), true);
+  assert.equal(isCloudflareDailyQuotaError(new Error("HTTP 429: rate limit exceeded"), "cloudflare"), true);
+  assert.equal(isCloudflareDailyQuotaError(new Error("HTTP 429: rate limit exceeded"), "custom"), false);
+  assert.equal(isCloudflareDailyQuotaError(new Error("HTTP 429: rate limit exceeded"), "openrouter"), false);
+  assert.equal(isCloudflareDailyQuotaError(new Error("HTTP 500: internal error"), "custom"), false);
+
+  assert.equal(isProviderRateLimitError(new Error("HTTP 429: rate limit exceeded"), "custom"), true);
+  assert.equal(isProviderRateLimitError(new Error("Provider returned HTTP 429."), "openrouter"), true);
+  assert.equal(isProviderRateLimitError(new Error("RESOURCE_EXHAUSTED: quota"), "gemini"), true);
+  assert.equal(isProviderRateLimitError(new Error(
+    "HTTP 429: [4006] you have used up your daily free allocation of 10,000 neurons"), "cloudflare"), false);
+  assert.equal(isProviderRateLimitError(new Error("HTTP 403: authentication error"), "custom"), false);
+  assert.equal(isProviderRateLimitError(new Error("model returned no text"), "custom"), false);
+});
+
+test("rate-limit pause message describes a bounded automatic retry without blaming Cloudflare", () => {
+  assert.ok(MAX_MODEL_TEST_RATE_LIMIT_RETRIES >= 1 && MAX_MODEL_TEST_RATE_LIMIT_RETRIES <= 5);
+  const en = rateLimitPausedMessage(false, 141, 2, MAX_MODEL_TEST_RATE_LIMIT_RETRIES);
+  const fa = rateLimitPausedMessage(true, 141, 2, MAX_MODEL_TEST_RATE_LIMIT_RETRIES);
+  assert.doesNotMatch(en, /cloudflare/i);
+  assert.doesNotMatch(fa, /cloudflare/i);
+  assert.match(en, /HTTP 429/);
+  assert.match(en, new RegExp(`attempt 2 of ${MAX_MODEL_TEST_RATE_LIMIT_RETRIES}`));
+  assert.match(en, /141 model\(s\) remain pending/);
 });
 
 test("batch size, concurrency and hop cap stay inside Workers Free plan limits", () => {
   // Free plan: 50 subrequests per invocation, 6 simultaneous outbound connections,
   // and the 16-invocation self-call loop limit (error 1019).
-  assert.ok(MODEL_TEST_BATCH_SIZE > 3, "batch must be far larger than the old 3-model batch");
+  assert.ok(MODEL_TEST_BATCH_SIZE > 3, "batch must be larger than the old 3-model batch");
   assert.ok(estimateModelTestSubrequests(MODEL_TEST_BATCH_SIZE, 0) <= MODEL_TEST_FREE_SUBREQUEST_LIMIT);
   assert.ok(estimateModelTestSubrequests(MODEL_TEST_BATCH_SIZE - 1, 1) <= MODEL_TEST_FREE_SUBREQUEST_LIMIT);
   assert.ok(MODEL_TEST_CONCURRENCY <= 6);
+  // Gentle concurrency: a provider like Vaaya rate-limited 5 simultaneous
+  // smoke tests with HTTP 429; 2 keeps the burst small.
+  assert.ok(MODEL_TEST_CONCURRENCY <= 2, "model smoke tests must stay gentle on providers");
   // With an image probe in the batch, chats run with concurrency - 1 so
   // chats + 1 image probe stays <= 6 simultaneous connections.
   assert.ok(MODEL_TEST_CONCURRENCY - 1 + 1 <= 6);
   assert.ok(MAX_MODEL_TEST_IMAGE_PROBES_PER_BATCH === 1);
   assert.ok(MAX_SELF_CONTINUATION_HOPS <= 10 && MAX_SELF_CONTINUATION_HOPS < 16);
+  // Worst-case chat batch must fit inside the 30 s waitUntil window of an
+  // HTTP self-continuation hop (2 waves x 11 s = 22 s).
+  assert.ok(estimateModelTestBatchMs(MODEL_TEST_BATCH_SIZE) <= 30000,
+    `batch worst case ${estimateModelTestBatchMs(MODEL_TEST_BATCH_SIZE)} ms exceeds 30 s waitUntil`);
+  assert.equal(estimateModelTestBatchMs(MODEL_TEST_BATCH_SIZE), Math.ceil(MODEL_TEST_BATCH_SIZE / MODEL_TEST_CONCURRENCY) * MODEL_TEST_CHAT_TIMEOUT_MS);
 });
 
 test("payment/credit refusals are detected without stopping on ordinary auth errors", () => {
@@ -184,19 +239,22 @@ test("148-model Vaaya catalog finishes with a chain of at most 8 hops and respec
   const run = simulateModelTestRun(148, 0);
   assert.equal(run.total, 148);
   assert.equal(new Set(run.tested).size, 148);
-  assert.equal(run.batches, Math.ceil(148 / MODEL_TEST_BATCH_SIZE)); // 15 batches
+  assert.equal(run.batches, Math.ceil(148 / MODEL_TEST_BATCH_SIZE));
   assert.ok(run.maxChainSelfHops <= MAX_SELF_CONTINUATION_HOPS);
   assert.ok(run.maxChainSelfHops <= 10);
   assert.ok(run.maxChainDepthIncludingRoot <= 10, `chain depth ${run.maxChainDepthIncludingRoot} must stay well below 16`);
   assert.ok(run.maxChainDepthIncludingRoot < 16);
-  assert.equal(run.cronTicks, 1, "one cron handoff between the two chains");
+  // Small gentle batches mean the whole catalog spans several cron resumes
+  // (each cron tick continues with a fresh hop chain).
+  assert.ok(run.cronTicks >= 1, "catalog continues via cron handoffs");
+  assert.ok(run.cronTicks <= 10, `too many cron handoffs: ${run.cronTicks}`);
 });
 
 test("300+ model catalog (Telegram closed) never exceeds the hop cap and always hands off to cron", () => {
   const run = simulateModelTestRun(320, 0);
   assert.equal(run.total, 320);
   assert.equal(new Set(run.tested).size, 320);
-  assert.equal(run.batches, 32);
+  assert.equal(run.batches, Math.ceil(320 / MODEL_TEST_BATCH_SIZE));
   assert.ok(run.maxChainSelfHops <= MAX_SELF_CONTINUATION_HOPS);
   assert.ok(run.maxChainDepthIncludingRoot <= 10);
   assert.ok(run.cronTicks >= 3, "cron resumes the paused run after each 8-hop burst");
@@ -303,7 +361,8 @@ test("Vaaya-style 148-model alphabetical catalogue tests its free models first",
   }
 
   // Simulate the per-invocation batches: every model is eventually covered,
-  // and the free models are the first jobs of the very first batch.
+  // and the free models are the first jobs run (across the first batches,
+  // because each batch is small and gentle).
   const queue = buildModelTestQueue(sorted, []);
   assert.equal(queue.length, 148);
   const batches = [];
@@ -315,9 +374,9 @@ test("Vaaya-style 148-model alphabetical catalogue tests its free models first",
     rest = rest.filter((job) => !ids.has(job.model.model_id));
   }
   assert.equal(batches.length, Math.ceil(148 / MODEL_TEST_BATCH_SIZE));
-  const firstBatch = batches[0];
+  const runOrder = batches.flat().map((job) => job.model.model_id);
   for (let index = 0; index < freeIds.length; index++) {
-    assert.ok(freeIds.includes(firstBatch[index].model.model_id), `expected free model at first-batch position ${index}`);
+    assert.ok(freeIds.includes(runOrder[index]), `expected free model at run position ${index}, got ${runOrder[index]}`);
   }
   const covered = batches.flat().map((job) => job.model.model_id);
   assert.equal(new Set(covered).size, 148);

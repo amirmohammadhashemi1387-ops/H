@@ -21,12 +21,14 @@ import {
 } from "./model-ranking";
 import { splitTelegramText, safeEqual } from "./text-utils";
 import {
-  MODEL_TEST_BATCH_SIZE, MODEL_TEST_CONCURRENCY, MODEL_TEST_FREE_SUBREQUEST_LIMIT, MAX_SELF_CONTINUATION_HOPS,
-  MAX_CRON_RESUMED_RUNS_PER_TICK, MODEL_TEST_STALE_RUN_MS,
-  isQuotaExhaustedError, isPaymentRequiredError, quotaExhaustedMessage, paymentRequiredMessage,
+  MODEL_TEST_BATCH_SIZE, MODEL_TEST_CONCURRENCY, MODEL_TEST_CHAT_TIMEOUT_MS, MODEL_TEST_FREE_SUBREQUEST_LIMIT,
+  MAX_SELF_CONTINUATION_HOPS, MAX_CRON_RESUMED_RUNS_PER_TICK, MODEL_TEST_STALE_RUN_MS,
+  MAX_MODEL_TEST_RATE_LIMIT_RETRIES,
+  isCloudflareDailyQuotaError, isProviderRateLimitError, isPaymentRequiredError,
+  quotaExhaustedMessage, paymentRequiredMessage, rateLimitPausedMessage,
   planModelTestBatch, nextContinuationMode, estimateModelTestSubrequests,
   buildModelTestQueue, sortChatModelsForTest, sortImageModelsForProbe,
-  type ModelTestJob
+  type ModelTestJob, type ModelTestQuotaScope
 } from "./model-test-quota";
 
 // Host placeholder for service-binding continuation requests. env.SELF.fetch
@@ -218,13 +220,17 @@ async function sendModelCatalogPage(
   );
 }
 
+function quotaScope(summary: { quotaCloudflare?: boolean }): ModelTestQuotaScope {
+  return summary.quotaCloudflare ? "cloudflare" : "provider";
+}
+
 function buildModelCatalogMessage(
   rows: StoredModelRow[],
   language: Language,
   includeProgress = false,
   totalCount = rows.length,
   page = 0,
-  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string; quotaPending?: number; paymentPending?: number }
+  testSummary?: { passed: number; totalChat: number; failed: number; nonChat: number; imageTotal?: number; imageVerified?: number; topError?: string; quotaPending?: number; quotaCloudflare?: boolean; paymentPending?: number }
 ): Record<string, unknown> {
   const fa = language === "fa";
   const headers: Record<string, unknown>[] = [
@@ -292,11 +298,11 @@ function buildModelCatalogMessage(
         ? (fa
             ? `نتیجه تست: ${testSummary.passed} مدل موفق از ${testSummary.totalChat} مدل گفت‌وگویی، ${testSummary.failed} ناموفق، ${testSummary.nonChat} غیرگفت‌وگویی` +
               (testSummary.imageTotal ? `\nمدل‌های تصویرساز: ${testSummary.imageVerified ?? 0} تأییدشده از ${testSummary.imageTotal} مدل شناسایی‌شده (بقیه تست ساخت تصویر را رد کردند و نمایش داده نمی‌شوند)` : "") +
-              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(true, testSummary.quotaPending!) : "") +
+              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(true, testSummary.quotaPending!, quotaScope(testSummary)) : "") +
               ((testSummary.paymentPending ?? 0) > 0 ? "\n" + paymentRequiredMessage(true, testSummary.paymentPending!) : "")
             : `Test result: ${testSummary.passed} of ${testSummary.totalChat} chat models passed, ${testSummary.failed} failed, ${testSummary.nonChat} non-chat` +
               (testSummary.imageTotal ? `\nImage models: ${testSummary.imageVerified ?? 0} verified of ${testSummary.imageTotal} discovered (the rest failed the image test and are not shown)` : "") +
-              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(false, testSummary.quotaPending!) : "") +
+              ((testSummary.quotaPending ?? 0) > 0 ? "\n" + quotaExhaustedMessage(false, testSummary.quotaPending!, quotaScope(testSummary)) : "") +
               ((testSummary.paymentPending ?? 0) > 0 ? "\n" + paymentRequiredMessage(false, testSummary.paymentPending!) : "")) +
             (testSummary.topError
               ? (fa ? "\nدلیل رایج ناموفق بودن تست‌ها: " : "\nMost common test failure: ") + testSummary.topError +
@@ -410,7 +416,12 @@ interface ModelSmokeTestSummary {
   remaining: number;
   imageTotal: number;
   imageVerified: number;
+  /** Pending models after a Cloudflare Workers AI daily quota (4006) stop. */
   quotaPending: number;
+  /** True when the quota stop was Cloudflare's own daily neuron allocation. */
+  quotaCloudflare: boolean;
+  /** Pending models after a temporary provider rate limit (HTTP 429) stop. */
+  rateLimitPending: number;
   paymentPending: number;
   /** The batch contained an image probe and needs the 15-minute cron budget. */
   deferred: boolean;
@@ -459,8 +470,10 @@ async function testDiscoveredModels(
   let persistenceFailed = false;
   let batchCompleted = 0;
   let quotaHit = false;
+  let rateLimitHit = false;
+  let quotaCloudflare = false;
   let paymentHit = false;
-  const stopRequested = () => quotaHit || paymentHit;
+  const stopRequested = () => quotaHit || rateLimitHit || paymentHit;
 
   if (otherNonChatModels.length) {
     // Only rows not already marked: after the first invocation this is empty,
@@ -500,6 +513,8 @@ async function testDiscoveredModels(
       imageTotal: allImageModels.length,
       imageVerified,
       quotaPending: 0,
+      quotaCloudflare: false,
+      rateLimitPending: 0,
       paymentPending: 0,
       deferred: true,
       nextBatchHasImage: true
@@ -526,12 +541,12 @@ async function testDiscoveredModels(
         [{ role: "user", content: "Reply with exactly: OK" }],
         "en",
         tokenBudget,
-        10000,
+        MODEL_TEST_CHAT_TIMEOUT_MS - 1000,
         supportsLowReasoning ? "low" : undefined,
         true
       );
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
-        timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), 11000);
+        timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), MODEL_TEST_CHAT_TIMEOUT_MS);
       });
       let response: Awaited<ReturnType<typeof generateTextReply>>;
       try {
@@ -543,10 +558,23 @@ async function testDiscoveredModels(
       status = "passed";
       passed++;
     } catch (error) {
-      if (isQuotaExhaustedError(error)) {
-        // Quota exhausted: stop the whole run, keep this model pending
-        // (not failed), and record nothing that could overwrite a pass.
+      if (isCloudflareDailyQuotaError(error, provider)) {
+        // Cloudflare Workers AI daily neuron allocation (HTTP 429 / 4006):
+        // stop the whole run until the 00:00 UTC reset, keep this model
+        // pending (not failed), and record nothing that could overwrite a pass.
         quotaHit = true;
+        quotaCloudflare = true;
+        try {
+          await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
+            .bind(model.id).run();
+        } catch { /* pending state is also the pre-test state */ }
+        return;
+      }
+      if (isProviderRateLimitError(error, provider)) {
+        // Temporary provider-side HTTP 429 / rate limit: pause the run and let
+        // the cron trigger retry it (bounded retries); keep this model pending
+        // and never record it as failed.
+        rateLimitHit = true;
         try {
           await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
             .bind(model.id).run();
@@ -612,10 +640,20 @@ async function testDiscoveredModels(
         if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
       }
     });
-    if (probe.status === "failed" && isQuotaExhaustedError(probe.errorDetail ?? "")) {
+    if (probe.status === "failed" && isCloudflareDailyQuotaError(probe.errorDetail ?? "", provider)) {
       // Do not record a failed probe: it would hide a previously verified
-      // model. Keep it pending and stop testing until quota resets.
+      // model. Keep it pending and stop testing until the daily reset.
       quotaHit = true;
+      quotaCloudflare = true;
+      try {
+        await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
+          .bind(model.id).run();
+      } catch { /* pending state is also the pre-test state */ }
+      return;
+    }
+    if (probe.status === "failed" && isProviderRateLimitError(probe.errorDetail ?? "", provider)) {
+      // Provider-side 429 on the image probe: same retry-later path as chat.
+      rateLimitHit = true;
       try {
         await env.DB.prepare("UPDATE models SET status='untested' WHERE id=? AND status<>'available'")
           .bind(model.id).run();
@@ -650,8 +688,8 @@ async function testDiscoveredModels(
     ? `${allChatModels.length} مدل گفت‌وگویی و ${allImageModels.length} مدل تصویرساز پیدا شد. مدل‌های تصویرساز فقط پس از تست موفق ساخت تصویر نمایش داده می‌شوند. مدل‌های رایگان اول آزمایش می‌شوند و این دسته حداکثر ${MODEL_TEST_BATCH_SIZE} مدل را با حداکثر ${MODEL_TEST_CONCURRENCY} درخواست هم‌زمان بررسی می‌کند.`
     : `Found ${allChatModels.length} chat models and ${allImageModels.length} image models. Image models are shown only after a successful image-generation test. Free models are tested first; checking the next batch of up to ${MODEL_TEST_BATCH_SIZE} models with at most ${MODEL_TEST_CONCURRENCY} simultaneous requests...`);
   // Bounded concurrency: at most MODEL_TEST_CONCURRENCY provider requests are
-  // in flight (Workers Free plan allows 6 simultaneously waiting for headers,
-  // and an image probe adds one more connection: 4 chats + 1 image = 5).
+  // in flight (Workers Free plan allows 6 simultaneously waiting for headers;
+  // 1 chat + 1 image probe = 2 stays far below that and gentle on providers).
   // A quota/credit stop sets stopRequested(), after which no new job starts;
   // at most the already in-flight requests (<= concurrency) finish. That
   // keeps the early stop intact without serialising the whole batch.
@@ -684,11 +722,13 @@ async function testDiscoveredModels(
   if (persistenceFailed) throw new Error("Could not persist one or more model test results.");
   const pending = Math.max(0, queue.length - batchCompleted);
   const quotaPending = quotaHit ? pending : 0;
+  const rateLimitPending = rateLimitHit ? pending : 0;
   const paymentPending = paymentHit ? pending : 0;
-  const remaining = quotaHit || paymentHit ? 0 : pending;
+  const remaining = quotaHit || rateLimitHit || paymentHit ? 0 : pending;
+  const quotaScopeValue: ModelTestQuotaScope = quotaCloudflare ? "cloudflare" : "provider";
   await onProgress(language === "fa"
-    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed} | در صف: ${pending}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(true, quotaPending) : paymentPending > 0 ? paymentRequiredMessage(true, paymentPending) : remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
-    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed} | Pending: ${pending}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(false, quotaPending) : paymentPending > 0 ? paymentRequiredMessage(false, paymentPending) : remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
+    ? `آزمایش‌شده: ${completed}/${allChatModels.length}\nموفق: ${passed} | ناموفق: ${failed} | در صف: ${pending}\nمدل‌های تصویرساز تأییدشده: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(true, quotaPending, quotaScopeValue) : rateLimitPending > 0 ? rateLimitPausedMessage(true, rateLimitPending, 1, MAX_MODEL_TEST_RATE_LIMIT_RETRIES) : paymentPending > 0 ? paymentRequiredMessage(true, paymentPending) : remaining > 0 ? "در حال آماده‌سازی دسته بعدی..." : "آزمایش همه مدل‌ها تمام شد."}`
+    : `Tested: ${completed}/${allChatModels.length}\nPassed: ${passed} | Failed: ${failed} | Pending: ${pending}\nVerified image models: ${imageVerified}/${allImageModels.length}\n${quotaPending > 0 ? quotaExhaustedMessage(false, quotaPending, quotaScopeValue) : rateLimitPending > 0 ? rateLimitPausedMessage(false, rateLimitPending, 1, MAX_MODEL_TEST_RATE_LIMIT_RETRIES) : paymentPending > 0 ? paymentRequiredMessage(false, paymentPending) : remaining > 0 ? "Preparing the next batch..." : "All model tests completed."}`);
   return {
     tested: completed,
     passed,
@@ -698,6 +738,8 @@ async function testDiscoveredModels(
     imageTotal: allImageModels.length,
     imageVerified,
     quotaPending,
+    quotaCloudflare,
+    rateLimitPending,
     paymentPending,
     deferred: false,
     nextBatchHasImage
@@ -727,6 +769,8 @@ interface ModelTestRunRow {
   report_state_json: string | null;
   hop: number;
   state: string;
+  /** Consecutive provider HTTP 429 pauses already retried for this run. */
+  rate_limit_retries?: number | null;
 }
 
 interface ModelTestRunInput {
@@ -739,6 +783,7 @@ interface ModelTestRunInput {
   reportState?: { fingerprint: string; at: number };
   hop: number;
   state: "active" | "paused";
+  rateLimitRetries?: number;
 }
 
 /**
@@ -750,20 +795,20 @@ interface ModelTestRunInput {
 async function writeModelTestRun(env: Env, run: ModelTestRunInput, options: { allowReplace?: boolean } = {}): Promise<void> {
   const guard = options.allowReplace ? "" : " WHERE model_test_runs.run_id=excluded.run_id";
   await env.DB.prepare(
-    "INSERT INTO model_test_runs (key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state, updated_at) " +
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
+    "INSERT INTO model_test_runs (key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state, rate_limit_retries, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
     "ON CONFLICT(key_id) DO UPDATE SET run_id=excluded.run_id, user_id=excluded.user_id, chat_id=excluded.chat_id, " +
     "progress_message_id=excluded.progress_message_id, language=excluded.language, report_state_json=excluded.report_state_json, " +
-    "hop=excluded.hop, state=excluded.state, updated_at=excluded.updated_at" + guard
+    "hop=excluded.hop, state=excluded.state, rate_limit_retries=excluded.rate_limit_retries, updated_at=excluded.updated_at" + guard
   ).bind(
     run.keyId, run.runId, run.userId, run.chatId, run.progressMessageId, run.language,
-    run.reportState ? JSON.stringify(run.reportState) : null, run.hop, run.state
+    run.reportState ? JSON.stringify(run.reportState) : null, run.hop, run.state, run.rateLimitRetries ?? 0
   ).run();
 }
 
 async function loadModelTestRun(env: Env, keyId: string): Promise<ModelTestRunRow | null> {
   return env.DB.prepare(
-    "SELECT key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state FROM model_test_runs WHERE key_id=?"
+    "SELECT key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state, rate_limit_retries FROM model_test_runs WHERE key_id=?"
   ).bind(keyId).first<ModelTestRunRow>();
 }
 
@@ -831,7 +876,12 @@ async function finalizeModelCatalog(
   keyId: string,
   language: Language,
   progressMessageId: number,
-  testOutcome?: { quotaPending: number; paymentPending?: number }
+  testOutcome?: {
+    quotaPending?: number;
+    quotaCloudflare?: boolean;
+    rateLimitPending?: number;
+    paymentPending?: number;
+  }
 ): Promise<void> {
   const fa = language === "fa";
   const modelRows = await env.DB.prepare(
@@ -855,7 +905,8 @@ async function finalizeModelCatalog(
       nonChat: modelRows.results.length - chatModels.length,
       imageTotal: imageRows.length,
       imageVerified: imageRows.filter((row) => isVerifiedImageModel(row)).length,
-      quotaPending: testOutcome?.quotaPending ?? 0,
+      quotaPending: (testOutcome?.quotaPending ?? 0) + (testOutcome?.rateLimitPending ?? 0),
+      quotaCloudflare: testOutcome?.quotaCloudflare ?? false,
       paymentPending: testOutcome?.paymentPending ?? 0,
       topError: mostCommonError(modelRows.results)
     };
@@ -914,12 +965,17 @@ async function runModelTestContinuation(
     // hop 0 = cron-root invocation; HTTP hops are 1..MAX_SELF_CONTINUATION_HOPS.
     const hop = mode === "cron" ? 0
       : Math.min(Math.max(1, Math.trunc(payload.hop ?? existingRun?.hop ?? 1)), MAX_SELF_CONTINUATION_HOPS);
-    const writeRun = async (state: "active" | "paused", nextHop: number, reportState?: { fingerprint: string; at: number }) => {
+    const writeRun = async (
+      state: "active" | "paused",
+      nextHop: number,
+      reportState?: { fingerprint: string; at: number },
+      rateLimitRetries = 0
+    ) => {
       await writeModelTestRun(env, {
         keyId: payload.keyId, runId, userId: payload.userId, chatId: payload.chatId,
         progressMessageId: payload.progressMessageId, language: payload.language,
         reportState: reportState ?? getTelegramEditState(payload.chatId, payload.progressMessageId),
-        hop: nextHop, state
+        hop: nextHop, state, rateLimitRetries
       });
     };
     if (mode === "http") await writeRun("active", hop);
@@ -964,10 +1020,37 @@ async function runModelTestContinuation(
       failed: smokeTest.failed,
       remaining: smokeTest.remaining,
       quotaPending: smokeTest.quotaPending,
+      quotaCloudflare: smokeTest.quotaCloudflare,
+      rateLimitPending: smokeTest.rateLimitPending,
       paymentPending: smokeTest.paymentPending,
       deferred: smokeTest.deferred,
       nextBatchHasImage: smokeTest.nextBatchHasImage
     });
+
+    if (smokeTest.rateLimitPending > 0) {
+      // Provider-side HTTP 429 rate limit: temporary. Pause and let the
+      // every-minute cron tick retry the same queue, bounded so it never
+      // loops forever. The retry counter is stored on the run row.
+      const retriesSoFar = Math.max(0, existingRun?.rate_limit_retries ?? 0);
+      const retryAttempt = retriesSoFar + 1;
+      if (retryAttempt <= MAX_MODEL_TEST_RATE_LIMIT_RETRIES) {
+        await writeRun("paused", 0, undefined, retryAttempt);
+        await updateLiveReport(
+          tg, payload.chatId, payload.progressMessageId, payload.language,
+          "done", "done", "running",
+          rateLimitPausedMessage(fa, smokeTest.rateLimitPending, retryAttempt, MAX_MODEL_TEST_RATE_LIMIT_RETRIES)
+        );
+        return;
+      }
+      // Retries exhausted: stop cleanly with a provider-specific message and
+      // leave the remaining models pending (never counted as failed).
+      await deleteModelTestRun(env, payload.keyId, runId);
+      await finalizeModelCatalog(
+        env, tg, payload.chatId, payload.keyId, payload.language, payload.progressMessageId,
+        { rateLimitPending: smokeTest.rateLimitPending, quotaCloudflare: false }
+      );
+      return;
+    }
 
     if (smokeTest.deferred) {
       // The next batch starts with an image probe (45 s timeout): it must run
@@ -1014,7 +1097,11 @@ async function runModelTestContinuation(
     await deleteModelTestRun(env, payload.keyId, runId);
     await finalizeModelCatalog(
       env, tg, payload.chatId, payload.keyId, payload.language, payload.progressMessageId,
-      { quotaPending: smokeTest.quotaPending, paymentPending: smokeTest.paymentPending }
+      {
+        quotaPending: smokeTest.quotaPending,
+        quotaCloudflare: smokeTest.quotaCloudflare,
+        paymentPending: smokeTest.paymentPending
+      }
     );
   } catch (error) {
     console.error("Model test continuation failed:", error instanceof Error ? error.message : "unknown error", {
@@ -1040,12 +1127,15 @@ async function runModelTestContinuation(
  * resumed batch directly.
  */
 async function resumeModelTestRunsFromCron(env: Env): Promise<void> {
-  const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
   const staleBefore = new Date(Date.now() - MODEL_TEST_STALE_RUN_MS).toISOString();
+  // Idle tick: one tiny indexed D1 read, zero external fetches when no run
+  // needs attention (the Telegram client is created only for a resumed row).
   const rows = await env.DB.prepare(
-    "SELECT key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state " +
+    "SELECT key_id, run_id, user_id, chat_id, progress_message_id, language, report_state_json, hop, state, rate_limit_retries " +
     "FROM model_test_runs WHERE state='paused' OR updated_at < ? ORDER BY updated_at LIMIT ?"
   ).bind(staleBefore, MAX_CRON_RESUMED_RUNS_PER_TICK).all<ModelTestRunRow>();
+  if (!rows.results.length) return;
+  const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
   for (const row of rows.results) {
     // Claim the row first so an overlapping tick cannot pick it up twice.
     const claim = await env.DB.prepare(

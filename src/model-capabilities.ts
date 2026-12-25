@@ -1,4 +1,4 @@
-import { isImageGenerationModelName } from "./image-models.ts";
+import { isImageGenerationModelName, isVideoGenerationModelName } from "./image-models.ts";
 import type { ModelCapabilities } from "./providers.ts";
 
 export function inferCapabilities(provider: string, modelId: string, displayName: string): ModelCapabilities {
@@ -9,12 +9,15 @@ export function inferCapabilities(provider: string, modelId: string, displayName
   const isClassification = /classif|classifier|sentiment|toxicity|distilbert-sst|zero-shot/.test(name);
   const isModeration = /moderation|guard|safety-classifier|content-safety/.test(name);
   const isTranscription = /whisper|transcri|speech-to-text|asr/.test(name);
-  const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts/.test(name);
+  const isSpeechOutput = /text-to-speech|\btts\b|speech-generation|playai-tts|orpheus-tts|kokoro/.test(name);
   const isImageOutput = isImageGenerationModelName(modelId, displayName);
-  const isVideoOutput = /veo|sora|video-generation|video-gen|kling/.test(name);
+  const isVideoOutput = isVideoGenerationModelName(modelId, displayName);
   const isAudioInput = isTranscription || /audio-input|audio-understanding|gpt-4o-audio|gpt-audio/.test(name);
   const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
-  const isVision = /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b/.test(name);
+  // Video-output models are not image-understanding chat models even when the
+  // family name contains gemini/gpt/claude.
+  const isVision = !isVideoOutput &&
+    /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b/.test(name);
   const isReasoning = /reason|thinking|\bo[134]\b|qwen3\.8-27b|gpt-oss/.test(name);
 
   const isCoding = /coder|code|codestral|starcoder|deepseek-coder|codegemma/.test(name);
@@ -46,7 +49,12 @@ export function inferCapabilities(provider: string, modelId: string, displayName
       : ["text"];
     outputModalities = ["image"];
   } else if (isVideoOutput) {
-    inputModalities = ["text"];
+    // Image/reference/video driven video models take visual input; pure
+    // text-to-video models take text only. Either way the output is video and
+    // the model is neither a chat nor an image-generation candidate.
+    inputModalities = /image-to-video|reference-to-video|first-last-frame|keyframes-to-video|video-to-video/.test(name)
+      ? ["text", "image"]
+      : ["text"];
     outputModalities = ["video"];
   } else if (isVision || (provider === "anthropic" && /claude-(3|4)/.test(name))) {
     inputModalities = ["text", "image"];

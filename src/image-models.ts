@@ -159,11 +159,43 @@ export function parseOpenRouterImageResponse(
 
 
 /**
+ * Detects video-generation models (video output) from their id/display name.
+ * Covers every "…-to-video" / "edit-video" / "video-to-video" variant used by
+ * video catalogues (Vaaya, OpenRouter, fal, …) plus well-known video families.
+ * Video-understanding models (video input -> text) are excluded.
+ */
+export function isVideoGenerationModelName(modelId: string, displayName = ""): boolean {
+  const name = (modelId + " " + displayName).toLowerCase().trim();
+  const isOutput = new RegExp([
+    "(?:^|[-_/.])to-video(?:$|[-_/.])",
+    "edit-video", "video-edit", "extend-video", "video-extend", "upscale-video", "video-upscale",
+    "generate-video", "video-generation", "video-gen",
+    "(?:^|[-_/.])t2v(?:$|[-_/.])", "(?:^|[-_/.])i2v(?:$|[-_/.])",
+    // Known video families only at a token boundary (so "inkling" never matches "kling").
+    "(?:^|[-_/.])veo(?:$|[-_/.0-9])", "(?:^|[-_/.])sora(?:$|[-_/.0-9])",
+    "(?:^|[-_/.])kling(?:$|[-_/.])", "(?:^|[-_/.])seedance(?:$|[-_/.])",
+    "(?:^|[-_/.])hailuo(?:$|[-_/.])", "(?:^|[-_/.])runway(?:$|[-_/.])",
+    "(?:^|[-_/.])pika(?:$|[-_/.])", "(?:^|[-_/.])wan[-_.]?2(?:$|[-_/.0-9])",
+    "(?:^|[-_/.])ltx(?:$|[-_/.0-9])"
+  ].join("|")).test(name);
+  if (!isOutput) return false;
+  // "video-understanding" / "video-to-text" style names describe input, not output,
+  // unless an explicit video-output marker is also present.
+  if (/video-(understanding|classification|caption|recognition|ocr)|video-to-text/.test(name) &&
+      !/(?:^|[-_/.])to-video(?:$|[-_/.])|edit-video|video-edit|video-generation|video-gen/.test(name)) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Detects image-generation models from their id/display name across providers.
- * Vision/understanding models that merely mention images are excluded.
+ * Vision/understanding models that merely mention images are excluded, and so
+ * are video-generation models whose name contains "image" (image-to-video).
  */
 export function isImageGenerationModelName(modelId: string, displayName = ""): boolean {
-  const name = (modelId + " " + displayName).toLowerCase();
+  const name = (modelId + " " + displayName).toLowerCase().trim();
+  if (isVideoGenerationModelName(modelId, displayName)) return false;
   if (/image-(understanding|classification|caption|recognition|ocr)|vision|image-to-text/.test(name)) {
     // Still allow explicit generation/editing markers to win.
     if (!/image-(generation|gen|edit)|nano-banana|imagen|dall-e|gpt-image/.test(name)) return false;
