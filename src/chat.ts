@@ -21,6 +21,23 @@ export interface ChatCompletionResult {
 // on hidden reasoning before writing visible text, so 1200 was too low.
 export const CHAT_MAX_OUTPUT_TOKENS = 4096;
 
+/** In-chat thinking-level choices stored on a conversation. */
+export type ThinkingLevel = "low" | "normal" | "high";
+
+/**
+ * Maps the in-chat thinking-level buttons to the provider's reasoning_effort
+ * value. "off" (null/unset) sends no reasoning_effort parameter at all, while
+ * an explicit selection always wins: low -> low, normal -> medium, high -> high.
+ */
+export function resolveReasoningEffort(
+  level: ThinkingLevel | string | null | undefined
+): "low" | "medium" | "high" | undefined {
+  if (level === "low") return "low";
+  if (level === "normal") return "medium";
+  if (level === "high") return "high";
+  return undefined;
+}
+
 /**
  * Maximum output tokens to request for a chat turn: up to
  * CHAT_MAX_OUTPUT_TOKENS, never more than the model itself reports.
