@@ -21,6 +21,48 @@ export interface ChatCompletionResult {
 // on hidden reasoning before writing visible text, so 1200 was too low.
 export const CHAT_MAX_OUTPUT_TOKENS = 4096;
 
+/** Inactivity timeout while streaming: reset on every chunk received (including reasoning deltas). */
+export const STREAM_IDLE_TIMEOUT_MS = 90_000;
+/** Hard wall-clock cap for one streamed chat request; heavy reasoning models can take minutes. */
+export const CHAT_TOTAL_TIMEOUT_MS = 180_000;
+/** Timeout for a plain (non-streaming) chat request. */
+export const CHAT_JSON_TIMEOUT_MS = 120_000;
+
+const STREAM_IDLE_ERROR = "The provider timed out because the stream stopped sending data.";
+const STREAM_TOTAL_ERROR = "The provider request timed out before the reply was complete.";
+
+export interface ChatStreamOptions {
+  /** Ask OpenAI-compatible providers for SSE streaming (`stream: true`). */
+  stream?: boolean;
+  /** Called for each hidden reasoning delta; reasoning text never enters the final answer. */
+  onReasoning?: (delta: string) => void;
+  /** Called for each visible answer delta. */
+  onDelta?: (delta: string) => void;
+  /** Inactivity timeout while streaming. Defaults to STREAM_IDLE_TIMEOUT_MS. */
+  idleTimeoutMs?: number;
+  /** Hard cap for the whole streamed request. Defaults to CHAT_TOTAL_TIMEOUT_MS. */
+  totalTimeoutMs?: number;
+}
+
+const STREAMING_PROVIDERS = ["openai", "gemini", "deepseek", "openrouter", "groq", "custom", "litellm"];
+
+/** Whether this provider uses the OpenAI-compatible `/chat/completions` SSE format. */
+export function supportsStreamingChat(provider: string): boolean {
+  return STREAMING_PROVIDERS.includes(provider);
+}
+
+/**
+ * Whether a failed model attempt may be retried with a fallback model. Auth and
+ * bad-request errors are not retried; transient/network/timeout/provider errors and
+ * reasoning-budget exhaustion are. An error after visible text was already streamed
+ * must still be filtered by the caller (see canFallbackAfterStreaming).
+ */
+export function shouldTryFallback(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (/HTTP\s+(401|403)\b/i.test(message)) return false;
+  return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|stream was interrupted|model returned no text|ran out of output tokens/i.test(message);
+}
+
 /** In-chat thinking-level choices stored on a conversation. */
 export type ThinkingLevel = "low" | "normal" | "high";
 
@@ -152,6 +194,216 @@ function getProviderError(payload: unknown, status: number): string {
     : "Provider returned HTTP " + status + ".";
 }
 
+function throwReasoningOrEmpty(
+  finishReason: string,
+  hasReasoning: boolean,
+  reasoningTokens: number
+): never {
+  // A reasoning model can spend the whole output budget on hidden reasoning
+  // and return empty visible content. Say that accurately instead of blaming
+  // the input format; shouldTryFallback() keeps this error fallback-eligible.
+  if (hasReasoning || reasoningTokens > 0 ||
+      finishReason === "length" || finishReason === "max_tokens") {
+    throw new Error("The model ran out of output tokens while reasoning before writing a reply.");
+  }
+  throw new Error("The model returned no text. It may require a different input format.");
+}
+
+function parseChatPayload(
+  provider: string,
+  payload: unknown,
+  ok: boolean,
+  status: number
+): ChatCompletionResult {
+  const root = getObject(payload);
+  if (!ok || root?.success === false) {
+    throw new Error(getProviderError(payload, status));
+  }
+  if (!root) throw new Error("The provider returned an invalid response.");
+
+  let text = "";
+  let finishReason = "";
+  let reasoning = "";
+  if (provider === "anthropic") {
+    text = getText(root.content);
+    finishReason = getFinishReason(undefined, root);
+    reasoning = getThinkingBlockText(root.content);
+  } else if (provider === "cloudflare") {
+    const result = getObject(root.result);
+    if (typeof result?.response === "string") {
+      text = result.response;
+    } else {
+      // Some Workers AI models answer in OpenAI shape inside result.choices,
+      // or nest the text under result.response.content / result.output_text.
+      const choices = Array.isArray(result?.choices) ? result.choices : [];
+      const first = getObject(choices[0]);
+      const message = getObject(first?.message);
+      const responseObj = getObject(result?.response);
+      finishReason = getFinishReason(first, root);
+      reasoning = getReasoningText(message);
+      text = getText(message?.content) ||
+        (typeof responseObj?.content === "string" ? responseObj.content : "") ||
+        (typeof result?.output_text === "string" ? result.output_text : "");
+    }
+  } else {
+    const choices = Array.isArray(root.choices) ? root.choices : [];
+    const first = getObject(choices[0]);
+    const message = getObject(first?.message);
+    finishReason = getFinishReason(first, root);
+    reasoning = getReasoningText(message);
+    text = getText(message?.content);
+  }
+
+  if (!text) {
+    throwReasoningOrEmpty(finishReason, !!reasoning, getReasoningTokenCount(root));
+  }
+  return { text, ...getUsage(root) };
+}
+
+function extractDeltaText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map((part) => {
+    const item = getObject(part);
+    if (!item) return "";
+    if (typeof item.text === "string") return item.text;
+    if (typeof item.content === "string") return item.content;
+    return "";
+  }).join("");
+}
+
+function getDeltaReasoningText(delta: Record<string, unknown>): string {
+  for (const key of ["reasoning_content", "reasoning", "thinking"]) {
+    const text = extractDeltaText(delta[key]);
+    if (text) return text;
+  }
+  return "";
+}
+
+interface StreamAccumulator {
+  text: string;
+  reasoning: string;
+  finishReason: string;
+  reasoningTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  onReasoning?: (delta: string) => void;
+  onDelta?: (delta: string) => void;
+}
+
+function invokeStreamCallback(callback: ((delta: string) => void) | undefined, delta: string): void {
+  if (!callback) return;
+  try {
+    callback(delta);
+  } catch (error) {
+    // A UI callback must never break the model stream itself.
+    console.warn("Stream callback failed:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+function applyStreamChunk(payload: unknown, state: StreamAccumulator): void {
+  const root = getObject(payload);
+  if (!root) return;
+  if (root.error) throw new Error(getProviderError(root, 502));
+
+  const usage = getUsage(root);
+  if (usage.inputTokens !== undefined) state.inputTokens = usage.inputTokens;
+  if (usage.outputTokens !== undefined) state.outputTokens = usage.outputTokens;
+  const reasoningTokens = getReasoningTokenCount(root);
+  if (reasoningTokens > 0) state.reasoningTokens = reasoningTokens;
+
+  const choices = Array.isArray(root.choices) ? root.choices : [];
+  const first = getObject(choices[0]);
+  if (!first) return;
+  const finishReason = getFinishReason(first, root);
+  if (finishReason) state.finishReason = finishReason;
+  const delta = getObject(first.delta);
+  const source = delta ?? getObject(first.message);
+  if (!source) return;
+
+  // Reasoning tokens stay hidden: they are reported to onReasoning and never appended to text.
+  const reasoning = getDeltaReasoningText(source);
+  if (reasoning) {
+    state.reasoning += reasoning;
+    invokeStreamCallback(state.onReasoning, reasoning);
+  }
+  const content = extractDeltaText(source.content);
+  if (content) {
+    state.text += content;
+    invokeStreamCallback(state.onDelta, content);
+  }
+}
+
+// Returns true when the [DONE] sentinel is reached.
+function processSseLine(line: string, state: StreamAccumulator): boolean {
+  const normalized = line.replace(/\r$/, "");
+  if (!normalized.trim() || normalized.startsWith(":")) return false;
+  if (!normalized.startsWith("data:")) return false;
+  let data = normalized.slice(5);
+  if (data.startsWith(" ")) data = data.slice(1);
+  data = data.trim();
+  if (!data) return false;
+  if (data === "[DONE]") return true;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data);
+  } catch {
+    throw new Error("The provider returned an unreadable response.");
+  }
+  applyStreamChunk(payload, state);
+  return false;
+}
+
+function processSseText(text: string, state: StreamAccumulator): void {
+  for (const line of text.split("\n")) {
+    if (processSseLine(line, state)) break;
+  }
+}
+
+function looksLikeSseText(text: string): boolean {
+  return /(?:^|\n)\s*(?:data|event):/.test(text.slice(0, 2048)) && text.includes("data:");
+}
+
+async function readSseResponse(
+  body: ReadableStream<Uint8Array>,
+  state: StreamAccumulator,
+  onActivity: () => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let done = false;
+  try {
+    while (!done) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) processSseLine(buffer, state);
+        break;
+      }
+      onActivity();
+      buffer += decoder.decode(chunk.value, { stream: true });
+      let newlineIndex = buffer.indexOf("\n");
+      while (newlineIndex >= 0) {
+        const line = buffer.slice(0, newlineIndex);
+        buffer = buffer.slice(newlineIndex + 1);
+        if (processSseLine(line, state)) {
+          done = true;
+          break;
+        }
+        onActivity();
+        newlineIndex = buffer.indexOf("\n");
+      }
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // The stream may already be closed or errored.
+    }
+  }
+}
+
 export async function generateTextReply(
   provider: string,
   baseUrl: string,
@@ -160,7 +412,9 @@ export async function generateTextReply(
   history: ChatTurn[],
   language: Language,
   maxOutputTokens = 1200,
-  timeoutMs = 45000,
+  // Non-streaming request timeout. Streaming ignores this and uses idle/total
+  // streaming timeouts below (streamOptions.idleTimeoutMs / totalTimeoutMs).
+  timeoutMs?: number,
   reasoningEffort?: "low" | "medium" | "high",
   // Minimal smoke-test probe: tiny system prompt so verifying many models
   // does not burn provider quota on input tokens.
@@ -169,7 +423,9 @@ export async function generateTextReply(
   // Only vision-enabled calls get the "inspect attached images" instruction;
   // text-only calls are told plainly that they cannot receive images, so a
   // text-only model never claims it can read a photo.
-  supportsImageInput?: boolean
+  supportsImageInput?: boolean,
+  // Optional SSE streaming with live delta callbacks and idle/total streaming timeouts.
+  streamOptions?: ChatStreamOptions
 ): Promise<ChatCompletionResult> {
   const imageInstruction = supportsImageInput === true
     ? "Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability."
@@ -305,76 +561,139 @@ export async function generateTextReply(
     };
   }
 
-  let response: Response;
+  const wantsStream = streamOptions?.stream === true && !probe &&
+    provider !== "anthropic" && provider !== "cloudflare" && supportsStreamingChat(provider);
+  if (wantsStream) {
+    body.stream = true;
+    // LiteLLM and OpenAI report final usage in a trailing chunk when asked.
+    if (provider === "litellm" || provider === "openai") {
+      body.stream_options = { include_usage: true };
+    }
+  }
+
+  if (!wantsStream) {
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        redirect: "manual",
+        signal: AbortSignal.timeout(timeoutMs ?? CHAT_JSON_TIMEOUT_MS)
+      });
+    } catch {
+      throw new Error("The provider could not be reached. Please try again.");
+    }
+
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new Error("The provider returned an unreadable response.");
+    }
+    return parseChatPayload(provider, payload, response.ok, response.status);
+  }
+
+  const idleTimeoutMs = streamOptions?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
+  const totalTimeoutMs = streamOptions?.totalTimeoutMs ?? CHAT_TOTAL_TIMEOUT_MS;
+  const controller = new AbortController();
+  let abortReason: "idle" | "total" | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const armIdleTimer = () => {
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      abortReason = abortReason ?? "idle";
+      controller.abort();
+    }, idleTimeoutMs);
+  };
+  const totalTimer = setTimeout(() => {
+    abortReason = abortReason ?? "total";
+    controller.abort();
+  }, totalTimeoutMs);
+  armIdleTimer();
+
+  const state: StreamAccumulator = {
+    text: "",
+    reasoning: "",
+    finishReason: "",
+    reasoningTokens: 0,
+    onReasoning: streamOptions?.onReasoning,
+    onDelta: streamOptions?.onDelta
+  };
+
   try {
-    response = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      redirect: "manual",
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-  } catch {
-    throw new Error("The provider could not be reached. Please try again.");
-  }
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        redirect: "manual",
+        signal: controller.signal
+      });
+    } catch {
+      if (abortReason === "idle") throw new Error(STREAM_IDLE_ERROR);
+      if (abortReason === "total") throw new Error(STREAM_TOTAL_ERROR);
+      throw new Error("The provider could not be reached. Please try again.");
+    }
+    armIdleTimer();
 
-  let payload: unknown;
-  try {
-    payload = await response.json();
-  } catch {
-    throw new Error("The provider returned an unreadable response.");
-  }
+    if (!response.ok) {
+      let payload: unknown;
+      try {
+        const raw = await response.text();
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          payload = undefined;
+        }
+      } catch {
+        payload = undefined;
+      }
+      if (payload !== undefined) throw new Error(getProviderError(payload, response.status));
+      throw new Error("Provider returned HTTP " + response.status + ".");
+    }
 
-  const rootEarly = getObject(payload);
-  if (!response.ok || rootEarly?.success === false) {
-    throw new Error(getProviderError(payload, response.status));
-  }
-
-  const root = getObject(payload);
-  if (!root) throw new Error("The provider returned an invalid response.");
-
-  let text = "";
-  let finishReason = "";
-  let reasoning = "";
-  if (provider === "anthropic") {
-    text = getText(root.content);
-    finishReason = getFinishReason(undefined, root);
-    reasoning = getThinkingBlockText(root.content);
-  } else if (provider === "cloudflare") {
-    const result = getObject(root.result);
-    if (typeof result?.response === "string") {
-      text = result.response;
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (contentType.includes("text/event-stream") && response.body) {
+      await readSseResponse(response.body, state, armIdleTimer);
     } else {
-      // Some Workers AI models answer in OpenAI shape inside result.choices,
-      // or nest the text under result.response.content / result.output_text.
-      const choices = Array.isArray(result?.choices) ? result.choices : [];
-      const first = getObject(choices[0]);
-      const message = getObject(first?.message);
-      const responseObj = getObject(result?.response);
-      finishReason = getFinishReason(first, root);
-      reasoning = getReasoningText(message);
-      text = getText(message?.content) ||
-        (typeof responseObj?.content === "string" ? responseObj.content : "") ||
-        (typeof result?.output_text === "string" ? result.output_text : "");
+      let raw: string;
+      try {
+        raw = await response.text();
+      } catch {
+        throw new Error("The provider returned an unreadable response.");
+      }
+      armIdleTimer();
+      if (looksLikeSseText(raw)) {
+        processSseText(raw, state);
+      } else {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          throw new Error("The provider returned an unreadable response.");
+        }
+        // The provider ignored stream:true and answered with a plain JSON completion.
+        return parseChatPayload(provider, payload, true, response.status);
+      }
     }
-  } else {
-    const choices = Array.isArray(root.choices) ? root.choices : [];
-    const first = getObject(choices[0]);
-    const message = getObject(first?.message);
-    finishReason = getFinishReason(first, root);
-    reasoning = getReasoningText(message);
-    text = getText(message?.content);
-  }
 
-  if (!text) {
-    // A reasoning model can spend the whole output budget on hidden reasoning
-    // and return empty visible content. Say that accurately instead of blaming
-    // the input format; shouldTryFallback() keeps this error fallback-eligible.
-    if (reasoning || getReasoningTokenCount(root) > 0 ||
-        finishReason === "length" || finishReason === "max_tokens") {
-      throw new Error("The model ran out of output tokens while reasoning before writing a reply.");
+    const finalText = state.text.trim();
+    if (!finalText) {
+      throwReasoningOrEmpty(state.finishReason, state.reasoning.length > 0, state.reasoningTokens);
     }
-    throw new Error("The model returned no text. It may require a different input format.");
+    return {
+      text: finalText,
+      ...(state.inputTokens !== undefined ? { inputTokens: state.inputTokens } : {}),
+      ...(state.outputTokens !== undefined ? { outputTokens: state.outputTokens } : {})
+    };
+  } catch (error) {
+    if (abortReason === "idle") throw new Error(STREAM_IDLE_ERROR);
+    if (abortReason === "total") throw new Error(STREAM_TOTAL_ERROR);
+    throw error;
+  } finally {
+    clearTimeout(totalTimer);
+    if (idleTimer !== undefined) clearTimeout(idleTimer);
   }
-  return { text, ...getUsage(root) };
 }
