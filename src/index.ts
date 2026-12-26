@@ -8,7 +8,8 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, resolveChatMaxOutputTokens, resolveReasoningEffort, type ChatAttachment, type ChatTurn } from "./chat";
+import { generateTextReply, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
+import { ThrottledMessageEditor, truncateForStreamingDisplay, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
 import { buildLiveReport, type ReportStatus } from "./live-report";
@@ -1691,12 +1692,6 @@ async function logModelRequest(
   }
 }
 
-function shouldTryFallback(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  if (/HTTP\s+(401|403)\b/i.test(message)) return false;
-  return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|model returned no text|ran out of output tokens/i.test(message);
-}
-
 async function startModelChat(
   env: Env,
   tg: TelegramApi,
@@ -1794,6 +1789,29 @@ async function startModelChat(
       (thinkingSupported ? (fa ? "\nسطح تفکر را از گزینه‌های زیر انتخاب کن؛ حالت پیش‌فرض خاموش است." : "\nChoose a thinking level below; it is off by default.") : ""),
     { inline_keyboard: chatKeyboard }
   );
+}
+
+function createChatStreamOptions(
+  editor: ThrottledMessageEditor,
+  language: Language,
+  state: { visibleText: string }
+): ChatStreamOptions {
+  return {
+    stream: true,
+    onReasoning: () => {
+      // Reasoning deltas only switch the status line; their text is never shown.
+      if (state.visibleText.trim().length === 0) {
+        editor.update(reasoningStatusText(language));
+      }
+    },
+    onDelta: (delta: string) => {
+      state.visibleText += delta;
+      const visible = state.visibleText.trimStart();
+      if (visible) {
+        editor.update(truncateForStreamingDisplay(visible));
+      }
+    }
+  };
 }
 
 async function handleActiveChatMessage(
@@ -2007,6 +2025,16 @@ async function handleActiveChatMessage(
     chatId,
     language === "fa" ? "⏳ در حال دریافت پاسخ از مدل..." : "⏳ Waiting for the model..."
   );
+  // Live streaming edits are throttled (~1.2 s between edits), harmless
+  // "message is not modified" errors are ignored, and 429 retry_after is
+  // respected through the shared edit cooldown in TelegramApi.
+  const streamEditor = new ThrottledMessageEditor(
+    (text) => tg.editMessageText(chatId, progress.message_id, text, undefined, {
+      waitForCooldown: true,
+      retryOnceAfterRateLimit: true,
+      maxCooldownWaitMs: 5000
+    })
+  );
 
   try {
     const cached = cacheKey
@@ -2046,6 +2074,11 @@ async function handleActiveChatMessage(
     } else {
       let result: Awaited<ReturnType<typeof generateTextReply>> | null = null;
       let lastError: unknown;
+      // Visible text already streamed to the user by a failed attempt. Once any
+      // visible text was shown, a fallback model must never overwrite it.
+      let partialVisibleText = "";
+      const primaryAttempt = { visibleText: "" };
+      const primaryStreamOptions = createChatStreamOptions(streamEditor, language, primaryAttempt);
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
@@ -2093,9 +2126,11 @@ async function handleActiveChatMessage(
           requestHistory,
           language,
           maxOutputTokens,
-          45000,
+          undefined,
           resolveReasoningEffort(conversation.thinking_level),
-          capabilities.inputModalities.includes("image")
+          false,
+          capabilities.inputModalities.includes("image"),
+          primaryStreamOptions
         );
         await logModelRequest(
           env, userId, {
@@ -2111,6 +2146,9 @@ async function handleActiveChatMessage(
         );
       } catch (error) {
         lastError = error;
+        if (!canFallbackAfterStreaming(primaryAttempt.visibleText)) {
+          partialVisibleText = primaryAttempt.visibleText;
+        }
         await logModelRequest(
           env, userId, {
             provider_key_id: conversation.provider_key_id,
@@ -2123,8 +2161,8 @@ async function handleActiveChatMessage(
         );
       }
 
-      if (!result && shouldTryFallback(lastError)) {
-        await tg.editMessageText(chatId, progress.message_id, language === "fa"
+      if (!result && canFallbackAfterStreaming(partialVisibleText) && shouldTryFallback(lastError)) {
+        streamEditor.update(language === "fa"
           ? "⚠️ مدل فعلی پاسخ نداد؛ در حال امتحان مدل‌های جایگزین متصل به حساب تو..."
           : "⚠️ The selected model failed. Trying your other verified chat models...");
         const imageCount = requestHistory.reduce(
@@ -2161,7 +2199,10 @@ async function handleActiveChatMessage(
           }
         }
         for (const backup of fallbackCandidates) {
+          if (!canFallbackAfterStreaming(partialVisibleText)) break;
           const attemptStartedAt = Date.now();
+          const backupAttempt = { visibleText: "" };
+          const backupStreamOptions = createChatStreamOptions(streamEditor, language, backupAttempt);
           try {
             if (!env.LITELLM_BASE_URL) continue;
             const prepared = preparedFallbacks.get(backup.id);
@@ -2191,12 +2232,13 @@ async function handleActiveChatMessage(
               backupHistory,
               language,
               backupMaxOutput,
-              45000,
+              undefined,
               backupCapabilities.supportedParameters.includes("reasoning_effort")
                 ? resolveReasoningEffort(conversation.thinking_level)
                 : undefined,
               false,
-              backupCapabilities.inputModalities.includes("image")
+              backupCapabilities.inputModalities.includes("image"),
+              backupStreamOptions
             );
             await logModelRequest(
               env, userId, {
@@ -2221,6 +2263,9 @@ async function handleActiveChatMessage(
             break;
           } catch (backupError) {
             lastError = backupError;
+            if (!canFallbackAfterStreaming(backupAttempt.visibleText)) {
+              partialVisibleText = backupAttempt.visibleText;
+            }
             await logModelRequest(
               env, userId, {
                 provider_key_id: backup.provider_key_id,
@@ -2234,17 +2279,27 @@ async function handleActiveChatMessage(
               undefined,
               true
             );
+            if (!canFallbackAfterStreaming(partialVisibleText)) break;
           }
         }
       }
 
-      if (!result) throw lastError instanceof Error ? lastError : new Error("The model request failed.");
-      responseText = result.text;
-      inputTokens = result.inputTokens;
-      outputTokens = result.outputTokens;
+      if (!result) {
+        if (!canFallbackAfterStreaming(partialVisibleText)) {
+          // Visible text already reached the user: keep the partial answer and
+          // append a short error note instead of overwriting it with a second model.
+          responseText = buildStreamInterruptedText(partialVisibleText, lastError, language);
+        } else {
+          throw lastError instanceof Error ? lastError : new Error("The model request failed.");
+        }
+      } else {
+        responseText = result.text;
+        inputTokens = result.inputTokens;
+        outputTokens = result.outputTokens;
 
-      if (cacheKey && !usedFallback) {
-        await writeChatResponseCache(env.DB, cacheKey, userId, conversation.provider_key_id, result);
+        if (cacheKey && !usedFallback) {
+          await writeChatResponseCache(env.DB, cacheKey, userId, conversation.provider_key_id, result);
+        }
       }
     }
 
@@ -2271,12 +2326,13 @@ async function handleActiveChatMessage(
       const finalText = usedFallback
         ? (language === "fa" ? "✅ پاسخ از مدل جایگزین دریافت شد.\n\n" : "✅ Replied using a fallback model.\n\n") + firstChunk
         : firstChunk;
-      await tg.editMessageText(chatId, progress.message_id, finalText);
+      await streamEditor.flush(finalText);
       for (const chunk of remainingChunks) {
         await tg.sendMessage(chatId, chunk);
       }
     }
   } catch (error) {
+    streamEditor.cancel();
     console.error("Model chat request failed:", error instanceof Error ? error.message : "unknown error");
     const detail = error instanceof Error ? error.message.slice(0, 350) : "Unknown provider error";
     await tg.editMessageText(
@@ -3467,13 +3523,13 @@ export default {
         .catch((error) => notifyCallbackFailure(telegram, update, error)));
       return new Response("OK");
     }
-    try {
-      await handleMessage(update, env, telegram, ctx, url.origin);
-      return new Response("OK");
-    } catch (error) {
+    // Reply 200 to Telegram immediately and process the message in the background
+    // (ctx.waitUntil) so Telegram does not retry the webhook while a long streamed
+    // reply runs. Cloudflare ends waitUntil work 30 s after the response is sent.
+    ctx.waitUntil(handleMessage(update, env, telegram, ctx, url.origin).catch((error) => {
       console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
-      return new Response("Internal error", { status: 500 });
-    }
+    }));
+    return new Response("OK");
   },
 
   /**
