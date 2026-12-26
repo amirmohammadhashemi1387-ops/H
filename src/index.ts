@@ -543,7 +543,8 @@ async function testDiscoveredModels(
         tokenBudget,
         MODEL_TEST_CHAT_TIMEOUT_MS - 1000,
         supportsLowReasoning ? "low" : undefined,
-        true
+        true,
+        capabilities.inputModalities.includes("image")
       );
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), MODEL_TEST_CHAT_TIMEOUT_MS);
@@ -2094,7 +2095,8 @@ async function handleActiveChatMessage(
           maxOutputTokens,
           45000,
           conversation.thinking_level === "normal" ? "medium" :
-            conversation.thinking_level ?? undefined
+            conversation.thinking_level ?? undefined,
+          capabilities.inputModalities.includes("image")
         );
         await logModelRequest(
           env, userId, {
@@ -2196,7 +2198,9 @@ async function handleActiveChatMessage(
               45000,
               backupCapabilities.supportedParameters.includes("reasoning_effort")
                 ? (conversation.thinking_level === "normal" ? "medium" : conversation.thinking_level ?? undefined)
-                : undefined
+                : undefined,
+              false,
+              backupCapabilities.inputModalities.includes("image")
             );
             await logModelRequest(
               env, userId, {

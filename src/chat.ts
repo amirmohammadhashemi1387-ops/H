@@ -85,12 +85,24 @@ export async function generateTextReply(
   reasoningEffort?: "low" | "medium" | "high",
   // Minimal smoke-test probe: tiny system prompt so verifying many models
   // does not burn provider quota on input tokens.
-  probe = false
+  probe = false,
+  // Whether the selected model/connection actually accepts image input.
+  // Only vision-enabled calls get the "inspect attached images" instruction;
+  // text-only calls are told plainly that they cannot receive images, so a
+  // text-only model never claims it can read a photo.
+  supportsImageInput?: boolean
 ): Promise<ChatCompletionResult> {
+  const imageInstruction = supportsImageInput === true
+    ? "Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability."
+    : supportsImageInput === false
+      ? "You do NOT have image input on this model or connection. If asked whether you can view or analyze images, clearly say this model is text-only and cannot receive images."
+      : "Never claim you can view or analyze images unless an image is actually attached to the conversation. Image understanding does not imply image generation or sending capability.";
   const systemPrompt = probe ? "Reply with exactly: OK" :
     "You are a helpful and accurate assistant. Always reply in the same language as the user's latest message, regardless of the bot or app interface language. If the latest message contains Persian, reply in Persian; if it contains English, reply in English; otherwise match the language the user is using. If the message is multilingual, prefer the language used for the actual request. Only use " +
     languageName(language) +
-    " when the latest user message contains no readable language (for example, an image-only message). Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability. Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
+    " when the latest user message contains no readable language (for example, an image-only message). " +
+    imageInstruction +
+    " Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
 
   let url: string;
   let headers: Record<string, string>;
