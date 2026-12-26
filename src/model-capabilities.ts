@@ -16,8 +16,11 @@ export function inferCapabilities(provider: string, modelId: string, displayName
   const isAudioModel = /gpt-4o-audio|gpt-audio|audio-preview|audio-generation|realtime/.test(name);
   // Video-output models are not image-understanding chat models even when the
   // family name contains gemini/gpt/claude.
+  // DeepSeek V4.1 Flash is a vision-capable chat family (dl.new's catalogue
+  // declares `vision: true` for deepseek/deepseek-v4.1-flash-1214), so match
+  // the hyphenated id and the spaced display name ("DeepSeek V4.1 Flash").
   const isVision = !isVideoOutput &&
-    /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b/.test(name);
+    /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b|deepseek[- ]v4\.1[- ]flash/.test(name);
   const isReasoning = /reason|thinking|\bo[134]\b|qwen3\.8-27b|gpt-oss/.test(name);
 
   const isCoding = /coder|code|codestral|starcoder|deepseek-coder|codegemma/.test(name);

@@ -94,9 +94,32 @@ function featuresFromParameters(parameters: string[]): string[] {
   return [...features];
 }
 
+function isTrueFlag(value: unknown): boolean {
+  return value === true || (typeof value === "string" && value.trim().toLowerCase() === "true");
+}
+
+/**
+ * Some OpenAI-compatible catalogs (for example dl.new, which lists
+ * `vision: true` for deepseek/deepseek-v4.1-flash-1214) declare image input
+ * with a boolean flag instead of input_modalities. Recognize the common shapes:
+ * top-level `vision` / `supports_vision` and the same keys under `capabilities`.
+ */
+function hasDeclaredVision(item: Record<string, unknown>, capabilityMetadata: Record<string, unknown> | undefined): boolean {
+  return [
+    item.vision,
+    item.supports_vision,
+    item.supportsVision,
+    capabilityMetadata?.vision,
+    capabilityMetadata?.supports_vision,
+    capabilityMetadata?.supportsVision
+  ].some(isTrueFlag);
+}
+
 function normalizeCapabilities(item: Record<string, unknown>, provider: string, id: string, displayName: string): ModelCapabilities {
   const architecture = getObject(item.architecture);
   const topProvider = getObject(item.top_provider);
+  const capabilityMetadata = getObject(item.capabilities);
+  const declaredVision = hasDeclaredVision(item, capabilityMetadata);
   // Some catalogs report modalities as an architecture string like
   // "text+image->text+image" (OpenRouter) or a task/modality label.
   const modalityText = [architecture?.modality, item.modality, item.task]
@@ -126,8 +149,14 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     : [];
   const isEmbeddingOnly = provider === "gemini" && methods.includes("embedContent") && !methods.includes("generateContent");
 
-  const inputModalities = input ?? (qwenGroq ? ["text", "image"] : isEmbeddingOnly ? ["text"] : inferred.inputModalities);
+  const baseInputModalities = input ?? (qwenGroq ? ["text", "image"] : isEmbeddingOnly ? ["text"] : inferred.inputModalities);
   const outputModalities = output ?? (qwenGroq ? ["text"] : isEmbeddingOnly ? ["embeddings"] : inferred.outputModalities);
+  // Trust a provider's explicit vision flag for text-output models, even when
+  // the catalogue omits input_modalities or the model name is unfamiliar.
+  const providerDeclaredVision = declaredVision && outputModalities.includes("text");
+  const inputModalities = providerDeclaredVision && !baseInputModalities.includes("image")
+    ? [...baseInputModalities, "image"]
+    : baseInputModalities;
   const taskOnly = inferred.categories.some((category) =>
     ["embeddings", "reranking", "translation", "classification", "moderation", "transcription",
       "audio-generation", "image-generation", "image-editing", "video-generation", "ocr"].includes(category)
@@ -141,7 +170,6 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
   // commonly expose supported_parameters, while some return supportedParameters
   // or nest the same list under capabilities. Normalize these shapes before
   // the UI and request builder consume the capability metadata.
-  const capabilityMetadata = getObject(item.capabilities);
   const supportedParameterSource =
     item.supported_parameters ??
     item.supportedParameters ??
@@ -216,7 +244,7 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
     features: [...featureSet],
     supportedParameters,
     canChat: isEmbeddingOnly ? false : canChat,
-    confidence: (input && output) || qwenGroq ? "provider" : inferred.confidence,
+    confidence: (input && output) || qwenGroq || providerDeclaredVision ? "provider" : inferred.confidence,
     description: description ?? (qwenGroq
       ? "مدل چندوجهی Qwen 3.8 27B از Alibaba؛ ورودی متن و تصویر، خروجی متن، بینایی، OCR، استدلال، فراخوانی ابزار و خروجی JSON."
       : undefined),
