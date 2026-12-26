@@ -1,0 +1,14 @@
+{
+  "name": "botkeep-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-dependency streaming relay for the API getaway Telegram bot on Botkeep",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}
