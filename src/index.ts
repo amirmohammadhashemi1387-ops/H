@@ -8,7 +8,7 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, type ChatAttachment, type ChatTurn } from "./chat";
+import { generateTextReply, resolveChatMaxOutputTokens, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
 import { buildLiveReport, type ReportStatus } from "./live-report";
@@ -1694,7 +1694,7 @@ async function logModelRequest(
 function shouldTryFallback(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (/HTTP\s+(401|403)\b/i.test(message)) return false;
-  return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|model returned no text/i.test(message);
+  return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|model returned no text|ran out of output tokens/i.test(message);
 }
 
 async function startModelChat(
@@ -1951,7 +1951,7 @@ async function handleActiveChatMessage(
     }
   }
 
-  const maxOutputTokens = Math.max(64, Math.min(capabilities.maxOutputTokens ?? 1200, 1200));
+  const maxOutputTokens = resolveChatMaxOutputTokens(capabilities);
   const optimized = compactChatHistory(history, {
     contextWindow: capabilities.contextWindow,
     maxOutputTokens,
@@ -2176,10 +2176,7 @@ async function handleActiveChatMessage(
               );
             }
             const backupCapabilities = readCapabilities(backup.capabilities_json);
-            const backupMaxOutput = Math.max(
-              64,
-              Math.min(backupCapabilities.maxOutputTokens ?? 1200, 1200)
-            );
+            const backupMaxOutput = resolveChatMaxOutputTokens(backupCapabilities);
             const backupOptimized = compactChatHistory(history, {
               contextWindow: backupCapabilities.contextWindow,
               maxOutputTokens: backupMaxOutput,

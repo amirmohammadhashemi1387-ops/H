@@ -17,6 +17,24 @@ export interface ChatCompletionResult {
   outputTokens?: number;
 }
 
+// Upper bound for a chat reply. Reasoning models can spend most of the budget
+// on hidden reasoning before writing visible text, so 1200 was too low.
+export const CHAT_MAX_OUTPUT_TOKENS = 4096;
+
+/**
+ * Maximum output tokens to request for a chat turn: up to
+ * CHAT_MAX_OUTPUT_TOKENS, never more than the model itself reports.
+ */
+export function resolveChatMaxOutputTokens(
+  capabilities?: { maxOutputTokens?: number } | null
+): number {
+  const modelLimit = capabilities?.maxOutputTokens;
+  const limit = typeof modelLimit === "number" && Number.isFinite(modelLimit)
+    ? Math.min(modelLimit, CHAT_MAX_OUTPUT_TOKENS)
+    : CHAT_MAX_OUTPUT_TOKENS;
+  return Math.max(64, limit);
+}
+
 function getObject(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -54,6 +72,50 @@ function getUsage(payload: Record<string, unknown>): { inputTokens?: number; out
   ].find((value): value is number => typeof value === "number" && Number.isFinite(value));
 
   return { inputTokens: input, outputTokens: output };
+}
+
+function getFinishReason(choice: Record<string, unknown> | undefined, root: Record<string, unknown>): string {
+  const value = [choice?.finish_reason, root.finish_reason, root.stop_reason]
+    .find((item): item is string => typeof item === "string" && item.length > 0);
+  return value ?? "";
+}
+
+function getReasoningText(message: Record<string, unknown> | undefined): string {
+  if (!message) return "";
+  for (const key of ["reasoning_content", "reasoning", "thinking"]) {
+    const value = message[key];
+    if (typeof value === "string" && value.trim()) return value.trim();
+    if (Array.isArray(value)) {
+      const joined = getText(value);
+      if (joined) return joined;
+    }
+  }
+  return "";
+}
+
+function getThinkingBlockText(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    const item = getObject(part);
+    if (!item) continue;
+    if ((item.type === "thinking" || item.type === "reasoning") &&
+        typeof item.thinking === "string" && item.thinking.trim()) {
+      return item.thinking.trim();
+    }
+  }
+  return "";
+}
+
+function getReasoningTokenCount(root: Record<string, unknown>): number {
+  const usages = [getObject(root.usage), getObject(getObject(root.result)?.usage)];
+  for (const usage of usages) {
+    if (!usage) continue;
+    const details = getObject(usage.completion_tokens_details) ?? getObject(usage.output_tokens_details);
+    for (const value of [details?.reasoning_tokens, usage.reasoning_tokens]) {
+      if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+    }
+  }
+  return 0;
 }
 
 function getProviderError(payload: unknown, status: number): string {
@@ -255,8 +317,12 @@ export async function generateTextReply(
   if (!root) throw new Error("The provider returned an invalid response.");
 
   let text = "";
+  let finishReason = "";
+  let reasoning = "";
   if (provider === "anthropic") {
     text = getText(root.content);
+    finishReason = getFinishReason(undefined, root);
+    reasoning = getThinkingBlockText(root.content);
   } else if (provider === "cloudflare") {
     const result = getObject(root.result);
     if (typeof result?.response === "string") {
@@ -268,6 +334,8 @@ export async function generateTextReply(
       const first = getObject(choices[0]);
       const message = getObject(first?.message);
       const responseObj = getObject(result?.response);
+      finishReason = getFinishReason(first, root);
+      reasoning = getReasoningText(message);
       text = getText(message?.content) ||
         (typeof responseObj?.content === "string" ? responseObj.content : "") ||
         (typeof result?.output_text === "string" ? result.output_text : "");
@@ -276,9 +344,20 @@ export async function generateTextReply(
     const choices = Array.isArray(root.choices) ? root.choices : [];
     const first = getObject(choices[0]);
     const message = getObject(first?.message);
+    finishReason = getFinishReason(first, root);
+    reasoning = getReasoningText(message);
     text = getText(message?.content);
   }
 
-  if (!text) throw new Error("The model returned no text. It may require a different input format.");
+  if (!text) {
+    // A reasoning model can spend the whole output budget on hidden reasoning
+    // and return empty visible content. Say that accurately instead of blaming
+    // the input format; shouldTryFallback() keeps this error fallback-eligible.
+    if (reasoning || getReasoningTokenCount(root) > 0 ||
+        finishReason === "length" || finishReason === "max_tokens") {
+      throw new Error("The model ran out of output tokens while reasoning before writing a reply.");
+    }
+    throw new Error("The model returned no text. It may require a different input format.");
+  }
   return { text, ...getUsage(root) };
 }
