@@ -21,7 +21,11 @@ export function inferCapabilities(provider: string, modelId: string, displayName
   // the hyphenated id and the spaced display name ("DeepSeek V4.1 Flash").
   const isVision = !isVideoOutput &&
     /vision|\bvl\b|pixtral|llava|gemini|gpt-4o|gpt-4\.1|gpt-5|gpt-6|claude-3|claude-4|llama-4|qwen3\.8-27b|deepseek[- ]v4\.1[- ]flash/.test(name);
-  const isReasoning = /reason|thinking|\bo[134]\b|qwen3\.8-27b|gpt-oss/.test(name);
+  // DeepSeek V4.1 Flash is a reasoning chat family (Altare logs show it
+  // spending reasoning_tokens on every call), so it gets the in-chat thinking
+  // level picker. DeepSeek V3 / deepseek-chat stay untouched unless their
+  // catalog metadata declares reasoning.
+  const isReasoning = /reason|thinking|\bo[134]\b|qwen3\.8-27b|gpt-oss|deepseek[-/\s_]?v4\.1[-/\s_]?flash/.test(name);
 
   const isCoding = /coder|code|codestral|starcoder|deepseek-coder|codegemma/.test(name);
   const isOcr = /ocr|document-ocr|text-recognition/.test(name);

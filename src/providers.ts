@@ -115,6 +115,27 @@ function hasDeclaredVision(item: Record<string, unknown>, capabilityMetadata: Re
   ].some(isTrueFlag);
 }
 
+/**
+ * Some OpenAI-compatible catalogs declare reasoning with a boolean flag
+ * (`reasoning: true`, `supports_reasoning: true`, `thinking: true`) or nest
+ * the same key under `capabilities`. Recognize those shapes so the in-chat
+ * thinking-level picker (gated on supportedParameters containing
+ * reasoning_effort) appears for any model whose provider says it reasons.
+ */
+function hasDeclaredReasoning(item: Record<string, unknown>, capabilityMetadata: Record<string, unknown> | undefined): boolean {
+  return [
+    item.reasoning,
+    item.supports_reasoning,
+    item.supportsReasoning,
+    item.thinking,
+    item.supports_thinking,
+    capabilityMetadata?.reasoning,
+    capabilityMetadata?.supports_reasoning,
+    capabilityMetadata?.supportsReasoning,
+    capabilityMetadata?.thinking
+  ].some(isTrueFlag);
+}
+
 function normalizeCapabilities(item: Record<string, unknown>, provider: string, id: string, displayName: string): ModelCapabilities {
   const architecture = getObject(item.architecture);
   const topProvider = getObject(item.top_provider);
@@ -154,6 +175,8 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
   // Trust a provider's explicit vision flag for text-output models, even when
   // the catalogue omits input_modalities or the model name is unfamiliar.
   const providerDeclaredVision = declaredVision && outputModalities.includes("text");
+  const providerDeclaredReasoning = hasDeclaredReasoning(item, capabilityMetadata) &&
+    outputModalities.includes("text");
   const inputModalities = providerDeclaredVision && !baseInputModalities.includes("image")
     ? [...baseInputModalities, "image"]
     : baseInputModalities;
@@ -186,10 +209,19 @@ function normalizeCapabilities(item: Record<string, unknown>, provider: string, 
       if (!supportedParameters.includes(parameter)) supportedParameters.push(parameter);
     }
   }
+  // Reasoning chat models accept a reasoning effort control when either the
+  // model name/declared flag says it reasons or the catalog already lists the
+  // parameter. Non-chat outputs (embeddings, images, video, speech) never get it.
+  const reasoningCapable = canChat &&
+    (inferred.features.includes("reasoning") || providerDeclaredReasoning);
+  if (reasoningCapable && !supportedParameters.includes("reasoning_effort")) {
+    supportedParameters.push("reasoning_effort");
+  }
   const featureSet = new Set([
     ...inferred.features,
     ...featuresFromParameters(supportedParameters)
   ]);
+  if (providerDeclaredReasoning && canChat) featureSet.add("reasoning");
   if (qwenGroq) {
     for (const feature of ["vision", "tool-use", "json-object-mode", "json-schema-mode", "reasoning", "multilingual"]) {
       featureSet.add(feature);

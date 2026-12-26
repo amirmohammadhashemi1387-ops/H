@@ -8,7 +8,7 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, resolveChatMaxOutputTokens, type ChatAttachment, type ChatTurn } from "./chat";
+import { generateTextReply, resolveChatMaxOutputTokens, resolveReasoningEffort, type ChatAttachment, type ChatTurn } from "./chat";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
 import { buildLiveReport, type ReportStatus } from "./live-report";
@@ -2094,8 +2094,7 @@ async function handleActiveChatMessage(
           language,
           maxOutputTokens,
           45000,
-          conversation.thinking_level === "normal" ? "medium" :
-            conversation.thinking_level ?? undefined,
+          resolveReasoningEffort(conversation.thinking_level),
           capabilities.inputModalities.includes("image")
         );
         await logModelRequest(
@@ -2194,7 +2193,7 @@ async function handleActiveChatMessage(
               backupMaxOutput,
               45000,
               backupCapabilities.supportedParameters.includes("reasoning_effort")
-                ? (conversation.thinking_level === "normal" ? "medium" : conversation.thinking_level ?? undefined)
+                ? resolveReasoningEffort(conversation.thinking_level)
                 : undefined,
               false,
               backupCapabilities.inputModalities.includes("image")
