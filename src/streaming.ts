@@ -1,7 +1,16 @@
 import type { Language } from "./i18n.ts";
 
 /** Minimum delay between two live edits of the same Telegram message while a reply streams. */
-export const STREAM_EDIT_INTERVAL_MS = 1200;
+export const STREAM_EDIT_INTERVAL_MS = 2000;
+
+/**
+ * Hard cap on live edits per reply. Every editMessageText is a Worker
+ * subrequest and the free plan allows 50 per invocation; a long stream
+ * editing every interval would blow that budget (observed in production:
+ * "Too many subrequests by single Worker invocation"). After the cap the
+ * live view simply stops updating; flush() still writes the final answer.
+ */
+export const STREAM_MAX_LIVE_EDITS = 15;
 
 /** Intermediate live edits stay safely below Telegram's 4096-character message limit. */
 export const STREAM_DISPLAY_LIMIT = 3800;
@@ -67,20 +76,24 @@ export class ThrottledMessageEditor {
   private readonly editText: (text: string) => Promise<unknown>;
   private readonly intervalMs: number;
   private readonly now: () => number;
+  private readonly maxLiveEdits: number;
+  private liveEditsSent = 0;
 
   constructor(
     editText: (text: string) => Promise<unknown>,
     intervalMs = STREAM_EDIT_INTERVAL_MS,
-    now: () => number = Date.now
+    now: () => number = Date.now,
+    maxLiveEdits = STREAM_MAX_LIVE_EDITS
   ) {
     this.editText = editText;
     this.intervalMs = intervalMs;
     this.now = now;
+    this.maxLiveEdits = maxLiveEdits;
   }
 
   /** Queue the latest text; it is sent immediately when the interval has elapsed, otherwise coalesced. */
   update(text: string): void {
-    if (this.closed) return;
+    if (this.closed || this.liveEditsSent >= this.maxLiveEdits) return;
     this.latestText = text;
     this.kick();
   }
@@ -104,6 +117,7 @@ export class ThrottledMessageEditor {
     this.latestText = null;
     if (text === this.lastSentText) return this.chain;
     this.lastSentAt = this.now();
+    this.liveEditsSent++;
     this.chain = this.chain.then(async () => {
       try {
         await this.editText(text);

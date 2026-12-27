@@ -314,7 +314,7 @@ test("truncateForStreamingDisplay stays under the Telegram limit and never split
 });
 
 test("throttled editor coalesces live updates and writes the final text last", async () => {
-  assert.ok(STREAM_EDIT_INTERVAL_MS >= 1200 && STREAM_EDIT_INTERVAL_MS <= 1500);
+  assert.ok(STREAM_EDIT_INTERVAL_MS >= 2000);
   const calls = [];
   const editor = new ThrottledMessageEditor(async (text) => { calls.push(text); }, 60);
   editor.update("پاسخ");
@@ -325,6 +325,22 @@ test("throttled editor coalesces live updates and writes the final text last", a
   editor.update("ignored after flush");
   await sleep(80);
   assert.deepEqual(calls, ["پاسخ", "پاسخ کامل نهایی"]);
+});
+
+test("throttled editor caps live edits so a long stream cannot blow the subrequest budget", async () => {
+  const calls = [];
+  let clock = 0;
+  const editor = new ThrottledMessageEditor(
+    async (text) => { calls.push(text); }, 100, () => clock, 3
+  );
+  for (let i = 1; i <= 10; i++) {
+    clock += 200;
+    editor.update("chunk " + i);
+    await sleep(10);
+  }
+  assert.equal(calls.length, 3);
+  await editor.flush("final answer");
+  assert.deepEqual(calls, ["chunk 1", "chunk 2", "chunk 3", "final answer"]);
 });
 
 test("reasoning status text follows the bot language", () => {

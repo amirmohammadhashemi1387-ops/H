@@ -1675,7 +1675,8 @@ async function logModelRequest(
   latencyMs: number,
   inputTokens?: number,
   outputTokens?: number,
-  usedFallback = false
+  usedFallback = false,
+  errorMessage?: string
 ): Promise<void> {
   const cost = status === "success"
     ? estimateModelCost(model.capabilities_json, model.provider_name, inputTokens, outputTokens)
@@ -1683,8 +1684,8 @@ async function logModelRequest(
   try {
     await env.DB.prepare(
       "INSERT INTO usage_logs " +
-      "(user_id, provider_key_id, model_id, input_tokens, output_tokens, estimated_cost, latency_ms, request_status, cost_source, used_fallback) " +
-      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+      "(user_id, provider_key_id, model_id, input_tokens, output_tokens, estimated_cost, latency_ms, request_status, cost_source, used_fallback, error_message) " +
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     ).bind(
       userId,
       model.provider_key_id,
@@ -1695,7 +1696,8 @@ async function logModelRequest(
       Math.max(0, Math.floor(latencyMs)),
       status,
       cost?.source ?? null,
-      usedFallback ? 1 : 0
+      usedFallback ? 1 : 0,
+      errorMessage ? errorMessage.slice(0, 500) : null
     ).run();
   } catch (error) {
     // Metrics must never turn a successful model response into a failed chat.
@@ -2186,11 +2188,20 @@ async function handleActiveChatMessage(
             capabilities_json: conversation.capabilities_json
           },
           "failed",
-          Date.now() - primaryStartedAt
+          Date.now() - primaryStartedAt,
+          undefined,
+          undefined,
+          false,
+          error instanceof Error ? error.message : String(error)
         );
       }
 
       if (!result && canFallbackAfterStreaming(partialVisibleText) && shouldTryFallback(lastError)) {
+        console.error("Chat fallback triggered:", {
+          provider: conversation.provider_name,
+          model: conversation.model_id,
+          error: lastError instanceof Error ? lastError.message.slice(0, 500) : String(lastError).slice(0, 500)
+        });
         streamEditor.update(escapeTelegramHtml(language === "fa"
           ? "⚠️ مدل فعلی پاسخ نداد؛ در حال امتحان مدل‌های جایگزین متصل به حساب تو..."
           : "⚠️ The selected model failed. Trying your other verified chat models..."));
@@ -2313,7 +2324,8 @@ async function handleActiveChatMessage(
               Date.now() - attemptStartedAt,
               undefined,
               undefined,
-              true
+              true,
+              backupError instanceof Error ? backupError.message : String(backupError)
             );
             if (!canFallbackAfterStreaming(partialVisibleText)) break;
           }

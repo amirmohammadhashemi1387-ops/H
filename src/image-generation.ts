@@ -185,6 +185,10 @@ export async function generateImage(request: ImageGenerationRequest): Promise<Ge
         if (firstError instanceof ImageGenerationError && firstError.code === "billing") {
           throw firstError;
         }
+        console.error("Image generation fallback to chat/completions:", {
+          model: bareModel,
+          error: firstError instanceof Error ? firstError.message.slice(0, 300) : "unknown error"
+        });
         try {
           const payload = await postJson(base + "/chat/completions", headers, {
             model: bareModel,
