@@ -1,0 +1,359 @@
+import type { ChatQueuePayload, Env, TelegramDocument, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser } from "./types.ts";
+import type { TelegramApi } from "./telegram.ts";
+
+/** Cloudflare Queue used for heavy AI chat replies (see wrangler.toml). */
+export const CHAT_QUEUE_NAME = "api-getaway-chat-queue";
+
+/**
+ * Safety ceiling for an enqueued chat payload. Cloudflare Queues accept up to
+ * 128 KiB per message; Telegram text/photo metadata stays far below this, and
+ * image bytes are never enqueued (they are downloaded inside the consumer).
+ */
+export const CHAT_QUEUE_MAX_PAYLOAD_BYTES = 100 * 1024;
+
+export const CHAT_UPDATE_STATUS_PROCESSING = "processing";
+export const CHAT_UPDATE_STATUS_DONE = "done";
+export const CHAT_UPDATE_STATUS_FAILED = "failed";
+
+export const CHAT_QUEUE_RETRY_DELAY_SECONDS = 10;
+
+/** Placeholder origin for continuation links; chat processing never depends on it. */
+export const INTERNAL_QUEUE_ORIGIN = "https://api-getaway.internal";
+
+const SYNCHRONOUS_ONLY_COMMANDS = new Set(["/start", "/admin", "/exit", "/stop", "/end"]);
+
+/**
+ * Commands and provider-setup flows that must stay synchronous:
+ * they are fast and may contain secrets (API keys) that must never be written
+ * into a queue message.
+ */
+export function isSynchronousOnlyText(text: string): boolean {
+  const normalized = text.trim().toLowerCase();
+  if (!normalized) return false;
+  if (SYNCHRONOUS_ONLY_COMMANDS.has(normalized)) return true;
+  return normalized.startsWith("/image");
+}
+
+/**
+ * Whether an incoming private message belongs to an active conversation and
+ * therefore invokes an AI model. Only these messages are enqueued on
+ * CHAT_QUEUE; commands, setup flows and non-chat replies stay on the fast
+ * synchronous (waitUntil) path.
+ */
+export async function shouldEnqueueChatMessage(
+  env: Pick<Env, "DB">,
+  message: TelegramMessage
+): Promise<boolean> {
+  if (!message.from || !Number.isSafeInteger(message.from.id)) return false;
+  if (message.chat?.type !== "private" || !Number.isSafeInteger(message.chat?.id)) return false;
+  const textValue = message.text ?? message.caption ?? "";
+  if (!textValue && !message.photo?.length && !message.document) return false;
+  if (isSynchronousOnlyText(textValue)) return false;
+
+  const telegramId = String(message.from.id);
+  const session = await env.DB.prepare(
+    "SELECT step FROM user_sessions WHERE telegram_id=?"
+  ).bind(telegramId).first<{ step: string }>();
+  if (session && (session.step === "awaiting_key" || session.step === "awaiting_base_url")) {
+    return false;
+  }
+
+  const active = await env.DB.prepare(
+    "SELECT 1 AS active FROM conversations c " +
+    "INNER JOIN users u ON u.id=c.user_id " +
+    "INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
+    "WHERE u.telegram_id=? AND c.status='active' LIMIT 1"
+  ).bind(telegramId).first<{ active: number }>();
+  return !!active;
+}
+
+function sanitizeSender(from: TelegramUser): TelegramUser | null {
+  if (!Number.isSafeInteger(from.id)) return null;
+  return {
+    id: from.id,
+    ...(typeof from.first_name === "string" && from.first_name
+      ? { first_name: from.first_name.slice(0, 128) }
+      : {}),
+    ...(typeof from.username === "string" && from.username
+      ? { username: from.username.slice(0, 64) }
+      : {}),
+    ...(typeof from.language_code === "string" && from.language_code
+      ? { language_code: from.language_code.slice(0, 16) }
+      : {})
+  };
+}
+
+function sanitizePhotoSizes(photo: TelegramPhotoSize[] | undefined): TelegramPhotoSize[] | undefined {
+  if (!Array.isArray(photo) || !photo.length) return undefined;
+  const sanitized = photo
+    .filter((size) => typeof size?.file_id === "string" && size.file_id.length > 0)
+    .map((size) => ({
+      file_id: size.file_id,
+      width: Number.isFinite(size.width) ? size.width : 0,
+      height: Number.isFinite(size.height) ? size.height : 0,
+      ...(typeof size.file_size === "number" && Number.isFinite(size.file_size)
+        ? { file_size: size.file_size }
+        : {})
+    }));
+  return sanitized.length ? sanitized : undefined;
+}
+
+function sanitizeDocument(document: TelegramDocument | undefined): TelegramDocument | undefined {
+  if (!document || typeof document.file_id !== "string" || !document.file_id) return undefined;
+  return {
+    file_id: document.file_id,
+    ...(typeof document.file_name === "string" && document.file_name
+      ? { file_name: document.file_name.slice(0, 255) }
+      : {}),
+    ...(typeof document.mime_type === "string" && document.mime_type
+      ? { mime_type: document.mime_type.slice(0, 128) }
+      : {}),
+    ...(typeof document.file_size === "number" && Number.isFinite(document.file_size)
+      ? { file_size: document.file_size }
+      : {})
+  };
+}
+
+/**
+ * Builds the small queue payload for a Telegram update. Only identifiers and
+ * metadata are copied; image bytes are fetched from Telegram again inside the
+ * queue consumer via file_id.
+ */
+export function buildChatQueuePayload(update: TelegramUpdate, now = Date.now()): ChatQueuePayload | null {
+  const message = update?.message;
+  if (!message || !Number.isSafeInteger(update.update_id)) return null;
+  if (!message.from || !Number.isSafeInteger(message.from.id)) return null;
+  if (!message.chat || !Number.isSafeInteger(message.chat.id)) return null;
+  const sender = sanitizeSender(message.from);
+  if (!sender) return null;
+
+  const photo = sanitizePhotoSizes(message.photo);
+  const document = sanitizeDocument(message.document);
+  const sanitizedMessage: TelegramMessage = {
+    message_id: message.message_id,
+    from: sender,
+    chat: { id: message.chat.id, type: message.chat.type },
+    ...(typeof message.text === "string" ? { text: message.text } : {}),
+    ...(typeof message.caption === "string" ? { caption: message.caption } : {}),
+    ...(photo ? { photo } : {}),
+    ...(document ? { document } : {})
+  };
+
+  return {
+    updateId: update.update_id,
+    chatId: message.chat.id,
+    userId: message.from.id,
+    message: sanitizedMessage,
+    queuedAt: now
+  };
+}
+
+export function chatQueuePayloadByteLength(payload: ChatQueuePayload): number {
+  return new TextEncoder().encode(JSON.stringify(payload)).length;
+}
+
+export function isChatQueuePayloadWithinLimit(payload: ChatQueuePayload): boolean {
+  return chatQueuePayloadByteLength(payload) < CHAT_QUEUE_MAX_PAYLOAD_BYTES;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Runtime validation for queue message bodies (Cloudflare delivers `unknown`). */
+export function isValidChatQueuePayload(value: unknown): value is ChatQueuePayload {
+  if (!isRecord(value)) return false;
+  if (!Number.isSafeInteger(value.updateId) || !Number.isSafeInteger(value.chatId) ||
+      !Number.isSafeInteger(value.userId)) {
+    return false;
+  }
+  const message = value.message;
+  if (!isRecord(message)) return false;
+  if (!Number.isSafeInteger(message.message_id)) return false;
+  if (!isRecord(message.chat) || message.chat.id !== value.chatId ||
+      message.chat.type !== "private") {
+    return false;
+  }
+  if (!isRecord(message.from) || message.from.id !== value.userId) return false;
+
+  const hasText = typeof message.text === "string" || typeof message.caption === "string";
+  const hasPhoto = Array.isArray(message.photo) &&
+    message.photo.some((size) => isRecord(size) && typeof size.file_id === "string" && size.file_id.length > 0);
+  const hasDocument = isRecord(message.document) &&
+    typeof message.document.file_id === "string" && message.document.file_id.length > 0;
+  if (!hasText && !hasPhoto && !hasDocument) return false;
+
+  try {
+    return new TextEncoder().encode(JSON.stringify(value)).length < 128 * 1024;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Atomically claims a Telegram update_id before the AI model is called.
+ * Returns true only for the delivery that owns processing. Duplicate deliveries
+ * (already `processing` or `done`) return false; a previously `failed` row may be
+ * reclaimed for the queue's single retry.
+ */
+export async function claimChatUpdate(
+  db: D1Database,
+  updateId: number,
+  chatId: number,
+  now = Date.now()
+): Promise<boolean> {
+  const inserted = await db.prepare(
+    "INSERT OR IGNORE INTO processed_chat_updates (update_id, chat_id, status, created_at, updated_at) " +
+    "VALUES (?, ?, 'processing', ?, ?)"
+  ).bind(updateId, chatId, now, now).run();
+  if (Number(inserted.meta?.changes ?? 0) > 0) return true;
+
+  const retried = await db.prepare(
+    "UPDATE processed_chat_updates SET status='processing', updated_at=? " +
+    "WHERE update_id=? AND status='failed'"
+  ).bind(now, updateId).run();
+  return Number(retried.meta?.changes ?? 0) > 0;
+}
+
+export async function markChatUpdateStatus(
+  db: D1Database,
+  updateId: number,
+  status: string,
+  now = Date.now()
+): Promise<void> {
+  await db.prepare(
+    "UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?"
+  ).bind(status, now, updateId).run();
+}
+
+/**
+ * Routes an incoming webhook message: active-chat messages go to CHAT_QUEUE so
+ * the worker can answer 200 OK immediately and the consumer gets the 15-minute
+ * budget; everything else runs on the synchronous waitUntil path as before.
+ * When CHAT_QUEUE is absent (tests/local fallback) or the queue send fails, the
+ * synchronous path is used unchanged.
+ */
+export async function routeIncomingMessage(
+  env: Env,
+  update: TelegramUpdate,
+  runSynchronously: (update: TelegramUpdate) => void | Promise<void>
+): Promise<"enqueued" | "synchronous"> {
+  const message = update?.message;
+  if (message && env.CHAT_QUEUE && Number.isSafeInteger(update.update_id)) {
+    try {
+      if (await shouldEnqueueChatMessage(env, message)) {
+        const payload = buildChatQueuePayload(update);
+        if (payload && isChatQueuePayloadWithinLimit(payload)) {
+          await env.CHAT_QUEUE.send(payload);
+          return "enqueued";
+        }
+      }
+    } catch (error) {
+      console.error(
+        "Chat queue enqueue failed; processing message synchronously:",
+        error instanceof Error ? error.message : "unknown error"
+      );
+    }
+  }
+  await runSynchronously(update);
+  return "synchronous";
+}
+
+export interface ChatQueueMessageLike<T> {
+  body: T;
+  attempts?: number;
+  ack(): void;
+  retry(options?: { delaySeconds?: number }): void;
+}
+
+export interface ChatQueueBatchLike<T> {
+  messages: ReadonlyArray<ChatQueueMessageLike<T>>;
+}
+
+export interface ChatQueueConsumerDeps {
+  handleMessage: (
+    update: TelegramUpdate,
+    env: Env,
+    tg: TelegramApi,
+    ctx: ExecutionContext,
+    origin: string
+  ) => Promise<void>;
+  createTelegram: (token: string) => TelegramApi;
+  now?: () => number;
+  origin?: string;
+}
+
+export interface ChatQueueBatchSummary {
+  processed: number;
+  duplicates: number;
+  failed: number;
+  dropped: number;
+}
+
+/**
+ * Cloudflare Queue consumer: `max_batch_size = 1`, so each message gets the full
+ * 15-minute consumer invocation budget. Each update_id is claimed once; a
+ * duplicate delivery is acked without calling the LLM again. Permanent errors
+ * are acked so Telegram users do not receive repeated replies.
+ */
+export async function processChatQueueBatch(
+  batch: ChatQueueBatchLike<unknown>,
+  env: Env,
+  ctx: ExecutionContext,
+  deps: ChatQueueConsumerDeps
+): Promise<ChatQueueBatchSummary> {
+  const summary: ChatQueueBatchSummary = { processed: 0, duplicates: 0, failed: 0, dropped: 0 };
+  const now = () => deps.now?.() ?? Date.now();
+
+  for (const item of batch.messages) {
+    const payload = item.body;
+    if (!isValidChatQueuePayload(payload)) {
+      console.error("Dropping invalid chat queue message");
+      item.ack();
+      summary.dropped++;
+      continue;
+    }
+
+    let claimed = false;
+    try {
+      claimed = await claimChatUpdate(env.DB, payload.updateId, payload.chatId, now());
+    } catch (error) {
+      console.error("Could not claim queued chat update:", error instanceof Error ? error.message : "unknown error");
+      summary.failed++;
+      if ((item.attempts ?? 1) <= 1) item.retry({ delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
+      else item.ack();
+      continue;
+    }
+    if (!claimed) {
+      console.log("Skipping duplicate chat update delivery:", payload.updateId);
+      item.ack();
+      summary.duplicates++;
+      continue;
+    }
+
+    try {
+      const tg = deps.createTelegram(env.TELEGRAM_BOT_TOKEN);
+      const update: TelegramUpdate = { update_id: payload.updateId, message: payload.message };
+      await deps.handleMessage(update, env, tg, ctx, deps.origin ?? INTERNAL_QUEUE_ORIGIN);
+      try {
+        await markChatUpdateStatus(env.DB, payload.updateId, CHAT_UPDATE_STATUS_DONE, now());
+      } catch (error) {
+        console.error("Could not mark chat update done:", error instanceof Error ? error.message : "unknown error");
+      }
+      item.ack();
+      summary.processed++;
+    } catch (error) {
+      console.error("Queued chat update failed:", error instanceof Error ? error.message : "unknown error");
+      try {
+        await markChatUpdateStatus(env.DB, payload.updateId, CHAT_UPDATE_STATUS_FAILED, now());
+      } catch (markError) {
+        console.error("Could not mark chat update failed:", markError instanceof Error ? markError.message : "unknown error");
+      }
+      summary.failed++;
+      if ((item.attempts ?? 1) <= 1) item.retry({ delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
+      else item.ack();
+    }
+  }
+
+  return summary;
+}

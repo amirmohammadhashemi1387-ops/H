@@ -8,7 +8,8 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
+import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, STREAM_IDLE_TIMEOUT_MS, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
+import { processChatQueueBatch, routeIncomingMessage, INTERNAL_QUEUE_ORIGIN } from "./chat-queue";
 import { ThrottledMessageEditor, truncateForStreamingDisplay, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
@@ -1794,10 +1795,13 @@ async function startModelChat(
 function createChatStreamOptions(
   editor: ThrottledMessageEditor,
   language: Language,
-  state: { visibleText: string }
+  state: { visibleText: string },
+  totalTimeoutMs = CHAT_TOTAL_TIMEOUT_MS
 ): ChatStreamOptions {
   return {
     stream: true,
+    idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+    totalTimeoutMs,
     onReasoning: () => {
       // Reasoning deltas only switch the status line; their text is never shown.
       if (state.visibleText.trim().length === 0) {
@@ -2036,6 +2040,12 @@ async function handleActiveChatMessage(
     })
   );
 
+  // Shared reply budget (primary + fallback attempts) keeps the whole run well
+  // inside the 15-minute Cloudflare Queue consumer wall clock.
+  const replyDeadline = Date.now() + CHAT_REPLY_BUDGET_MS;
+  const remainingAttemptTimeoutMs = () =>
+    Math.max(15_000, Math.min(CHAT_TOTAL_TIMEOUT_MS, replyDeadline - Date.now()));
+
   try {
     const cached = cacheKey
       ? await readChatResponseCache(env.DB, cacheKey, userId)
@@ -2078,7 +2088,9 @@ async function handleActiveChatMessage(
       // visible text was shown, a fallback model must never overwrite it.
       let partialVisibleText = "";
       const primaryAttempt = { visibleText: "" };
-      const primaryStreamOptions = createChatStreamOptions(streamEditor, language, primaryAttempt);
+      const primaryStreamOptions = createChatStreamOptions(
+        streamEditor, language, primaryAttempt, remainingAttemptTimeoutMs()
+      );
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
@@ -2126,7 +2138,7 @@ async function handleActiveChatMessage(
           requestHistory,
           language,
           maxOutputTokens,
-          undefined,
+          remainingAttemptTimeoutMs(),
           resolveReasoningEffort(conversation.thinking_level),
           false,
           capabilities.inputModalities.includes("image"),
@@ -2202,7 +2214,10 @@ async function handleActiveChatMessage(
           if (!canFallbackAfterStreaming(partialVisibleText)) break;
           const attemptStartedAt = Date.now();
           const backupAttempt = { visibleText: "" };
-          const backupStreamOptions = createChatStreamOptions(streamEditor, language, backupAttempt);
+          const backupTimeoutMs = remainingAttemptTimeoutMs();
+          const backupStreamOptions = createChatStreamOptions(
+            streamEditor, language, backupAttempt, backupTimeoutMs
+          );
           try {
             if (!env.LITELLM_BASE_URL) continue;
             const prepared = preparedFallbacks.get(backup.id);
@@ -2232,7 +2247,7 @@ async function handleActiveChatMessage(
               backupHistory,
               language,
               backupMaxOutput,
-              undefined,
+              backupTimeoutMs,
               backupCapabilities.supportedParameters.includes("reasoning_effort")
                 ? resolveReasoningEffort(conversation.thinking_level)
                 : undefined,
@@ -3523,13 +3538,30 @@ export default {
         .catch((error) => notifyCallbackFailure(telegram, update, error)));
       return new Response("OK");
     }
-    // Reply 200 to Telegram immediately and process the message in the background
-    // (ctx.waitUntil) so Telegram does not retry the webhook while a long streamed
-    // reply runs. Cloudflare ends waitUntil work 30 s after the response is sent.
-    ctx.waitUntil(handleMessage(update, env, telegram, ctx, url.origin).catch((error) => {
-      console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
-    }));
+    // Active chat messages (which call an AI model) go to CHAT_QUEUE so the
+    // webhook can reply 200 OK at once and the consumer gets the 15-minute
+    // wall clock instead of the 30-second waitUntil cap. Fast commands, setup
+    // flows and the no-queue fallback keep using waitUntil as before.
+    await routeIncomingMessage(env, update, () => {
+      ctx.waitUntil(handleMessage(update, env, telegram, ctx, url.origin).catch((error) => {
+        console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
+      }));
+    });
     return new Response("OK");
+  },
+
+  /**
+   * Cloudflare Queue consumer for heavy AI chat replies. max_batch_size = 1
+   * gives every chat update a dedicated 15-minute consumer invocation, and
+   * processed_chat_updates makes duplicate deliveries a no-op.
+   */
+  async queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext): Promise<void> {
+    await processChatQueueBatch(batch, env, ctx, {
+      handleMessage: (queuedUpdate, queuedEnv, tg, queuedCtx, origin) =>
+        handleMessage(queuedUpdate, queuedEnv, tg, queuedCtx, origin),
+      createTelegram: (token) => new TelegramApi(token),
+      origin: INTERNAL_QUEUE_ORIGIN
+    });
   },
 
   /**

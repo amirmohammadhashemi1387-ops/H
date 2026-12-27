@@ -1,6 +1,8 @@
 export interface Env {
   DB: D1Database;
   SELF: Fetcher;
+  /** Cloudflare Queue that runs heavy AI chat replies outside the 30 s waitUntil cap. */
+  CHAT_QUEUE?: Queue<ChatQueuePayload>;
   TELEGRAM_BOT_TOKEN: string;
   TELEGRAM_WEBHOOK_SECRET: string;
   ENCRYPTION_MASTER_KEY: string;
@@ -51,6 +53,20 @@ export interface TelegramUpdate {
     data?: string;
     message?: TelegramMessage;
   };
+}
+
+/**
+ * Lightweight payload enqueued on CHAT_QUEUE. It deliberately carries only
+ * Telegram identifiers and message metadata (never image bytes), keeping the
+ * message far below Cloudflare Queues' 128 KB limit.
+ */
+export interface ChatQueuePayload {
+  updateId: number;
+  chatId: number;
+  /** Telegram user id of the sender (message.from.id). */
+  userId: number;
+  message: TelegramMessage;
+  queuedAt: number;
 }
 
 export interface TelegramApiResult<T = unknown> {

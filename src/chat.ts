@@ -22,9 +22,14 @@ export interface ChatCompletionResult {
 export const CHAT_MAX_OUTPUT_TOKENS = 4096;
 
 /** Inactivity timeout while streaming: reset on every chunk received (including reasoning deltas). */
-export const STREAM_IDLE_TIMEOUT_MS = 90_000;
+export const STREAM_IDLE_TIMEOUT_MS = 120_000;
 /** Hard wall-clock cap for one streamed chat request; heavy reasoning models can take minutes. */
-export const CHAT_TOTAL_TIMEOUT_MS = 180_000;
+export const CHAT_TOTAL_TIMEOUT_MS = 420_000;
+/**
+ * Overall budget for a whole chat reply (primary attempt + up to three fallback
+ * attempts). Kept under the 15-minute Cloudflare Queue consumer wall clock.
+ */
+export const CHAT_REPLY_BUDGET_MS = 780_000;
 /** Timeout for a plain (non-streaming) chat request. */
 export const CHAT_JSON_TIMEOUT_MS = 120_000;
 
