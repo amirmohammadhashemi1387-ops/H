@@ -1,5 +1,6 @@
-import { tr, type Language } from "./i18n";
-import type { TelegramApiResult } from "./types";
+import { tr, type Language } from "./i18n.ts";
+import type { TelegramApiResult } from "./types.ts";
+import { telegramHtmlToPlainText } from "./telegram-format.ts";
 
 export class TelegramApiError extends Error {
   readonly method: string;
@@ -36,6 +37,18 @@ export function isTelegramRateLimitError(error: unknown): boolean {
   return error instanceof Error && /too many requests: retry after/i.test(error.message);
 }
 
+/** Whether Telegram rejected HTML/Markdown markup (HTTP 400 parse error). */
+export function isTelegramParseError(error: unknown): boolean {
+  if (!(error instanceof TelegramApiError) || error.statusCode !== 400) return false;
+  const description = error.description.toLowerCase();
+  return description.includes("can't parse entities") ||
+    description.includes("can't find end of the entity") ||
+    description.includes("unsupported start tag") ||
+    description.includes("unexpected end tag") ||
+    description.includes("entity text is empty") ||
+    description.includes("can't parse");
+}
+
 export interface TelegramEditOptions {
   /** Skip a progress edit when the previous edit to this message happened less than this many milliseconds ago. */
   minIntervalMs?: number;
@@ -44,6 +57,8 @@ export interface TelegramEditOptions {
   /** When Telegram answers 429, wait retry_after milliseconds and retry the edit once. */
   retryOnceAfterRateLimit?: boolean;
   maxCooldownWaitMs?: number;
+  /** Send this edit as formatted Telegram HTML. Parse errors retry automatically as plain text. */
+  parseMode?: "HTML";
 }
 
 export interface TelegramEditState {
@@ -204,16 +219,27 @@ export class TelegramApi {
     return data.result as { message_id: number };
   }
 
-  sendMessage(
+  async sendMessage(
     chatId: number,
     text: string,
     replyMarkup?: unknown,
     parseMode?: "HTML" | "MarkdownV2"
-  ) {
+  ): Promise<{ message_id: number }> {
     const body: Record<string, unknown> = { chat_id: chatId, text };
     if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
     if (parseMode) body.parse_mode = parseMode;
-    return this.call<{ message_id: number }>("sendMessage", body);
+    try {
+      return await this.call<{ message_id: number }>("sendMessage", body);
+    } catch (error) {
+      if (parseMode !== "HTML" || !isTelegramParseError(error)) throw error;
+      // Telegram could not parse the HTML entities: resend safely as plain text.
+      const fallback: Record<string, unknown> = {
+        chat_id: chatId,
+        text: telegramHtmlToPlainText(text)
+      };
+      if (replyMarkup !== undefined) fallback.reply_markup = replyMarkup;
+      return this.call<{ message_id: number }>("sendMessage", fallback);
+    }
   }
 
   sendRichMessage(chatId: number, richMessage: Record<string, unknown>, replyMarkup?: unknown) {
@@ -250,7 +276,27 @@ export class TelegramApi {
   ) {
     const body: Record<string, unknown> = { chat_id: chatId, message_id: messageId, text };
     if (replyMarkup !== undefined) body.reply_markup = replyMarkup;
+    if (options?.parseMode) body.parse_mode = options.parseMode;
     return this.performEdit("editMessageText", body, options);
+  }
+
+  /**
+   * Calls an edit method with HTML, retrying once as plain text when Telegram
+   * answers 400 for markup it could not parse (for example an edge-case model
+   * output that still slipped through the formatter).
+   */
+  private async callEditWithHtmlFallback(method: string, body: Record<string, unknown>): Promise<unknown> {
+    try {
+      return await this.call(method, body);
+    } catch (error) {
+      if (body.parse_mode !== "HTML" || !isTelegramParseError(error)) throw error;
+      const fallback: Record<string, unknown> = { ...body };
+      delete fallback.parse_mode;
+      if (typeof fallback.text === "string") {
+        fallback.text = telegramHtmlToPlainText(fallback.text);
+      }
+      return this.call(method, fallback);
+    }
   }
 
   private async performEdit(
@@ -282,7 +328,7 @@ export class TelegramApi {
     }
 
     try {
-      const result = await this.call(method, body);
+      const result = await this.callEditWithHtmlFallback(method, body);
       rememberEditState(chatId, messageId, fingerprint);
       chatCooldowns.delete(cooldownKey);
       return result;
@@ -300,7 +346,7 @@ export class TelegramApi {
         if (options.retryOnceAfterRateLimit && retryAfterSeconds * 1000 <= maxCooldownWaitMs) {
           await sleep(retryAfterSeconds * 1000);
           try {
-            const result = await this.call(method, body);
+            const result = await this.callEditWithHtmlFallback(method, body);
             rememberEditState(chatId, messageId, fingerprint);
             chatCooldowns.delete(cooldownKey);
             return result;

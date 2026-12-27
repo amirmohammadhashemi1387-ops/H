@@ -16,7 +16,11 @@ import {
 } from "./chat-queue";
 import { resolveUserSetupSession } from "./session";
 import { cleanupStaleState } from "./cleanup";
-import { ThrottledMessageEditor, truncateForStreamingDisplay, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
+import { ThrottledMessageEditor, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
+import {
+  TELEGRAM_SAFE_MESSAGE_LENGTH, escapeTelegramHtml, markdownToTelegramHtml,
+  renderStreamingTelegramHtml, splitTelegramHtml
+} from "./telegram-format";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
 import { buildLiveReport, type ReportStatus } from "./live-report";
@@ -27,7 +31,7 @@ import {
 import {
   scoreChatModel, estimateModelCost, type ChatModelRecord, type RankedChatModel
 } from "./model-ranking";
-import { splitTelegramText, safeEqual } from "./text-utils";
+import { safeEqual } from "./text-utils";
 import {
   MODEL_TEST_BATCH_SIZE, MODEL_TEST_CONCURRENCY, MODEL_TEST_CHAT_TIMEOUT_MS, MODEL_TEST_FREE_SUBREQUEST_LIMIT,
   MAX_SELF_CONTINUATION_HOPS, MAX_CRON_RESUMED_RUNS_PER_TICK, MODEL_TEST_STALE_RUN_MS,
@@ -1811,14 +1815,15 @@ function createChatStreamOptions(
     onReasoning: () => {
       // Reasoning deltas only switch the status line; their text is never shown.
       if (state.visibleText.trim().length === 0) {
-        editor.update(reasoningStatusText(language));
+        editor.update(escapeTelegramHtml(reasoningStatusText(language)));
       }
     },
     onDelta: (delta: string) => {
       state.visibleText += delta;
       const visible = state.visibleText.trimStart();
       if (visible) {
-        editor.update(truncateForStreamingDisplay(visible));
+        // Streaming edits render live Markdown as balanced Telegram HTML.
+        editor.update(renderStreamingTelegramHtml(visible, TELEGRAM_SAFE_MESSAGE_LENGTH));
       }
     }
   };
@@ -1836,7 +1841,7 @@ async function handleActiveChatMessage(
   const conversation = await env.DB.prepare(
     "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, c.thinking_level, k.base_url, " +
     "k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, " +
-    "m.litellm_model_alias, k.status AS key_status, mc.capabilities_json " +
+    "m.display_name, m.litellm_model_alias, k.status AS key_status, mc.capabilities_json " +
     "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
     "LEFT JOIN models m ON m.provider_key_id=c.provider_key_id AND m.model_id=c.model_id " +
     "LEFT JOIN model_capabilities mc ON mc.model_id=m.id " +
@@ -1844,6 +1849,7 @@ async function handleActiveChatMessage(
   ).bind(userId).first<{
     id: string;
     model_id: string;
+    display_name: string | null;
     provider_name: string;
     provider_key_id: string;
     base_url: string;
@@ -2040,6 +2046,7 @@ async function handleActiveChatMessage(
   // respected through the shared edit cooldown in TelegramApi.
   const streamEditor = new ThrottledMessageEditor(
     (text) => tg.editMessageText(chatId, progress.message_id, text, undefined, {
+      parseMode: "HTML",
       waitForCooldown: true,
       retryOnceAfterRateLimit: true,
       maxCooldownWaitMs: 5000
@@ -2148,7 +2155,11 @@ async function handleActiveChatMessage(
           resolveReasoningEffort(conversation.thinking_level),
           false,
           capabilities.inputModalities.includes("image"),
-          primaryStreamOptions
+          primaryStreamOptions,
+          {
+            displayName: conversation.display_name || conversation.model_id,
+            modelId: conversation.model_id
+          }
         );
         await logModelRequest(
           env, userId, {
@@ -2180,9 +2191,9 @@ async function handleActiveChatMessage(
       }
 
       if (!result && canFallbackAfterStreaming(partialVisibleText) && shouldTryFallback(lastError)) {
-        streamEditor.update(language === "fa"
+        streamEditor.update(escapeTelegramHtml(language === "fa"
           ? "⚠️ مدل فعلی پاسخ نداد؛ در حال امتحان مدل‌های جایگزین متصل به حساب تو..."
-          : "⚠️ The selected model failed. Trying your other verified chat models...");
+          : "⚠️ The selected model failed. Trying your other verified chat models..."));
         const imageCount = requestHistory.reduce(
           (sum, turn) => sum + (turn.attachments?.length ?? 0), 0
         );
@@ -2259,7 +2270,11 @@ async function handleActiveChatMessage(
                 : undefined,
               false,
               backupCapabilities.inputModalities.includes("image"),
-              backupStreamOptions
+              backupStreamOptions,
+              {
+                displayName: backup.display_name || backup.model_id,
+                modelId: backup.model_id
+              }
             );
             await logModelRequest(
               env, userId, {
@@ -2342,14 +2357,21 @@ async function handleActiveChatMessage(
       userId
     ).run();
 
-    const [firstChunk, ...remainingChunks] = splitTelegramText(responseText);
+    // Convert the model's Markdown into balanced Telegram HTML and split safely
+    // under the 4096-character limit without cutting tags or entities.
+    const finalMarkdown =
+      (usedFallback
+        ? (language === "fa" ? "✅ پاسخ از مدل جایگزین دریافت شد.\n\n" : "✅ Replied using a fallback model.\n\n")
+        : "") + responseText;
+    const finalChunks = splitTelegramHtml(
+      markdownToTelegramHtml(finalMarkdown),
+      TELEGRAM_SAFE_MESSAGE_LENGTH
+    );
+    const [firstChunk, ...remainingChunks] = finalChunks;
     if (firstChunk !== undefined) {
-      const finalText = usedFallback
-        ? (language === "fa" ? "✅ پاسخ از مدل جایگزین دریافت شد.\n\n" : "✅ Replied using a fallback model.\n\n") + firstChunk
-        : firstChunk;
-      await streamEditor.flush(finalText);
+      await streamEditor.flush(firstChunk);
       for (const chunk of remainingChunks) {
-        await tg.sendMessage(chatId, chunk);
+        await tg.sendMessage(chatId, chunk, undefined, "HTML");
       }
     }
   } catch (error) {

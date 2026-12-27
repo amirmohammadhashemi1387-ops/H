@@ -17,6 +17,48 @@ export interface ChatCompletionResult {
   outputTokens?: number;
 }
 
+/** The model the user selected (or the fallback that took over) for this reply. */
+export interface ChatModelIdentity {
+  displayName?: string | null;
+  modelId: string;
+}
+
+export interface ChatSystemPromptOptions {
+  language: Language;
+  imageInstruction: string;
+  modelIdentity?: ChatModelIdentity;
+  probe?: boolean;
+}
+
+/**
+ * Tells the model which configured model/ID is actually answering so gateway
+ * models (for example deepseek on dl.new) do not claim to be Claude or ChatGPT.
+ */
+export function formatModelIdentityInstruction(identity?: ChatModelIdentity | null): string {
+  if (!identity) return "";
+  const modelId = String(identity.modelId ?? "").replace(/[\r\n\t]+/g, " ").replace(/"/g, "'").trim().slice(0, 160);
+  if (!modelId) return "";
+  const rawName = String(identity.displayName ?? "").replace(/[\r\n\t]+/g, " ").replace(/"/g, "'").trim();
+  const displayName = (rawName || modelId).slice(0, 120);
+  return `You are currently answering through the model "${displayName}" (model ID: ${modelId}). ` +
+    "If asked what model you are, identify yourself with this configured model name and ID, " +
+    "and do not claim to be a different model or provider.";
+}
+
+export function buildChatSystemPrompt(options: ChatSystemPromptOptions): string {
+  if (options.probe) return "Reply with exactly: OK";
+  const identity = formatModelIdentityInstruction(options.modelIdentity);
+  return "You are a helpful and accurate assistant. " +
+    (identity ? identity + " " : "") +
+    "Always reply in the same language as the user's latest message, regardless of the bot or app interface language. " +
+    "If the latest message contains Persian, reply in Persian; if it contains English, reply in English; " +
+    "otherwise match the language the user is using. If the message is multilingual, prefer the language used for the actual request. Only use " +
+    languageName(options.language) +
+    " when the latest user message contains no readable language (for example, an image-only message). " +
+    options.imageInstruction +
+    " Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
+}
+
 // Upper bound for a chat reply. Reasoning models can spend most of the budget
 // on hidden reasoning before writing visible text, so 1200 was too low.
 export const CHAT_MAX_OUTPUT_TOKENS = 4096;
@@ -430,19 +472,16 @@ export async function generateTextReply(
   // text-only model never claims it can read a photo.
   supportsImageInput?: boolean,
   // Optional SSE streaming with live delta callbacks and idle/total streaming timeouts.
-  streamOptions?: ChatStreamOptions
+  streamOptions?: ChatStreamOptions,
+  // Configured model identity shown to the model in the system prompt.
+  modelIdentity?: ChatModelIdentity
 ): Promise<ChatCompletionResult> {
   const imageInstruction = supportsImageInput === true
     ? "Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability."
     : supportsImageInput === false
       ? "You do NOT have image input on this model or connection. If asked whether you can view or analyze images, clearly say this model is text-only and cannot receive images."
       : "Never claim you can view or analyze images unless an image is actually attached to the conversation. Image understanding does not imply image generation or sending capability.";
-  const systemPrompt = probe ? "Reply with exactly: OK" :
-    "You are a helpful and accurate assistant. Always reply in the same language as the user's latest message, regardless of the bot or app interface language. If the latest message contains Persian, reply in Persian; if it contains English, reply in English; otherwise match the language the user is using. If the message is multilingual, prefer the language used for the actual request. Only use " +
-    languageName(language) +
-    " when the latest user message contains no readable language (for example, an image-only message). " +
-    imageInstruction +
-    " Never claim unsupported abilities. Explain unsupported inputs briefly and be honest when uncertain.";
+  const systemPrompt = buildChatSystemPrompt({ language, imageInstruction, modelIdentity, probe });
 
   let url: string;
   let headers: Record<string, string>;
