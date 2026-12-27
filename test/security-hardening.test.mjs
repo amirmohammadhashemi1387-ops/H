@@ -6,7 +6,10 @@ import {
   CHAT_RATE_LIMIT_SHORT_WINDOW_MAX,
   CHAT_RATE_LIMIT_SHORT_WINDOW_SECONDS,
   buildRateLimitNotice,
-  consumeChatRateLimit
+  consumeChatRateLimit,
+  consumeImageRateLimit,
+  IMAGE_RATE_LIMIT_LONG_WINDOW_MAX,
+  IMAGE_RATE_LIMIT_SHORT_WINDOW_MAX
 } from "../src/rate-limit.ts";
 import {
   API_KEY_SESSION_TTL_MS,
@@ -62,9 +65,11 @@ function createHardeningDb({ sessions = {}, activeUsers = [], languages = {} } =
     }
     if (sql.includes("FROM user_rate_limits WHERE telegram_user_id=?")) {
       const userId = String(args[0]);
+      const kind = typeof args[1] === "string" ? args[1] : undefined;
       const results = [];
       for (const row of rateLimits.values()) {
         if (row.telegram_user_id !== userId) continue;
+        if (kind !== undefined && row.kind !== kind) continue;
         results.push({
           window_seconds: row.window_seconds,
           window_start: row.window_start,
@@ -74,9 +79,13 @@ function createHardeningDb({ sessions = {}, activeUsers = [], languages = {} } =
       return { all: { results } };
     }
     if (sql.includes("INSERT INTO user_rate_limits")) {
-      const [userId, windowSeconds, windowStart, count, updatedAt] = args;
-      rateLimits.set(String(userId) + ":" + windowSeconds, {
+      const hasKind = typeof args[1] === "string";
+      const [userId, kind, windowSeconds, windowStart, count, updatedAt] = hasKind
+        ? args
+        : [args[0], "chat", args[1], args[2], args[3], args[4]];
+      rateLimits.set(String(userId) + ":" + kind + ":" + windowSeconds, {
         telegram_user_id: String(userId),
+        kind,
         window_seconds: windowSeconds,
         window_start: windowStart,
         count,
@@ -261,7 +270,7 @@ test("chat rate limit enforces the hourly cap per user independently of the minu
   // Repeating while blocked leaves the counters untouched.
   const again = await consumeChatRateLimit(db, "777", t0 + 10 * 60_000 + 1_000);
   assert.equal(again.allowed, false);
-  assert.equal(db.rateLimits.get("777:3600").count, 120);
+  assert.equal(db.rateLimits.get("777:chat:3600").count, 120);
 
   // Another Telegram user has an independent bucket.
   const otherUser = await consumeChatRateLimit(db, "888", t0 + 10 * 60_000);
@@ -324,7 +333,7 @@ test("duplicate update_id is skipped quietly for queued chat messages and never 
   assert.equal(duplicate, "duplicate");
   assert.equal(sent.length, 1);
   assert.equal(db.processed.get(424242).status, CHAT_UPDATE_STATUS_QUEUED);
-  assert.equal(db.rateLimits.get("777:60").count, 1, "duplicate must not consume another rate-limit slot");
+  assert.equal(db.rateLimits.get("777:chat:60").count, 1, "duplicate must not consume another rate-limit slot");
 
   // The queue consumer promotes the webhook reservation once; a redelivery is skipped.
   assert.equal(await claimChatUpdate(db, 424242, 777, 2000), true);
@@ -431,4 +440,44 @@ test("buildRateLimitNotice gives a short polite message in Persian and English",
     buildRateLimitNotice("en", 45),
     "Too many messages at once. Please try again in 45 seconds."
   );
+  assert.equal(
+    buildRateLimitNotice("fa", 45, "image"),
+    "درخواست‌های ساخت تصویر خیلی سریع رسیدند. لطفاً 45 ثانیه دیگر دوباره امتحان کن."
+  );
+  assert.equal(
+    buildRateLimitNotice("en", 45, "image"),
+    "Too many image requests at once. Please try again in 45 seconds."
+  );
+});
+
+test("image rate limit enforces 3/minute and 30/hour in its own bucket", async () => {
+  const t0 = 1_800_000_000_000;
+  const db = createHardeningDb();
+  assert.equal(IMAGE_RATE_LIMIT_SHORT_WINDOW_MAX, 3);
+  assert.equal(IMAGE_RATE_LIMIT_LONG_WINDOW_MAX, 30);
+
+  for (let minute = 0; minute < 10; minute++) {
+    for (let i = 0; i < 3; i++) {
+      const decision = await consumeImageRateLimit(db, "777", t0 + minute * 60_000 + i);
+      assert.equal(decision.allowed, true, "minute " + minute + " image " + i + " should be allowed");
+    }
+    const minuteBlocked = await consumeImageRateLimit(db, "777", t0 + minute * 60_000 + 3);
+    assert.equal(minuteBlocked.allowed, false);
+    if (minute < 9) {
+      assert.equal(minuteBlocked.limit, 3);
+      assert.equal(minuteBlocked.windowSeconds, 60);
+    }
+  }
+
+  const hourBlocked = await consumeImageRateLimit(db, "777", t0 + 10 * 60_000);
+  assert.equal(hourBlocked.allowed, false);
+  assert.equal(hourBlocked.limit, 30);
+  assert.equal(hourBlocked.windowSeconds, 3600);
+  assert.equal(db.rateLimits.get("777:image:3600").count, 30);
+
+  // Chat quota is untouched by a full image bucket, and vice versa.
+  const chat = await consumeChatRateLimit(db, "777", t0 + 10 * 60_000);
+  assert.equal(chat.allowed, true);
+  const otherUser = await consumeImageRateLimit(db, "888", t0 + 10 * 60_000);
+  assert.equal(otherUser.allowed, true);
 });

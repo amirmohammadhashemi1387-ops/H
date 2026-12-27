@@ -39,9 +39,10 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa" } = {})
     }
     if (sql.includes("FROM user_rate_limits WHERE telegram_user_id=?")) {
       const userId = String(args[0]);
+      const kind = typeof args[1] === "string" ? args[1] : undefined;
       const results = [];
       for (const row of rateLimits.values()) {
-        if (row.telegram_user_id === userId) {
+        if (row.telegram_user_id === userId && (kind === undefined || row.kind === kind)) {
           results.push({
             window_seconds: row.window_seconds,
             window_start: row.window_start,
@@ -52,9 +53,13 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa" } = {})
       return { all: { results } };
     }
     if (sql.includes("INSERT INTO user_rate_limits")) {
-      const [userId, windowSeconds, windowStart, count, updatedAt] = args;
-      rateLimits.set(String(userId) + ":" + windowSeconds, {
+      const hasKind = typeof args[1] === "string";
+      const [userId, kind, windowSeconds, windowStart, count, updatedAt] = hasKind
+        ? args
+        : [args[0], "chat", args[1], args[2], args[3], args[4]];
+      rateLimits.set(String(userId) + ":" + kind + ":" + windowSeconds, {
         telegram_user_id: String(userId),
+        kind,
         window_seconds: windowSeconds,
         window_start: windowStart,
         count,
@@ -581,4 +586,134 @@ test("a failed delivery that succeeds on retry is marked done and acked", async 
   assert.equal(attemptNumber, 2);
   assert.equal(second.calls.ack, 1);
   assert.equal(db.processed.get(9001).status, "done");
+});
+
+function updateWithId(updateId, overrides = {}) {
+  const update = makeUpdate(overrides);
+  update.update_id = updateId;
+  return update;
+}
+
+test("routeIncomingMessage enqueues /image without an active chat and deduplicates it", async () => {
+  const db = createFakeDb();
+  const sent = [];
+  const notices = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const update = updateWithId(9101, {text: "/image یک شهر آینده‌نگر در شب" });
+  const options = { now: () => 1_800_000_000_000, notify: async (chatId, text) => { notices.push({ chatId, text }); } };
+
+  const route = await routeIncomingMessage(env, update, () => {
+    assert.fail("/image must not run synchronously when the queue is available");
+  }, options);
+  assert.equal(route, "enqueued");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].updateId, 9101);
+  assert.equal(sent[0].message.text, "/image یک شهر آینده‌نگر در شب");
+  assert.equal(db.processed.get(9101).status, "queued");
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /صف/);
+
+  const duplicate = await routeIncomingMessage(env, update, () => {
+    assert.fail("duplicate /image must not run synchronously");
+  }, options);
+  assert.equal(duplicate, "duplicate");
+  assert.equal(sent.length, 1, "duplicate /image must not be enqueued twice");
+});
+
+test("image rate limit allows 3 per minute, then blocks without touching the chat bucket", async () => {
+  const db = createFakeDb({ activeUsers: ["777"] });
+  const sent = [];
+  const notices = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const options = { now: () => 1_800_000_000_000, notify: async (chatId, text) => { notices.push({ chatId, text }); } };
+
+  for (let i = 0; i < 3; i++) {
+    const route = await routeIncomingMessage(
+      env,
+      updateWithId(9200 + i, {text: "/image منظره " + i }),
+      () => { assert.fail("queued /image must not run synchronously"); },
+      options
+    );
+    assert.equal(route, "enqueued");
+  }
+  const blocked = await routeIncomingMessage(
+    env,
+    updateWithId(9210, {text: "/image یکی دیگر" }),
+    () => { assert.fail("rate-limited /image must not run synchronously"); },
+    options
+  );
+  assert.equal(blocked, "rate_limited");
+  assert.equal(sent.length, 3, "rate-limited /image must not be enqueued");
+  assert.equal(db.processed.get(9210).status, "rate_limited");
+  assert.ok(notices.some((notice) => /ساخت تصویر/.test(notice.text) && /60 ثانیه/.test(notice.text)));
+
+  // The chat bucket is separate: a normal active-chat message still passes.
+  const chatRoute = await routeIncomingMessage(
+    env,
+    updateWithId(9211, {text: "سلام" }),
+    () => { assert.fail("queued chat must not run synchronously"); },
+    options
+  );
+  assert.equal(chatRoute, "enqueued");
+  assert.equal(sent.length, 4);
+});
+
+test("/image never falls back to the synchronous path when the queue is absent or fails", async () => {
+  for (const env of [
+    { DB: createFakeDb(), TELEGRAM_BOT_TOKEN: "token" },
+    {
+      DB: createFakeDb(),
+      TELEGRAM_BOT_TOKEN: "token",
+      CHAT_QUEUE: { send: async () => { throw new Error("queue unavailable"); } }
+    }
+  ]) {
+    const notices = [];
+    const route = await withSilencedConsole(() => routeIncomingMessage(
+      env,
+      updateWithId(9301, {text: "/image یک گربه" }),
+      () => { assert.fail("/image must not run synchronously without the queue"); },
+      { now: () => 1_800_000_000_000, notify: async (chatId, text) => { notices.push({ chatId, text }); } }
+    ));
+    assert.equal(route, "queue_unavailable");
+    assert.equal(env.DB.processed.get(9301).status, "failed");
+    assert.equal(notices.length, 1);
+    assert.match(notices[0].text, /صف ساخت تصویر/);
+  }
+});
+
+test("empty /image and setup-flow /image stay synchronous and consume no image quota", async () => {
+  const db = createFakeDb({ sessions: { 778: "awaiting_key" } });
+  const sent = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const syncCalls = [];
+  const options = { now: () => 1_800_000_000_000, notify: async () => {} };
+
+  assert.equal(
+    await routeIncomingMessage(env, updateWithId(9401, {text: "/image" }), (u) => { syncCalls.push(u); }, options),
+    "synchronous"
+  );
+  assert.equal(
+    await routeIncomingMessage(
+      env,
+      updateWithId(9402, {from: { id: 778 }, chat: { id: 778, type: "private" }, text: "/image یک گربه" }),
+      (u) => { syncCalls.push(u); },
+      options
+    ),
+    "synchronous"
+  );
+  assert.equal(sent.length, 0);
+  assert.equal(syncCalls.length, 2);
+  assert.equal(db.rateLimits.size, 0, "synchronous /image replies must not consume image quota");
 });

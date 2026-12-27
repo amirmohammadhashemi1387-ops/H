@@ -1,6 +1,12 @@
 import type { ChatQueuePayload, Env, TelegramDocument, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser } from "./types.ts";
 import type { TelegramApi } from "./telegram.ts";
-import { buildRateLimitNotice, consumeChatRateLimit, type ChatRateLimitDecision } from "./rate-limit.ts";
+import {
+  buildRateLimitNotice,
+  consumeChatRateLimit,
+  consumeImageRateLimit,
+  type ChatRateLimitDecision,
+  type RateLimitKind
+} from "./rate-limit.ts";
 
 /** Cloudflare Queue used for heavy AI chat replies (see wrangler.toml). */
 export const CHAT_QUEUE_NAME = "api-getaway-chat-queue";
@@ -33,8 +39,20 @@ const SYNCHRONOUS_ONLY_COMMANDS = new Set(["/start", "/admin", "/exit", "/stop",
 export function isSynchronousOnlyText(text: string): boolean {
   const normalized = text.trim().toLowerCase();
   if (!normalized) return false;
-  if (SYNCHRONOUS_ONLY_COMMANDS.has(normalized)) return true;
-  return normalized.startsWith("/image");
+  return SYNCHRONOUS_ONLY_COMMANDS.has(normalized);
+}
+
+/** Longest /image prompt the handler accepts; longer prompts fail fast. */
+export const IMAGE_PROMPT_MAX_LENGTH = 2000;
+
+/** Whether the text is an /image command (same prefix rule as the handler). */
+export function isImageCommandText(text: string): boolean {
+  return text.trim().toLowerCase().startsWith("/image");
+}
+
+/** The prompt part of an /image command, extracted like the handler does. */
+export function imagePromptFromText(text: string): string {
+  return text.trim().replace(/^\/image(?:@\w+)?\s*/i, "");
 }
 
 /**
@@ -51,15 +69,10 @@ export async function shouldEnqueueChatMessage(
   if (message.chat?.type !== "private" || !Number.isSafeInteger(message.chat?.id)) return false;
   const textValue = message.text ?? message.caption ?? "";
   if (!textValue && !message.photo?.length && !message.document) return false;
-  if (isSynchronousOnlyText(textValue)) return false;
+  if (isSynchronousOnlyText(textValue) || isImageCommandText(textValue)) return false;
 
   const telegramId = String(message.from.id);
-  const session = await env.DB.prepare(
-    "SELECT step FROM user_sessions WHERE telegram_id=?"
-  ).bind(telegramId).first<{ step: string }>();
-  if (session && (session.step === "awaiting_key" || session.step === "awaiting_base_url")) {
-    return false;
-  }
+  if (await isInSetupFlow(env, telegramId)) return false;
 
   const active = await env.DB.prepare(
     "SELECT 1 AS active FROM conversations c " +
@@ -68,6 +81,40 @@ export async function shouldEnqueueChatMessage(
     "WHERE u.telegram_id=? AND c.status='active' LIMIT 1"
   ).bind(telegramId).first<{ active: number }>();
   return !!active;
+}
+
+/**
+ * Whether the user is mid provider-setup (entering a base URL or API key).
+ * Such messages may contain secrets and must never be written into a queue
+ * message; they stay on the synchronous path.
+ */
+async function isInSetupFlow(env: Pick<Env, "DB">, telegramId: string): Promise<boolean> {
+  const session = await env.DB.prepare(
+    "SELECT step FROM user_sessions WHERE telegram_id=?"
+  ).bind(telegramId).first<{ step: string }>();
+  return !!session && (session.step === "awaiting_key" || session.step === "awaiting_base_url");
+}
+
+/**
+ * Whether an incoming private message is an /image generation request that
+ * belongs on CHAT_QUEUE. Image generation can take far longer than the
+ * 30-second waitUntil cap, so it needs the queue consumer's 15-minute budget
+ * exactly like heavy chat replies. An empty or over-long prompt fails fast in
+ * the handler, so it stays synchronous and consumes no image quota; setup
+ * flows and groups also stay synchronous.
+ */
+export async function shouldEnqueueImageMessage(
+  env: Pick<Env, "DB">,
+  message: TelegramMessage
+): Promise<boolean> {
+  if (!message.from || !Number.isSafeInteger(message.from.id)) return false;
+  if (message.chat?.type !== "private" || !Number.isSafeInteger(message.chat?.id)) return false;
+  const textValue = message.text ?? message.caption ?? "";
+  if (!isImageCommandText(textValue)) return false;
+  const prompt = imagePromptFromText(textValue).trim();
+  if (!prompt || prompt.length > IMAGE_PROMPT_MAX_LENGTH) return false;
+  if (await isInSetupFlow(env, String(message.from.id))) return false;
+  return true;
 }
 
 function sanitizeSender(from: TelegramUser): TelegramUser | null {
@@ -273,7 +320,7 @@ export interface RouteIncomingMessageOptions {
   notify?: (chatId: number, text: string) => void | Promise<void>;
 }
 
-export type IncomingMessageRoute = "enqueued" | "synchronous" | "rate_limited" | "duplicate";
+export type IncomingMessageRoute = "enqueued" | "synchronous" | "rate_limited" | "duplicate" | "queue_unavailable";
 
 async function readUserLanguage(db: D1Database, telegramUserId: string): Promise<"fa" | "en"> {
   try {
@@ -287,35 +334,53 @@ async function readUserLanguage(db: D1Database, telegramUserId: string): Promise
   }
 }
 
-async function sendRateLimitNotice(
+async function sendNotice(
   env: Env,
   message: TelegramMessage,
-  decision: ChatRateLimitDecision,
+  buildText: (language: "fa" | "en") => string,
   options: RouteIncomingMessageOptions
 ): Promise<void> {
   const chatId = message.chat.id;
   const telegramUserId = message.from ? String(message.from.id) : "";
   const language = telegramUserId ? await readUserLanguage(env.DB, telegramUserId) : "fa";
-  const text = buildRateLimitNotice(language, decision.retryAfterSeconds);
   try {
     if (options.notify) {
-      await options.notify(chatId, text);
+      await options.notify(chatId, buildText(language));
     } else {
-      console.warn("Rate-limit notice skipped: no notifier configured");
+      console.warn("Notice skipped: no notifier configured");
     }
   } catch (error) {
-    console.warn("Could not send rate-limit notice:", error instanceof Error ? error.message : "unknown error");
+    console.warn("Could not send notice:", error instanceof Error ? error.message : "unknown error");
   }
 }
 
+async function sendRateLimitNotice(
+  env: Env,
+  message: TelegramMessage,
+  decision: ChatRateLimitDecision,
+  kind: RateLimitKind,
+  options: RouteIncomingMessageOptions
+): Promise<void> {
+  await sendNotice(
+    env,
+    message,
+    (language) => buildRateLimitNotice(language, decision.retryAfterSeconds, kind),
+    options
+  );
+}
+
 /**
- * Routes an incoming webhook message. Active-chat messages are rate limited per
- * Telegram user, deduplicated by update_id, then sent to CHAT_QUEUE so the
- * worker can answer 200 OK immediately and the consumer gets the 15-minute
- * budget. Commands, settings, setup flows and other messages are deduplicated
- * by update_id and run on the synchronous waitUntil path. When CHAT_QUEUE is
- * absent (tests/local fallback) or the queue send fails, active chat messages
- * still consume a rate-limit slot and run synchronously.
+ * Routes an incoming webhook message. Heavy AI work — active-chat messages
+ * and /image generation — is rate limited per Telegram user (separate chat
+ * and image buckets), deduplicated by update_id, then sent to CHAT_QUEUE so
+ * the worker can answer 200 OK immediately and the consumer gets the
+ * 15-minute budget instead of the 30-second waitUntil cap. Commands,
+ * settings, setup flows and other messages are deduplicated by update_id and
+ * run on the synchronous waitUntil path. When CHAT_QUEUE is absent (tests /
+ * local fallback) or the queue send fails, chat messages still consume a
+ * rate-limit slot and run synchronously; /image never does — a generation
+ * that outlives waitUntil would be killed mid-flight — so the user is told
+ * the image queue is unavailable and can retry with a fresh message.
  */
 export async function routeIncomingMessage(
   env: Env,
@@ -329,14 +394,27 @@ export async function routeIncomingMessage(
   const chatId = message?.chat?.id;
 
   if (message && chatId !== undefined && Number.isSafeInteger(chatId)) {
-    let isActiveChatMessage = false;
+    let kind: RateLimitKind | null = null;
     try {
-      isActiveChatMessage = await shouldEnqueueChatMessage(env, message);
+      if (await shouldEnqueueImageMessage(env, message)) {
+        kind = "image";
+      } else if (await shouldEnqueueChatMessage(env, message)) {
+        kind = "chat";
+      }
     } catch (error) {
       console.error("Could not classify incoming message:", error instanceof Error ? error.message : "unknown error");
+      // A classification storage error must not drop /image back onto the
+      // synchronous waitUntil path; the consumer handler re-checks setup
+      // sessions before generating anything.
+      const textValue = message.text ?? message.caption ?? "";
+      const prompt = imagePromptFromText(textValue).trim();
+      if (message.chat?.type === "private" && isImageCommandText(textValue) &&
+          prompt && prompt.length <= IMAGE_PROMPT_MAX_LENGTH) {
+        kind = "image";
+      }
     }
 
-    if (isActiveChatMessage) {
+    if (kind) {
       // Claim/deduplicate before consuming quota or enqueueing so a Telegram
       // retry of the same update_id is a quiet no-op.
       let claimed = true;
@@ -356,10 +434,12 @@ export async function routeIncomingMessage(
 
       let rateDecision: ChatRateLimitDecision | null = null;
       try {
-        rateDecision = await consumeChatRateLimit(env.DB, message.from!.id, now());
+        rateDecision = kind === "image"
+          ? await consumeImageRateLimit(env.DB, message.from!.id, now())
+          : await consumeChatRateLimit(env.DB, message.from!.id, now());
       } catch (error) {
-        // Fail open: a rate-limiter storage error must not break normal chat.
-        console.error("Chat rate limit check failed; allowing message:", error instanceof Error ? error.message : "unknown error");
+        // Fail open: a rate-limiter storage error must not break normal use.
+        console.error("Rate limit check failed; allowing message:", error instanceof Error ? error.message : "unknown error");
       }
       if (rateDecision && !rateDecision.allowed) {
         if (updateIdValid) {
@@ -369,23 +449,64 @@ export async function routeIncomingMessage(
             console.error("Could not mark rate-limited update:", error instanceof Error ? error.message : "unknown error");
           }
         }
-        await sendRateLimitNotice(env, message, rateDecision, options);
+        await sendRateLimitNotice(env, message, rateDecision, kind, options);
         return "rate_limited";
       }
 
+      let enqueued = false;
       if (env.CHAT_QUEUE) {
         try {
           const payload = buildChatQueuePayload(update, now());
           if (payload && isChatQueuePayloadWithinLimit(payload)) {
             await env.CHAT_QUEUE.send(payload);
-            return "enqueued";
+            enqueued = true;
           }
         } catch (error) {
           console.error(
-            "Chat queue enqueue failed; processing message synchronously:",
+            "Chat queue enqueue failed:",
             error instanceof Error ? error.message : "unknown error"
           );
         }
+      }
+      if (enqueued) {
+        if (kind === "image") {
+          // Instant acknowledgement; the handler sends its own progress
+          // message when the consumer actually starts generating.
+          await sendNotice(
+            env,
+            message,
+            (language) => language === "fa"
+              ? "🎨 درخواست ساخت تصویر در صف قرار گرفت..."
+              : "🎨 Your image request is queued...",
+            options
+          );
+        }
+        return "enqueued";
+      }
+
+      if (kind === "image") {
+        // Never generate synchronously: the 120-second generation timeout
+        // does not fit the waitUntil window. Tell the user plainly instead
+        // of leaving a stuck "generating" message behind.
+        if (updateIdValid) {
+          try {
+            await markChatUpdateStatus(env.DB, update.update_id, CHAT_UPDATE_STATUS_FAILED, now());
+          } catch (error) {
+            console.error("Could not mark queue-unavailable update:", error instanceof Error ? error.message : "unknown error");
+          }
+        }
+        await sendNotice(
+          env,
+          message,
+          (language) => language === "fa"
+            ? "❌ صف ساخت تصویر در دسترس نیست؛ تصویر ساخته نشد. لطفاً کمی بعد دوباره /image را بفرست."
+            : "❌ The image queue is unavailable, so no image was generated. Please send /image again in a little while.",
+          options
+        );
+        return "queue_unavailable";
+      }
+
+      if (env.CHAT_QUEUE) {
         // The queued reservation must be promoted to `processing` before the
         // synchronous fallback; if another delivery already claimed it, stop.
         if (updateIdValid) {
@@ -402,8 +523,8 @@ export async function routeIncomingMessage(
       return "synchronous";
     }
 
-    // Commands, setup flows, /image, groups and other non-queued messages are
-    // still deduplicated by update_id before running synchronously.
+    // Commands, setup flows, groups and other non-queued messages are still
+    // deduplicated by update_id before running synchronously.
     if (updateIdValid) {
       let claimed = true;
       try {

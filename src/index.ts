@@ -3599,12 +3599,13 @@ export default {
       );
       return new Response("OK");
     }
-    // Active chat messages (which call an AI model) go to CHAT_QUEUE so the
-    // webhook can reply 200 OK at once and the consumer gets the 15-minute
-    // wall clock instead of the 30-second waitUntil cap. Fast commands, setup
-    // flows and the no-queue fallback keep using waitUntil as before. Every
-    // update is deduplicated by update_id and active chat messages are rate
-    // limited per Telegram user.
+    // Heavy AI work (active-chat messages and /image generation) goes to
+    // CHAT_QUEUE so the webhook can reply 200 OK at once and the consumer
+    // gets the 15-minute wall clock instead of the 30-second waitUntil cap.
+    // Fast commands, setup flows and the chat no-queue fallback keep using
+    // waitUntil as before; /image has no synchronous fallback. Every update
+    // is deduplicated by update_id and heavy work is rate limited per
+    // Telegram user (separate chat and image buckets).
     await routeIncomingMessage(
       env,
       update,
@@ -3624,9 +3625,10 @@ export default {
   },
 
   /**
-   * Cloudflare Queue consumer for heavy AI chat replies. max_batch_size = 1
-   * gives every chat update a dedicated 15-minute consumer invocation, and
-   * processed_chat_updates makes duplicate deliveries a no-op.
+   * Cloudflare Queue consumer for heavy AI work (chat replies and /image
+   * generation). max_batch_size = 1 gives every update a dedicated
+   * 15-minute consumer invocation, and processed_chat_updates makes
+   * duplicate deliveries a no-op.
    */
   async queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext): Promise<void> {
     await processChatQueueBatch(batch, env, ctx, {
