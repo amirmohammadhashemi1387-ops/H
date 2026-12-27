@@ -14,7 +14,7 @@ API getaway is a Telegram bot and AI gateway that runs on Cloudflare Workers wit
 
 ## Requirements
 
-- Node.js 20+
+- Node.js >=22.18
 - Cloudflare Workers and D1
 - A Telegram bot created with BotFather
 - A reachable LiteLLM Proxy with its master key configured in the Worker secrets
@@ -33,3 +33,7 @@ See [API-GETAWAY-SETUP.md](API-GETAWAY-SETUP.md) for the full deployment guide, 
 - `src/optimization.ts` — history compaction and response cache
 - `src/security.ts` — AES-GCM encryption and HTTPS endpoint validation
 - `migrations/` — D1 schema migrations
+
+## License
+
+MIT — see [LICENSE](LICENSE).
