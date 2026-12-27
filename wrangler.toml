@@ -26,3 +26,18 @@ crons = ["* * * * *"]
 [[services]]
 binding = "SELF"
 service = "api-getaway"
+
+# Heavy AI chat replies run in a Queue consumer so they are not killed by the
+# 30-second waitUntil cap after replying 200 OK to Telegram. The consumer has a
+# 15-minute wall-clock limit (free plan: 10,000 queue operations/day).
+[[queues.producers]]
+binding = "CHAT_QUEUE"
+queue = "api-getaway-chat-queue"
+
+[[queues.consumers]]
+queue = "api-getaway-chat-queue"
+max_batch_size = 1
+max_batch_timeout = 1
+# One retry is enough for infrastructure failures; processed_chat_updates and
+# the handler's own fallback keep paid/slow AI requests from repeating.
+max_retries = 1

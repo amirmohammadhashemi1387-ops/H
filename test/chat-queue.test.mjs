@@ -1,0 +1,538 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  CHAT_QUEUE_MAX_PAYLOAD_BYTES,
+  CHAT_QUEUE_NAME,
+  CHAT_QUEUE_RETRY_DELAY_SECONDS,
+  buildChatQueuePayload,
+  chatQueuePayloadByteLength,
+  claimChatUpdate,
+  isChatQueuePayloadWithinLimit,
+  isSynchronousOnlyText,
+  isValidChatQueuePayload,
+  processChatQueueBatch,
+  routeIncomingMessage,
+  shouldEnqueueChatMessage
+} from "../src/chat-queue.ts";
+import { generateTextReply } from "../src/chat.ts";
+import { ThrottledMessageEditor } from "../src/streaming.ts";
+
+const realFetch = globalThis.fetch;
+test.afterEach(() => { globalThis.fetch = realFetch; });
+
+function createFakeDb({ sessions = {}, activeUsers = [] } = {}) {
+  const processed = new Map();
+  const sessionMap = new Map(Object.entries(sessions));
+  const active = new Set(activeUsers.map(String));
+
+  function execute(sql, args) {
+    if (sql.includes("SELECT step FROM user_sessions")) {
+      const step = sessionMap.get(String(args[0]));
+      return { first: step ? { step } : null };
+    }
+    if (sql.includes("FROM conversations c")) {
+      return { first: active.has(String(args[0])) ? { active: 1 } : null };
+    }
+    if (sql.includes("INSERT OR IGNORE INTO processed_chat_updates")) {
+      const [updateId, chatId, createdAt, updatedAt] = args;
+      if (processed.has(updateId)) return { run: { meta: { changes: 0 } } };
+      processed.set(updateId, {
+        chat_id: chatId,
+        status: "processing",
+        created_at: createdAt,
+        updated_at: updatedAt
+      });
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("SET status='processing', updated_at=? WHERE update_id=? AND status='failed'")) {
+      const [updatedAt, updateId] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "failed") return { run: { meta: { changes: 0 } } };
+      row.status = "processing";
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?")) {
+      const [status, updatedAt, updateId] = args;
+      const row = processed.get(updateId);
+      if (!row) return { run: { meta: { changes: 0 } } };
+      row.status = status;
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    throw new Error("Unexpected SQL in fake DB: " + sql);
+  }
+
+  return {
+    processed,
+    active,
+    sessionMap,
+    prepare(sql) {
+      return {
+        bind(...args) {
+          const result = execute(sql, args);
+          return {
+            run: async () => result.run ?? { meta: { changes: 0 } },
+            first: async () => result.first ?? null
+          };
+        }
+      };
+    }
+  };
+}
+
+function makeUpdate(overrides = {}) {
+  return {
+    update_id: 9001,
+    message: {
+      message_id: 12,
+      from: { id: 777, first_name: "Lyc", username: "lyc6", language_code: "fa" },
+      chat: { id: 777, type: "private" },
+      text: "سلام، این یک پیام آزمایشی است",
+      ...overrides
+    }
+  };
+}
+
+function makePayload(overrides = {}) {
+  const payload = buildChatQueuePayload(makeUpdate(overrides), 1_700_000_000_000);
+  assert.ok(payload, "expected a valid payload");
+  return payload;
+}
+
+function makeQueueMessage(body, { attempts = 1 } = {}) {
+  const calls = { ack: 0, retry: 0, retryOptions: [] };
+  return {
+    body,
+    attempts,
+    calls,
+    ack() { calls.ack++; },
+    retry(options) { calls.retry++; calls.retryOptions.push(options); }
+  };
+}
+
+async function withSilencedConsole(fn) {
+  const originalError = console.error;
+  const originalLog = console.log;
+  console.error = () => {};
+  console.log = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.error = originalError;
+    console.log = originalLog;
+  }
+}
+
+test("queue configuration uses the dedicated chat queue and bounded payloads", () => {
+  assert.equal(CHAT_QUEUE_NAME, "api-getaway-chat-queue");
+  assert.ok(CHAT_QUEUE_MAX_PAYLOAD_BYTES < 128 * 1024, "payload cap must stay below Cloudflare's 128 KB limit");
+});
+
+test("enqueue payload keeps update_id and metadata but strips heavy/unknown fields", () => {
+  const longText = "سلام دنیا ".repeat(420); // ~4,600 chars, Telegram's practical maximum
+  const update = makeUpdate({
+    text: longText,
+    photo: [
+      { file_id: "AgAC_small_file_id", file_unique_id: "unique-1", width: 90, height: 90, file_size: 1234 },
+      { file_id: "AgAC_large_file_id", file_unique_id: "unique-2", width: 1280, height: 720, file_size: 250_000 }
+    ],
+    document: undefined,
+    dataBase64: "A".repeat(80_000),
+    extraHeavyField: "B".repeat(80_000)
+  });
+  const payload = buildChatQueuePayload(update, 1_700_000_000_000);
+
+  assert.ok(payload);
+  assert.equal(payload.updateId, 9001);
+  assert.equal(payload.chatId, 777);
+  assert.equal(payload.userId, 777);
+  assert.equal(payload.message.message_id, 12);
+  assert.equal(payload.message.from.id, 777);
+  assert.equal(payload.message.chat.id, 777);
+  assert.equal(payload.message.chat.type, "private");
+  assert.equal(payload.message.text, longText);
+  assert.deepEqual(payload.message.photo, [
+    { file_id: "AgAC_small_file_id", width: 90, height: 90, file_size: 1234 },
+    { file_id: "AgAC_large_file_id", width: 1280, height: 720, file_size: 250_000 }
+  ]);
+  assert.equal(payload.message.document, undefined);
+  assert.equal(payload.queuedAt, 1_700_000_000_000);
+
+  const serialized = JSON.stringify(payload);
+  assert.ok(!serialized.includes("file_unique_id"));
+  assert.ok(!serialized.includes("dataBase64"));
+  assert.ok(!serialized.includes("extraHeavyField"));
+  assert.ok(!serialized.includes("base64"));
+  const bytes = chatQueuePayloadByteLength(payload);
+  assert.ok(bytes < CHAT_QUEUE_MAX_PAYLOAD_BYTES, "payload should stay well below 100 KB: " + bytes);
+  assert.ok(bytes < 128 * 1024);
+  assert.equal(isChatQueuePayloadWithinLimit(payload), true);
+  assert.equal(isValidChatQueuePayload(payload), true);
+});
+
+test("image/document payloads keep only file_id and descriptors", () => {
+  const update = makeUpdate({ text: undefined, caption: "این چیه؟", photo: undefined });
+  update.message.document = {
+    file_id: "BQAC_document_file_id",
+    file_unique_id: "doc-unique",
+    file_name: "photo.png",
+    mime_type: "image/png",
+    file_size: 4000,
+    thumbnail: { file_id: "thumb", file_unique_id: "t" }
+  };
+  const payload = buildChatQueuePayload(update, 42);
+  assert.ok(payload);
+  assert.equal(payload.message.caption, "این چیه؟");
+  assert.equal(payload.message.text, undefined);
+  assert.deepEqual(payload.message.document, {
+    file_id: "BQAC_document_file_id",
+    file_name: "photo.png",
+    mime_type: "image/png",
+    file_size: 4000
+  });
+  assert.ok(!JSON.stringify(payload).includes("thumbnail"));
+  assert.equal(isValidChatQueuePayload(payload), true);
+});
+
+test("payload validation rejects malformed or non-private queue bodies", () => {
+  const payload = makePayload();
+  assert.equal(isValidChatQueuePayload(payload), true);
+  assert.equal(isValidChatQueuePayload(null), false);
+  assert.equal(isValidChatQueuePayload({}), false);
+  assert.equal(isValidChatQueuePayload({ ...payload, updateId: "9001" }), false);
+  assert.equal(isValidChatQueuePayload({ ...payload, chatId: 5 }), false);
+  assert.equal(isValidChatQueuePayload({ ...payload, message: { ...payload.message, chat: { id: 777, type: "group" } } }), false);
+  assert.equal(isValidChatQueuePayload({ ...payload, message: { ...payload.message, text: undefined, caption: undefined, photo: undefined, document: undefined } }), false);
+  assert.equal(isValidChatQueuePayload({ ...payload, message: { ...payload.message, from: { id: 5 } } }), false);
+});
+
+test("only active-chat messages are routed to the queue; fast commands and setup flows stay synchronous", async () => {
+  const db = createFakeDb({ sessions: { 778: "awaiting_key", 779: "awaiting_base_url" }, activeUsers: ["777", "778", "779"] });
+
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate().message), true);
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ text: undefined, photo: [{ file_id: "f", width: 1, height: 1 }] }).message), true);
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ text: "/start" }).message), false);
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ text: "/exit" }).message), false);
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ text: "/stop" }).message), false);
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ text: "/image a cat" }).message), false);
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ text: "/IMAGE@Book_translatorbot a cat" }).message), false);
+  assert.equal(isSynchronousOnlyText("  /Start "), true);
+  assert.equal(isSynchronousOnlyText("hello"), false);
+
+  // A user in an API-key setup flow must never have their message queued.
+  const awaitingKey = makeUpdate({ from: { id: 778 }, chat: { id: 778, type: "private" }, text: "sk-secret-api-key" });
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, awaitingKey.message), false);
+  const awaitingUrl = makeUpdate({ from: { id: 779 }, chat: { id: 779, type: "private" }, text: "https://provider.example.com/v1" });
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, awaitingUrl.message), false);
+
+  // Groups are answered synchronously.
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, makeUpdate({ chat: { id: -100, type: "group" } }).message), false);
+  // No active conversation -> synchronous "send /start" reply.
+  const other = makeUpdate({ from: { id: 555 }, chat: { id: 555, type: "private" } });
+  assert.equal(await shouldEnqueueChatMessage({ DB: db }, other.message), false);
+});
+
+test("routeIncomingMessage falls back to the synchronous path when CHAT_QUEUE is undefined", async () => {
+  const db = createFakeDb({ activeUsers: ["777"] });
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  const update = makeUpdate();
+  const syncCalls = [];
+
+  const route = await routeIncomingMessage(env, update, (u) => { syncCalls.push(u); });
+  assert.equal(route, "synchronous");
+  assert.equal(syncCalls.length, 1);
+  assert.equal(syncCalls[0], update);
+});
+
+test("routeIncomingMessage enqueues a small active-chat payload and returns without running the LLM path synchronously", async () => {
+  const db = createFakeDb({ activeUsers: ["777"] });
+  const sent = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const update = makeUpdate({
+    text: "تصویر را بررسی کن",
+    photo: [{ file_id: "AgAC_photo_id", file_unique_id: "u", width: 100, height: 100, file_size: 900 }]
+  });
+  const syncCalls = [];
+
+  const route = await routeIncomingMessage(env, update, (u) => { syncCalls.push(u); });
+  assert.equal(route, "enqueued");
+  assert.equal(syncCalls.length, 0);
+  assert.equal(sent.length, 1);
+  const payload = sent[0];
+  assert.equal(payload.updateId, 9001);
+  assert.equal(payload.chatId, 777);
+  assert.equal(payload.userId, 777);
+  assert.equal(payload.message.text, "تصویر را بررسی کن");
+  assert.equal(payload.message.photo[0].file_id, "AgAC_photo_id");
+  assert.ok(!JSON.stringify(payload).includes("base64"));
+  assert.ok(chatQueuePayloadByteLength(payload) < 128 * 1024);
+});
+
+test("routeIncomingMessage keeps commands synchronous even when the queue is available", async () => {
+  const db = createFakeDb({ activeUsers: ["777"] });
+  const sent = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const syncCalls = [];
+  const route = await routeIncomingMessage(env, makeUpdate({ text: "/start" }), (u) => { syncCalls.push(u); });
+  assert.equal(route, "synchronous");
+  assert.equal(sent.length, 0);
+  assert.equal(syncCalls.length, 1);
+});
+
+test("routeIncomingMessage falls back synchronously if the queue send fails", async () => {
+  const db = createFakeDb({ activeUsers: ["777"] });
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async () => { throw new Error("queue unavailable"); } }
+  };
+  const syncCalls = [];
+  const route = await withSilencedConsole(() =>
+    routeIncomingMessage(env, makeUpdate(), (u) => { syncCalls.push(u); })
+  );
+  assert.equal(route, "synchronous");
+  assert.equal(syncCalls.length, 1);
+});
+
+test("claimChatUpdate atomically claims an update_id once and skips duplicates", async () => {
+  const db = createFakeDb();
+  assert.equal(await claimChatUpdate(db, 1234, 777, 100), true);
+  assert.equal(await claimChatUpdate(db, 1234, 777, 200), false);
+  assert.equal(db.processed.get(1234).status, "processing");
+  assert.equal(db.processed.get(1234).chat_id, 777);
+  assert.equal(db.processed.get(1234).created_at, 100);
+  assert.equal(db.processed.get(1234).updated_at, 100);
+
+  // Only an explicitly failed row can be reclaimed (for the single retry).
+  db.processed.get(1234).status = "failed";
+  assert.equal(await claimChatUpdate(db, 1234, 777, 300), true);
+  assert.equal(db.processed.get(1234).status, "processing");
+  assert.equal(db.processed.get(1234).updated_at, 300);
+});
+
+test("consumer claims update_id once and skips duplicate deliveries without calling the LLM again", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "secret-token" };
+  const payload = makePayload();
+  const llmCalls = [];
+  const deps = {
+    handleMessage: async (update, queuedEnv, tg, ctx, origin) => {
+      llmCalls.push({ update, token: tg.token, origin, ctx });
+    },
+    createTelegram: (token) => ({ token }),
+    now: () => 5000,
+    origin: "https://origin.example"
+  };
+
+  const first = makeQueueMessage(payload);
+  const secondSameBatch = makeQueueMessage(payload);
+  const firstSummary = await processChatQueueBatch({ messages: [first, secondSameBatch] }, env, { marker: "ctx" }, deps);
+  assert.deepEqual(firstSummary, { processed: 1, duplicates: 1, failed: 0, dropped: 0 });
+  assert.equal(llmCalls.length, 1);
+  assert.equal(first.calls.ack, 1);
+  assert.equal(secondSameBatch.calls.ack, 1);
+  assert.equal(first.calls.retry, 0);
+  assert.equal(db.processed.get(9001).status, "done");
+
+  // A later duplicate delivery (e.g. queue at-least-once redelivery) is a no-op.
+  const third = makeQueueMessage(payload);
+  const secondSummary = await processChatQueueBatch({ messages: [third] }, env, { marker: "ctx" }, deps);
+  assert.deepEqual(secondSummary, { processed: 0, duplicates: 1, failed: 0, dropped: 0 });
+  assert.equal(llmCalls.length, 1);
+  assert.equal(third.calls.ack, 1);
+  assert.equal(third.calls.retry, 0);
+
+  // The consumer reconstructs the Telegram update and passes the bot token/origin.
+  assert.equal(llmCalls[0].update.update_id, 9001);
+  assert.equal(llmCalls[0].update.message.chat.id, 777);
+  assert.equal(llmCalls[0].update.message.text, "سلام، این یک پیام آزمایشی است");
+  assert.equal(llmCalls[0].token, "secret-token");
+  assert.equal(llmCalls[0].origin, "https://origin.example");
+});
+
+test("consumer skips a delivery whose update_id is already processing", async () => {
+  const db = createFakeDb();
+  db.processed.set(9001, { chat_id: 777, status: "processing", created_at: 1, updated_at: 1 });
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let llmCalls = 0;
+  const msg = makeQueueMessage(makePayload());
+  const summary = await withSilencedConsole(() => processChatQueueBatch(
+    { messages: [msg] },
+    env,
+    {},
+    { handleMessage: async () => { llmCalls++; }, createTelegram: () => ({}), now: () => 2 }
+  ));
+  assert.deepEqual(summary, { processed: 0, duplicates: 1, failed: 0, dropped: 0 });
+  assert.equal(llmCalls, 0);
+  assert.equal(msg.calls.ack, 1);
+  assert.equal(db.processed.get(9001).status, "processing");
+});
+
+test("consumer streams the reply through the Telegram editor and acks after the handler completes", async () => {
+  const encoder = new TextEncoder();
+  const sse =
+    "data: " + JSON.stringify({ choices: [{ delta: { content: "سلام " } }] }) + "\n\n" +
+    "data: " + JSON.stringify({ choices: [{ delta: { content: "دنیا" }, finish_reason: "stop" }] }) + "\n\n" +
+    "data: [DONE]\n\n";
+  globalThis.fetch = async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(sse));
+      controller.close();
+    }
+  }), { headers: { "content-type": "text/event-stream" } });
+
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  const edits = [];
+  const acksSeenInsideHandler = [];
+  let ackCount = 0;
+  const msg = {
+    body: makePayload({ text: "سلام" }),
+    attempts: 1,
+    ack() { ackCount++; },
+    retry() { assert.fail("retry should not be called on success"); }
+  };
+  const fakeTelegram = {
+    token: "token",
+    sent: [],
+    async sendMessage(chatId, text) {
+      this.sent.push({ chatId, text });
+      return { message_id: 1 };
+    },
+    async editMessageText(chatId, messageId, text) {
+      edits.push({ chatId, messageId, text });
+    }
+  };
+  let seenUpdate;
+  let seenOrigin;
+
+  const summary = await processChatQueueBatch({ messages: [msg] }, env, {}, {
+    createTelegram: (token) => ({ ...fakeTelegram, token }),
+    origin: "https://queue.internal",
+    now: () => 10_000,
+    handleMessage: async (update, queuedEnv, tg, ctx, origin) => {
+      seenUpdate = update;
+      seenOrigin = origin;
+      acksSeenInsideHandler.push(ackCount);
+      await tg.sendMessage(update.message.chat.id, "⏳ Waiting for the model...");
+      const state = { visibleText: "" };
+      const editor = new ThrottledMessageEditor(
+        async (text) => { await tg.editMessageText(update.message.chat.id, 1, text); },
+        10
+      );
+      const reply = await generateTextReply(
+        "litellm",
+        "https://proxy.example.com/v1",
+        "key",
+        "test-alias",
+        [{ role: "user", content: update.message.text }],
+        "fa",
+        4096,
+        420_000,
+        undefined,
+        false,
+        false,
+        {
+          stream: true,
+          onDelta: (delta) => {
+            state.visibleText += delta;
+            editor.update(state.visibleText);
+          }
+        }
+      );
+      await editor.flush(reply.text);
+    }
+  });
+
+  assert.deepEqual(summary, { processed: 1, duplicates: 0, failed: 0, dropped: 0 });
+  assert.equal(seenUpdate.update_id, 9001);
+  assert.equal(seenOrigin, "https://queue.internal");
+  assert.deepEqual(acksSeenInsideHandler, [0], "message must be acked only after the reply finishes");
+  assert.equal(ackCount, 1);
+  assert.ok(edits.length >= 1);
+  assert.equal(edits.at(-1).text, "سلام دنیا");
+  assert.equal(edits.at(-1).chatId, 777);
+  assert.equal(edits.at(-1).messageId, 1);
+  assert.equal(db.processed.get(9001).status, "done");
+});
+
+test("consumer acks invalid payloads and never calls the handler", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let llmCalls = 0;
+  const msg = makeQueueMessage({ nonsense: true });
+  const summary = await withSilencedConsole(() => processChatQueueBatch(
+    { messages: [msg] },
+    env,
+    {},
+    { handleMessage: async () => { llmCalls++; }, createTelegram: () => ({}) }
+  ));
+  assert.deepEqual(summary, { processed: 0, duplicates: 0, failed: 0, dropped: 1 });
+  assert.equal(msg.calls.ack, 1);
+  assert.equal(msg.calls.retry, 0);
+  assert.equal(llmCalls, 0);
+});
+
+test("consumer retries a failed delivery once and then acks it cleanly", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  const payload = makePayload();
+  let llmCalls = 0;
+  const deps = {
+    handleMessage: async () => { llmCalls++; throw new Error("transient infrastructure error"); },
+    createTelegram: () => ({}),
+    now: () => 20_000
+  };
+
+  const firstAttempt = makeQueueMessage(payload, { attempts: 1 });
+  const firstSummary = await withSilencedConsole(() => processChatQueueBatch({ messages: [firstAttempt] }, env, {}, deps));
+  assert.deepEqual(firstSummary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 });
+  assert.equal(firstAttempt.calls.retry, 1);
+  assert.deepEqual(firstAttempt.calls.retryOptions[0], { delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
+  assert.equal(firstAttempt.calls.ack, 0);
+  assert.equal(db.processed.get(9001).status, "failed");
+
+  // The retry reclaims the failed row and runs once more; after the final attempt it is acked.
+  const secondAttempt = makeQueueMessage(payload, { attempts: 2 });
+  const secondSummary = await withSilencedConsole(() => processChatQueueBatch({ messages: [secondAttempt] }, env, {}, deps));
+  assert.deepEqual(secondSummary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 });
+  assert.equal(llmCalls, 2);
+  assert.equal(secondAttempt.calls.retry, 0);
+  assert.equal(secondAttempt.calls.ack, 1);
+  assert.equal(db.processed.get(9001).status, "failed");
+});
+
+test("a failed delivery that succeeds on retry is marked done and acked", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  const payload = makePayload();
+  let attemptNumber = 0;
+  const deps = {
+    handleMessage: async () => {
+      attemptNumber++;
+      if (attemptNumber === 1) throw new Error("temporary Telegram failure");
+    },
+    createTelegram: () => ({}),
+    now: () => 30_000
+  };
+
+  const first = makeQueueMessage(payload, { attempts: 1 });
+  await withSilencedConsole(() => processChatQueueBatch({ messages: [first] }, env, {}, deps));
+  assert.equal(first.calls.retry, 1);
+
+  const second = makeQueueMessage(payload, { attempts: 2 });
+  const summary = await processChatQueueBatch({ messages: [second] }, env, {}, deps);
+  assert.deepEqual(summary, { processed: 1, duplicates: 0, failed: 0, dropped: 0 });
+  assert.equal(attemptNumber, 2);
+  assert.equal(second.calls.ack, 1);
+  assert.equal(db.processed.get(9001).status, "done");
+});

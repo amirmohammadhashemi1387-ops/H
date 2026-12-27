@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   CHAT_TOTAL_TIMEOUT_MS,
   CHAT_JSON_TIMEOUT_MS,
+  CHAT_REPLY_BUDGET_MS,
   STREAM_IDLE_TIMEOUT_MS,
   generateTextReply,
   shouldTryFallback
@@ -62,10 +63,12 @@ function sseResponseFromText(text, splitPattern = [1, 3, 7]) {
   }), { headers: { "content-type": "text/event-stream" } });
 }
 
-test("streaming timeout constants keep heavy models alive past the old 45s cap", () => {
-  assert.equal(STREAM_IDLE_TIMEOUT_MS, 90_000);
-  assert.equal(CHAT_TOTAL_TIMEOUT_MS, 180_000);
+test("streaming timeout constants keep heavy models alive inside the 15-minute queue budget", () => {
+  assert.equal(STREAM_IDLE_TIMEOUT_MS, 120_000);
+  assert.equal(CHAT_TOTAL_TIMEOUT_MS, 420_000);
   assert.equal(CHAT_JSON_TIMEOUT_MS, 120_000);
+  assert.equal(CHAT_REPLY_BUDGET_MS, 780_000);
+  assert.ok(CHAT_REPLY_BUDGET_MS < 15 * 60 * 1000);
 });
 
 test("chunked SSE parsing handles split UTF-8/Persian bytes, line boundaries and [DONE]", async () => {
