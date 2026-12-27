@@ -20,34 +20,63 @@ import { ThrottledMessageEditor } from "../src/streaming.ts";
 const realFetch = globalThis.fetch;
 test.afterEach(() => { globalThis.fetch = realFetch; });
 
-function createFakeDb({ sessions = {}, activeUsers = [] } = {}) {
+function createFakeDb({ sessions = {}, activeUsers = [], language = "fa" } = {}) {
   const processed = new Map();
   const sessionMap = new Map(Object.entries(sessions));
   const active = new Set(activeUsers.map(String));
+  const rateLimits = new Map();
 
   function execute(sql, args) {
     if (sql.includes("SELECT step FROM user_sessions")) {
       const step = sessionMap.get(String(args[0]));
       return { first: step ? { step } : null };
     }
+    if (sql.includes("SELECT COALESCE(p.language")) {
+      return { first: { language } };
+    }
     if (sql.includes("FROM conversations c")) {
       return { first: active.has(String(args[0])) ? { active: 1 } : null };
     }
+    if (sql.includes("FROM user_rate_limits WHERE telegram_user_id=?")) {
+      const userId = String(args[0]);
+      const results = [];
+      for (const row of rateLimits.values()) {
+        if (row.telegram_user_id === userId) {
+          results.push({
+            window_seconds: row.window_seconds,
+            window_start: row.window_start,
+            count: row.count
+          });
+        }
+      }
+      return { all: { results } };
+    }
+    if (sql.includes("INSERT INTO user_rate_limits")) {
+      const [userId, windowSeconds, windowStart, count, updatedAt] = args;
+      rateLimits.set(String(userId) + ":" + windowSeconds, {
+        telegram_user_id: String(userId),
+        window_seconds: windowSeconds,
+        window_start: windowStart,
+        count,
+        updated_at: updatedAt
+      });
+      return { run: { meta: { changes: 1 } } };
+    }
     if (sql.includes("INSERT OR IGNORE INTO processed_chat_updates")) {
-      const [updateId, chatId, createdAt, updatedAt] = args;
+      const [updateId, chatId, status, createdAt, updatedAt] = args;
       if (processed.has(updateId)) return { run: { meta: { changes: 0 } } };
       processed.set(updateId, {
         chat_id: chatId,
-        status: "processing",
+        status,
         created_at: createdAt,
         updated_at: updatedAt
       });
       return { run: { meta: { changes: 1 } } };
     }
-    if (sql.includes("SET status='processing', updated_at=? WHERE update_id=? AND status='failed'")) {
+    if (sql.includes("SET status='processing', updated_at=? WHERE update_id=? AND status IN ('queued','failed')")) {
       const [updatedAt, updateId] = args;
       const row = processed.get(updateId);
-      if (!row || row.status !== "failed") return { run: { meta: { changes: 0 } } };
+      if (!row || !["queued", "failed"].includes(row.status)) return { run: { meta: { changes: 0 } } };
       row.status = "processing";
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
@@ -67,13 +96,30 @@ function createFakeDb({ sessions = {}, activeUsers = [] } = {}) {
     processed,
     active,
     sessionMap,
+    rateLimits,
     prepare(sql) {
       return {
         bind(...args) {
-          const result = execute(sql, args);
+          let result;
+          let executedError;
+          try {
+            result = execute(sql, args);
+          } catch (error) {
+            executedError = error;
+          }
           return {
-            run: async () => result.run ?? { meta: { changes: 0 } },
-            first: async () => result.first ?? null
+            run: async () => {
+              if (executedError) throw executedError;
+              return result.run ?? { meta: { changes: 0 } };
+            },
+            first: async () => {
+              if (executedError) throw executedError;
+              return result.first ?? null;
+            },
+            all: async () => {
+              if (executedError) throw executedError;
+              return result.all ?? { results: [] };
+            }
           };
         }
       };

@@ -9,7 +9,13 @@ import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, c
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
 import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, STREAM_IDLE_TIMEOUT_MS, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
-import { processChatQueueBatch, routeIncomingMessage, INTERNAL_QUEUE_ORIGIN } from "./chat-queue";
+import {
+  processChatQueueBatch, routeIncomingMessage, INTERNAL_QUEUE_ORIGIN,
+  claimWebhookUpdate, markChatUpdateStatus,
+  CHAT_UPDATE_STATUS_DONE, CHAT_UPDATE_STATUS_FAILED
+} from "./chat-queue";
+import { resolveUserSetupSession } from "./session";
+import { cleanupStaleState } from "./cleanup";
 import { ThrottledMessageEditor, truncateForStreamingDisplay, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
 import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
@@ -3018,6 +3024,15 @@ async function notifyCallbackFailure(tg: TelegramApi, update: TelegramUpdate, er
   }
 }
 
+async function finishWebhookUpdate(env: Env, updateId: number, status: string): Promise<void> {
+  if (!Number.isSafeInteger(updateId)) return;
+  try {
+    await markChatUpdateStatus(env.DB, updateId, status, Date.now());
+  } catch (error) {
+    console.error("Could not update webhook update status:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
 async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi, ctx: ExecutionContext, origin: string): Promise<void> {
   const callback = update.callback_query;
   if (!callback) return;
@@ -3357,9 +3372,14 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
     return;
   }
 
-  const session = await env.DB.prepare(
-    "SELECT step, provider, base_url AS baseUrl FROM user_sessions WHERE telegram_id=?"
-  ).bind(sessionKey).first<{ step: "awaiting_key" | "awaiting_base_url"; provider: string; baseUrl: string | null }>();
+  const sessionResolution = await resolveUserSetupSession(env.DB, sessionKey);
+  if (sessionResolution.status === "expired") {
+    await tg.sendMessage(message.chat.id, lang === "en"
+      ? "Your API key entry session expired. Please choose the provider again from the menu."
+      : "زمان وارد کردن کلید API تمام شد. لطفاً از منو دوباره ارائه‌دهنده را انتخاب کن.");
+    return;
+  }
+  const session = sessionResolution.status === "active" ? sessionResolution.session : null;
 
   if (session?.step === "awaiting_base_url") {
     if (!messageText) {
@@ -3531,22 +3551,53 @@ export default {
 
     const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
     if (update.callback_query) {
+      const callbackChatId = update.callback_query.message?.chat.id ?? update.callback_query.from?.id;
+      if (Number.isSafeInteger(update.update_id) && Number.isSafeInteger(callbackChatId)) {
+        let claimed = true;
+        try {
+          claimed = await claimWebhookUpdate(env.DB, update.update_id, callbackChatId as number);
+        } catch (error) {
+          console.error("Could not claim callback update:", error instanceof Error ? error.message : "unknown error");
+        }
+        if (!claimed) {
+          // Telegram re-delivered an update that was already handled: 200 OK quietly.
+          return new Response("OK");
+        }
+      }
       // Acknowledge the button immediately, then process the callback in the background so
       // the webhook response returns quickly and the callback query ID does not expire in queue.
       await answerCallbackSafely(telegram, update.callback_query.id);
-      ctx.waitUntil(handleCallback(update, env, telegram, ctx, url.origin)
-        .catch((error) => notifyCallbackFailure(telegram, update, error)));
+      ctx.waitUntil(
+        handleCallback(update, env, telegram, ctx, url.origin)
+          .then(() => finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_DONE))
+          .catch(async (error) => {
+            await finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_FAILED);
+            await notifyCallbackFailure(telegram, update, error);
+          })
+      );
       return new Response("OK");
     }
     // Active chat messages (which call an AI model) go to CHAT_QUEUE so the
     // webhook can reply 200 OK at once and the consumer gets the 15-minute
     // wall clock instead of the 30-second waitUntil cap. Fast commands, setup
-    // flows and the no-queue fallback keep using waitUntil as before.
-    await routeIncomingMessage(env, update, () => {
-      ctx.waitUntil(handleMessage(update, env, telegram, ctx, url.origin).catch((error) => {
-        console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
-      }));
-    });
+    // flows and the no-queue fallback keep using waitUntil as before. Every
+    // update is deduplicated by update_id and active chat messages are rate
+    // limited per Telegram user.
+    await routeIncomingMessage(
+      env,
+      update,
+      () => {
+        ctx.waitUntil(
+          handleMessage(update, env, telegram, ctx, url.origin)
+            .then(() => finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_DONE))
+            .catch(async (error) => {
+              console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
+              await finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_FAILED);
+            })
+        );
+      },
+      { notify: async (chatId, text) => { await telegram.sendMessage(chatId, text); } }
+    );
     return new Response("OK");
   },
 
@@ -3575,6 +3626,14 @@ export default {
       await resumeModelTestRunsFromCron(env);
     } catch (error) {
       console.error("Scheduled model-test resume failed:", error instanceof Error ? error.message : "unknown error");
+    }
+    try {
+      const cleaned = await cleanupStaleState(env.DB);
+      if (cleaned.processedUpdatesDeleted > 0 || cleaned.rateLimitBucketsDeleted > 0) {
+        console.log("Stale state cleanup:", cleaned);
+      }
+    } catch (error) {
+      console.error("Scheduled stale-state cleanup failed:", error instanceof Error ? error.message : "unknown error");
     }
   }
 } satisfies ExportedHandler<Env>;

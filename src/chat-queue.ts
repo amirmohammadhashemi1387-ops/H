@@ -1,5 +1,6 @@
 import type { ChatQueuePayload, Env, TelegramDocument, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser } from "./types.ts";
 import type { TelegramApi } from "./telegram.ts";
+import { buildRateLimitNotice, consumeChatRateLimit, type ChatRateLimitDecision } from "./rate-limit.ts";
 
 /** Cloudflare Queue used for heavy AI chat replies (see wrangler.toml). */
 export const CHAT_QUEUE_NAME = "api-getaway-chat-queue";
@@ -11,9 +12,11 @@ export const CHAT_QUEUE_NAME = "api-getaway-chat-queue";
  */
 export const CHAT_QUEUE_MAX_PAYLOAD_BYTES = 100 * 1024;
 
+export const CHAT_UPDATE_STATUS_QUEUED = "queued";
 export const CHAT_UPDATE_STATUS_PROCESSING = "processing";
 export const CHAT_UPDATE_STATUS_DONE = "done";
 export const CHAT_UPDATE_STATUS_FAILED = "failed";
+export const CHAT_UPDATE_STATUS_RATE_LIMITED = "rate_limited";
 
 export const CHAT_QUEUE_RETRY_DELAY_SECONDS = 10;
 
@@ -190,11 +193,53 @@ export function isValidChatQueuePayload(value: unknown): value is ChatQueuePaylo
   }
 }
 
+async function insertProcessedUpdate(
+  db: D1Database,
+  updateId: number,
+  chatId: number,
+  status: string,
+  now: number
+): Promise<boolean> {
+  const inserted = await db.prepare(
+    "INSERT OR IGNORE INTO processed_chat_updates (update_id, chat_id, status, created_at, updated_at) " +
+    "VALUES (?, ?, ?, ?, ?)"
+  ).bind(updateId, chatId, status, now, now).run();
+  return Number(inserted.meta?.changes ?? 0) > 0;
+}
+
+/**
+ * Atomically claims an update_id for the synchronous webhook paths (commands,
+ * callbacks and setup flows). Returns true only for the delivery that owns
+ * processing, so Telegram retries cannot execute a command or button twice.
+ */
+export async function claimWebhookUpdate(
+  db: D1Database,
+  updateId: number,
+  chatId: number,
+  now = Date.now()
+): Promise<boolean> {
+  return insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_PROCESSING, now);
+}
+
+/**
+ * Reserves an update_id before enqueueing it on CHAT_QUEUE. The queue consumer
+ * later promotes `queued` to `processing` atomically when it starts the model
+ * call, so a duplicate webhook delivery can never enqueue the same message twice.
+ */
+export async function reserveQueuedChatUpdate(
+  db: D1Database,
+  updateId: number,
+  chatId: number,
+  now = Date.now()
+): Promise<boolean> {
+  return insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_QUEUED, now);
+}
+
 /**
  * Atomically claims a Telegram update_id before the AI model is called.
  * Returns true only for the delivery that owns processing. Duplicate deliveries
- * (already `processing` or `done`) return false; a previously `failed` row may be
- * reclaimed for the queue's single retry.
+ * (already `processing` or `done`) return false; a `queued` row (reserved by the
+ * webhook) or a previously `failed` row may be claimed for processing/retry.
  */
 export async function claimChatUpdate(
   db: D1Database,
@@ -202,15 +247,12 @@ export async function claimChatUpdate(
   chatId: number,
   now = Date.now()
 ): Promise<boolean> {
-  const inserted = await db.prepare(
-    "INSERT OR IGNORE INTO processed_chat_updates (update_id, chat_id, status, created_at, updated_at) " +
-    "VALUES (?, ?, 'processing', ?, ?)"
-  ).bind(updateId, chatId, now, now).run();
-  if (Number(inserted.meta?.changes ?? 0) > 0) return true;
+  const inserted = await insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_PROCESSING, now);
+  if (inserted) return true;
 
   const retried = await db.prepare(
     "UPDATE processed_chat_updates SET status='processing', updated_at=? " +
-    "WHERE update_id=? AND status='failed'"
+    "WHERE update_id=? AND status IN ('queued','failed')"
   ).bind(now, updateId).run();
   return Number(retried.meta?.changes ?? 0) > 0;
 }
@@ -226,35 +268,156 @@ export async function markChatUpdateStatus(
   ).bind(status, now, updateId).run();
 }
 
+export interface RouteIncomingMessageOptions {
+  now?: () => number;
+  notify?: (chatId: number, text: string) => void | Promise<void>;
+}
+
+export type IncomingMessageRoute = "enqueued" | "synchronous" | "rate_limited" | "duplicate";
+
+async function readUserLanguage(db: D1Database, telegramUserId: string): Promise<"fa" | "en"> {
+  try {
+    const row = await db.prepare(
+      "SELECT COALESCE(p.language, u.language, 'fa') AS language FROM users u " +
+      "LEFT JOIN user_language_preferences p ON p.user_id=u.id WHERE u.telegram_id=?"
+    ).bind(telegramUserId).first<{ language: string }>();
+    return row?.language === "en" ? "en" : "fa";
+  } catch {
+    return "fa";
+  }
+}
+
+async function sendRateLimitNotice(
+  env: Env,
+  message: TelegramMessage,
+  decision: ChatRateLimitDecision,
+  options: RouteIncomingMessageOptions
+): Promise<void> {
+  const chatId = message.chat.id;
+  const telegramUserId = message.from ? String(message.from.id) : "";
+  const language = telegramUserId ? await readUserLanguage(env.DB, telegramUserId) : "fa";
+  const text = buildRateLimitNotice(language, decision.retryAfterSeconds);
+  try {
+    if (options.notify) {
+      await options.notify(chatId, text);
+    } else {
+      console.warn("Rate-limit notice skipped: no notifier configured");
+    }
+  } catch (error) {
+    console.warn("Could not send rate-limit notice:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
 /**
- * Routes an incoming webhook message: active-chat messages go to CHAT_QUEUE so
- * the worker can answer 200 OK immediately and the consumer gets the 15-minute
- * budget; everything else runs on the synchronous waitUntil path as before.
- * When CHAT_QUEUE is absent (tests/local fallback) or the queue send fails, the
- * synchronous path is used unchanged.
+ * Routes an incoming webhook message. Active-chat messages are rate limited per
+ * Telegram user, deduplicated by update_id, then sent to CHAT_QUEUE so the
+ * worker can answer 200 OK immediately and the consumer gets the 15-minute
+ * budget. Commands, settings, setup flows and other messages are deduplicated
+ * by update_id and run on the synchronous waitUntil path. When CHAT_QUEUE is
+ * absent (tests/local fallback) or the queue send fails, active chat messages
+ * still consume a rate-limit slot and run synchronously.
  */
 export async function routeIncomingMessage(
   env: Env,
   update: TelegramUpdate,
-  runSynchronously: (update: TelegramUpdate) => void | Promise<void>
-): Promise<"enqueued" | "synchronous"> {
+  runSynchronously: (update: TelegramUpdate) => void | Promise<void>,
+  options: RouteIncomingMessageOptions = {}
+): Promise<IncomingMessageRoute> {
+  const now = () => options.now?.() ?? Date.now();
   const message = update?.message;
-  if (message && env.CHAT_QUEUE && Number.isSafeInteger(update.update_id)) {
+  const updateIdValid = Number.isSafeInteger(update?.update_id);
+  const chatId = message?.chat?.id;
+
+  if (message && chatId !== undefined && Number.isSafeInteger(chatId)) {
+    let isActiveChatMessage = false;
     try {
-      if (await shouldEnqueueChatMessage(env, message)) {
-        const payload = buildChatQueuePayload(update);
-        if (payload && isChatQueuePayloadWithinLimit(payload)) {
-          await env.CHAT_QUEUE.send(payload);
-          return "enqueued";
+      isActiveChatMessage = await shouldEnqueueChatMessage(env, message);
+    } catch (error) {
+      console.error("Could not classify incoming message:", error instanceof Error ? error.message : "unknown error");
+    }
+
+    if (isActiveChatMessage) {
+      // Claim/deduplicate before consuming quota or enqueueing so a Telegram
+      // retry of the same update_id is a quiet no-op.
+      let claimed = true;
+      if (updateIdValid) {
+        try {
+          claimed = env.CHAT_QUEUE
+            ? await reserveQueuedChatUpdate(env.DB, update.update_id, chatId, now())
+            : await claimWebhookUpdate(env.DB, update.update_id, chatId, now());
+        } catch (error) {
+          console.error("Could not claim chat update:", error instanceof Error ? error.message : "unknown error");
         }
       }
-    } catch (error) {
-      console.error(
-        "Chat queue enqueue failed; processing message synchronously:",
-        error instanceof Error ? error.message : "unknown error"
-      );
+      if (!claimed) {
+        console.log("Skipping duplicate Telegram chat update:", update.update_id);
+        return "duplicate";
+      }
+
+      let rateDecision: ChatRateLimitDecision | null = null;
+      try {
+        rateDecision = await consumeChatRateLimit(env.DB, message.from!.id, now());
+      } catch (error) {
+        // Fail open: a rate-limiter storage error must not break normal chat.
+        console.error("Chat rate limit check failed; allowing message:", error instanceof Error ? error.message : "unknown error");
+      }
+      if (rateDecision && !rateDecision.allowed) {
+        if (updateIdValid) {
+          try {
+            await markChatUpdateStatus(env.DB, update.update_id, CHAT_UPDATE_STATUS_RATE_LIMITED, now());
+          } catch (error) {
+            console.error("Could not mark rate-limited update:", error instanceof Error ? error.message : "unknown error");
+          }
+        }
+        await sendRateLimitNotice(env, message, rateDecision, options);
+        return "rate_limited";
+      }
+
+      if (env.CHAT_QUEUE) {
+        try {
+          const payload = buildChatQueuePayload(update, now());
+          if (payload && isChatQueuePayloadWithinLimit(payload)) {
+            await env.CHAT_QUEUE.send(payload);
+            return "enqueued";
+          }
+        } catch (error) {
+          console.error(
+            "Chat queue enqueue failed; processing message synchronously:",
+            error instanceof Error ? error.message : "unknown error"
+          );
+        }
+        // The queued reservation must be promoted to `processing` before the
+        // synchronous fallback; if another delivery already claimed it, stop.
+        if (updateIdValid) {
+          try {
+            const promoted = await claimChatUpdate(env.DB, update.update_id, chatId, now());
+            if (!promoted) return "duplicate";
+          } catch (error) {
+            console.error("Could not promote queued chat update:", error instanceof Error ? error.message : "unknown error");
+          }
+        }
+      }
+
+      await runSynchronously(update);
+      return "synchronous";
+    }
+
+    // Commands, setup flows, /image, groups and other non-queued messages are
+    // still deduplicated by update_id before running synchronously.
+    if (updateIdValid) {
+      let claimed = true;
+      try {
+        claimed = await claimWebhookUpdate(env.DB, update.update_id, chatId, now());
+      } catch (error) {
+        console.error("Could not claim webhook update:", error instanceof Error ? error.message : "unknown error");
+      }
+      if (!claimed) {
+        console.log("Skipping duplicate Telegram update:", update.update_id);
+        return "duplicate";
+      }
     }
   }
+
   await runSynchronously(update);
   return "synchronous";
 }
