@@ -241,7 +241,7 @@ test("Responses retry spends only the remaining timeout budget, not a fresh time
   globalThis.fetch = async (url, options) => {
     calls.push(String(url));
     if (calls.length === 1) {
-      await sleep(150);
+      await sleep(300);
       return jsonResponse({ error: { message: CHINESE_400 } }, 400);
     }
     // Second attempt stalls until its abort signal fires.
@@ -257,17 +257,17 @@ test("Responses retry spends only the remaining timeout budget, not a fresh time
     generateTextReply(
       "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
       [{ role: "user", content: "سلام" }],
-      "fa", 4096, 400, undefined, false, false
+      "fa", 4096, 1000, undefined, false, false
     ),
     /timed out/
   ));
   const elapsed = Date.now() - startedAt;
   assert.equal(calls.length, 2);
   assert.ok(calls[1].endsWith("/responses"));
-  // 150ms first attempt + ~250ms remaining ≈ 400ms total. A fresh 400ms
-  // timeout for the retry would take ~550ms.
-  assert.ok(elapsed >= 330, "elapsed " + elapsed);
-  assert.ok(elapsed < 490, "elapsed " + elapsed);
+  // 300ms first attempt + ~700ms remaining ≈ 1000ms total. A fresh 1000ms
+  // timeout for the retry would take ~1300ms. Bounds are wide for slow CI.
+  assert.ok(elapsed >= 800, "elapsed " + elapsed);
+  assert.ok(elapsed < 1180, "elapsed " + elapsed);
 });
 
 test("Responses retry spends only the remaining streaming total budget", async () => {
@@ -275,7 +275,7 @@ test("Responses retry spends only the remaining streaming total budget", async (
   globalThis.fetch = async (url, options) => {
     calls.push(String(url));
     if (calls.length === 1) {
-      await sleep(150);
+      await sleep(300);
       return jsonResponse({ error: { message: CHINESE_400 } }, 400);
     }
     return new Response(new ReadableStream({
@@ -297,22 +297,22 @@ test("Responses retry spends only the remaining streaming total budget", async (
       "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
       [{ role: "user", content: "سلام" }],
       "fa", 4096, undefined, undefined, false, false,
-      { stream: true, idleTimeoutMs: 5_000, totalTimeoutMs: 400 }
+      { stream: true, idleTimeoutMs: 5_000, totalTimeoutMs: 1000 }
     ),
     /timed out/
   ));
   const elapsed = Date.now() - startedAt;
   assert.equal(calls.length, 2);
   assert.ok(calls[1].endsWith("/responses"));
-  assert.ok(elapsed >= 330, "elapsed " + elapsed);
-  assert.ok(elapsed < 490, "elapsed " + elapsed);
+  assert.ok(elapsed >= 800, "elapsed " + elapsed);
+  assert.ok(elapsed < 1180, "elapsed " + elapsed);
 });
 
 test("no Responses retry starts when only negligible time remains", async () => {
   const calls = [];
   globalThis.fetch = async (url) => {
     calls.push(String(url));
-    await sleep(320);
+    await sleep(800);
     return jsonResponse({ error: { message: CHINESE_400 } }, 400);
   };
 
@@ -320,11 +320,11 @@ test("no Responses retry starts when only negligible time remains", async () => 
     generateTextReply(
       "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
       [{ role: "user", content: "سلام" }],
-      "fa", 4096, 400, undefined, false, false
+      "fa", 4096, 1000, undefined, false, false
     ),
     /HTTP 400/
   );
-  // ~80ms of the 400ms budget remained: too little for a new attempt, so
+  // ~200ms of the 1000ms budget remained: too little for a new attempt, so
   // the original 400 surfaces and /responses is never called.
   assert.equal(calls.length, 1);
   assert.ok(calls[0].endsWith("/chat/completions"));

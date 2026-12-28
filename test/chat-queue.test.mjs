@@ -991,8 +991,13 @@ test("duplicate re-check window outlasts a 300s reply and wrangler retries cover
     new URL("../migrations/0017_processed_chat_update_lease_and_reply_stage.sql", import.meta.url),
     "utf8"
   );
-  assert.match(migration, /ADD COLUMN lease_token TEXT/);
-  assert.match(migration, /ADD COLUMN reply_stage TEXT/);
+  // Migration 0017 is intentionally a no-op: ADD COLUMN is not
+  // idempotent and a duplicate-column failure blocks the deploy.
+  // ensureRuntimeSchema adds lease_token/reply_stage after a PRAGMA check.
+  assert.doesNotMatch(migration, /^ALTER TABLE/m);
+  const compat = readFileSync(new URL("../src/schema-compat.ts", import.meta.url), "utf8");
+  assert.match(compat, /"lease_token"/);
+  assert.match(compat, /"reply_stage"/);
 });
 
 test("consumer retries (does not ack) when reading duplicate state fails", async () => {
