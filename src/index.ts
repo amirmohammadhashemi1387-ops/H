@@ -16,9 +16,9 @@ import {
 } from "./chat-queue";
 import { resolveUserSetupSession } from "./session";
 import { disableImageMode, enableImageMode, isImageModeActiveForUser, isImageModePromptText } from "./image-mode";
-import { attachmentKindForMime, decodeTextFile, evaluateAttachment, isPlainTextFile, TELEGRAM_DOWNLOAD_MAX_BYTES, TEXT_FILE_MAX_BYTES, type AttachmentKind } from "./attachments";
+import { attachmentKindForMime, decodeTextFile, evaluateAttachment, isPlainTextFile, ATTACHMENT_CPU_MAX_BYTES, TEXT_FILE_MAX_BYTES, type AttachmentKind } from "./attachments";
 import { cleanupStaleState } from "./cleanup";
-import { ThrottledMessageEditor, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
+import { ThrottledMessageEditor, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText, STREAM_EDIT_INTERVAL_MS, STREAM_MAX_LIVE_EDITS } from "./streaming";
 import {
   TELEGRAM_SAFE_MESSAGE_LENGTH, escapeTelegramHtml, markdownToTelegramHtml,
   renderStreamingTelegramHtml, splitTelegramHtml
@@ -50,6 +50,14 @@ import {
 const INTERNAL_SERVICE_ORIGIN = "https://api-getaway.internal";
 
 const MAX_NEW_LITELLM_MODELS_PER_VERIFY = 8;
+// Live streaming display shows at most TELEGRAM_SAFE_MESSAGE_LENGTH chars;
+// rendering more Markdown than this head is wasted CPU.
+const STREAM_RENDER_MAX_CHARS = 6000;
+// Total bytes of previous-turn images restored into one request. Restoring
+// up to 3 images of 10 MB each (re-download + base64 + JSON) on every
+// message is heavy enough to trip the Worker CPU limit.
+const HISTORY_IMAGE_TOTAL_MAX_BYTES = 3 * 1024 * 1024;
+const HISTORY_IMAGE_MAX_COUNT = 2;
 const LIVE_REPORT_MIN_EDIT_INTERVAL_MS = 1500;
 // D1 allows at most 100 bound parameters per query and prefers smaller write
 // transactions, so model catalogue writes are split into bounded batches.
@@ -1812,6 +1820,13 @@ function createChatStreamOptions(
   state: { visibleText: string },
   totalTimeoutMs = CHAT_TOTAL_TIMEOUT_MS
 ): ChatStreamOptions {
+  // Rendering the whole growing reply on every token delta is O(n^2) CPU
+  // and can get the invocation killed (exceededCpu) on long replies, while
+  // the editor only sends one edit per interval and caps live edits anyway.
+  // Render at most once per edit interval, at most as many times as the
+  // editor can send, and only the head that fits the live display.
+  let lastRenderAt = 0;
+  let renders = 0;
   return {
     stream: true,
     idleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
@@ -1824,10 +1839,16 @@ function createChatStreamOptions(
     },
     onDelta: (delta: string) => {
       state.visibleText += delta;
+      const now = Date.now();
+      if (renders >= STREAM_MAX_LIVE_EDITS) return;
+      if (lastRenderAt && now - lastRenderAt < STREAM_EDIT_INTERVAL_MS) return;
       const visible = state.visibleText.trimStart();
       if (visible) {
-        // Streaming edits render live Markdown as balanced Telegram HTML.
-        editor.update(renderStreamingTelegramHtml(visible, TELEGRAM_SAFE_MESSAGE_LENGTH));
+        lastRenderAt = now;
+        renders++;
+        editor.update(renderStreamingTelegramHtml(
+          visible.slice(0, STREAM_RENDER_MAX_CHARS), TELEGRAM_SAFE_MESSAGE_LENGTH
+        ));
       }
     }
   };
@@ -1839,7 +1860,8 @@ async function handleActiveChatMessage(
   chatId: number,
   userId: number,
   message: TelegramMessage,
-  language: Language
+  language: Language,
+  updateId?: number
 ): Promise<boolean> {
   let textValue = message.text ?? message.caption ?? "";
   const conversation = await env.DB.prepare(
@@ -1880,7 +1902,13 @@ async function handleActiveChatMessage(
 
   const capabilities = readCapabilities(conversation.capabilities_json);
   const fa = language === "fa";
-  const photo = message.photo?.length ? message.photo[message.photo.length - 1] : undefined;
+  // Telegram sends several photo sizes; the largest can be many MB and its
+  // base64 + JSON encoding dominates CPU. The first size at least ~1024px
+  // wide is plenty for vision models.
+  const photo = message.photo?.length
+    ? (message.photo.find((size) => (size.width ?? 0) >= 1024) ??
+       message.photo[message.photo.length - 1])
+    : undefined;
   const mediaFile = message.document ?? message.video ?? message.voice ??
     message.audio ?? message.video_note ?? message.animation;
   const attachments: ChatAttachment[] = [];
@@ -1908,8 +1936,8 @@ async function handleActiveChatMessage(
     const plainText = kind === "file" && isPlainTextFile(mimeType, fileName);
     const maxBytes = plainText ? TEXT_FILE_MAX_BYTES
       : kind === "image"
-        ? Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), TELEGRAM_DOWNLOAD_MAX_BYTES)
-        : TELEGRAM_DOWNLOAD_MAX_BYTES;
+        ? Math.min(capabilities.maxImageBytes ?? ATTACHMENT_CPU_MAX_BYTES, ATTACHMENT_CPU_MAX_BYTES)
+        : ATTACHMENT_CPU_MAX_BYTES;
     const decision = evaluateAttachment({
       kind, mimeType, fileName,
       provider: conversation.provider_name,
@@ -1960,10 +1988,24 @@ async function handleActiveChatMessage(
     : textValue) + (imageReference
     ? (textValue ? "\n" : "") + "[TG_IMAGE|" + imageReference.mimeType + "|" + encodeURIComponent(imageReference.fileId) + "]"
     : "");
-  const messageId = crypto.randomUUID();
-  await env.DB.prepare(
-    "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'user', ?)"
+  // Deterministic id per Telegram update: if a killed invocation is
+  // reclaimed and reprocessed, the user turn is not duplicated in history,
+  // and if the assistant reply already reached the user before the kill,
+  // the reprocess is a no-op instead of a second answer.
+  const messageId = updateId !== undefined
+    ? "tg-update-" + updateId
+    : crypto.randomUUID();
+  const insertedUserTurn = await env.DB.prepare(
+    "INSERT OR IGNORE INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'user', ?)"
   ).bind(messageId, conversation.id, storedText).run();
+  if (Number(insertedUserTurn.meta?.changes ?? 0) === 0) {
+    const alreadyAnswered = await env.DB.prepare(
+      "SELECT 1 AS answered FROM messages a " +
+      "INNER JOIN messages u ON u.id=? AND u.conversation_id=a.conversation_id " +
+      "WHERE a.role='assistant' AND a.created_at>=u.created_at LIMIT 1"
+    ).bind(messageId).first<{ answered: number }>();
+    if (alreadyAnswered) return true;
+  }
 
   const historyResult = await env.DB.prepare(
     "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 20"
@@ -1985,8 +2027,12 @@ async function handleActiveChatMessage(
     if (attachments.length && !imageReference) currentTurn.attachments = attachments;
   }
 
-  // Keep the most recent images in context for follow-up questions without storing binary files in D1.
-  let remainingImages = capabilities.maxImagesPerRequest ?? 3;
+  // Keep the most recent images in context for follow-up questions without
+  // storing binary files in D1, within a strict total byte budget: every
+  // restored image is re-downloaded, base64-encoded and JSON-serialized on
+  // each message, which is exactly the CPU that got invocations killed.
+  let remainingImages = Math.min(capabilities.maxImagesPerRequest ?? 3, HISTORY_IMAGE_MAX_COUNT);
+  let historyImageBudget = HISTORY_IMAGE_TOTAL_MAX_BYTES;
   for (let i = imageReferences.length - 1; i >= 0 && remainingImages > 0; i--) {
     const reference = imageReferences[i];
     if (!reference) continue;
@@ -1998,11 +2044,13 @@ async function handleActiveChatMessage(
       remainingImages--;
       continue;
     }
+    if (historyImageBudget <= 0) break;
     try {
       const previousImage = await tg.downloadFileAsBase64(
         reference.fileId,
-        Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), 19 * 1024 * 1024)
+        Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), historyImageBudget)
       );
+      historyImageBudget -= previousImage.size;
       turn.attachments = [...(turn.attachments ?? []), {
         mimeType: reference.mimeType,
         dataBase64: previousImage.dataBase64
@@ -3570,7 +3618,8 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
     message.chat.id,
     user!.id,
     message,
-    lang
+    lang,
+    update.update_id
   );
   if (handledByChat) return;
 

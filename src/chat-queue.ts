@@ -27,6 +27,20 @@ export const CHAT_UPDATE_STATUS_RATE_LIMITED = "rate_limited";
 
 export const CHAT_QUEUE_RETRY_DELAY_SECONDS = 10;
 
+/**
+ * A `processing` row whose heartbeat is older than this belongs to an
+ * invocation that was killed (e.g. exceededCpu) before it could mark the
+ * update done/failed. Such a row may be reclaimed so the user's message is
+ * processed instead of being acked as a duplicate and lost. Live processing
+ * heartbeats well inside this window, so a genuinely running reply is never
+ * reclaimed.
+ */
+export const CHAT_UPDATE_STALE_PROCESSING_MS = 120_000;
+export const CHAT_UPDATE_HEARTBEAT_MS = 30_000;
+/** Duplicate deliveries re-check a fresh `processing` row this many times. */
+export const CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS = 8;
+export const CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS = 45;
+
 /** Placeholder origin for continuation links; chat processing never depends on it. */
 export const INTERNAL_QUEUE_ORIGIN = "https://api-getaway.internal";
 
@@ -326,7 +340,21 @@ export async function claimChatUpdate(
     "UPDATE processed_chat_updates SET status='processing', updated_at=? " +
     "WHERE update_id=? AND status IN ('queued','failed')"
   ).bind(now, updateId).run();
-  return Number(retried.meta?.changes ?? 0) > 0;
+  if (Number(retried.meta?.changes ?? 0) > 0) return true;
+
+  // Reclaim a stale `processing` row: the previous invocation was killed
+  // (exceededCpu, eviction) before marking done/failed, and its heartbeat
+  // stopped. Without this the queue redelivery is acked as a duplicate and
+  // the user's message is silently lost behind a stuck progress message.
+  const reclaimed = await db.prepare(
+    "UPDATE processed_chat_updates SET status='processing', updated_at=? " +
+    "WHERE update_id=? AND status='processing' AND updated_at<=?"
+  ).bind(now, updateId, now - CHAT_UPDATE_STALE_PROCESSING_MS).run();
+  if (Number(reclaimed.meta?.changes ?? 0) > 0) {
+    console.error("Reclaimed stale processing chat update:", updateId);
+    return true;
+  }
+  return false;
 }
 
 export async function markChatUpdateStatus(
@@ -634,12 +662,37 @@ export async function processChatQueueBatch(
       continue;
     }
     if (!claimed) {
+      // The update is `processing` with a fresh heartbeat (a live invocation
+      // owns it) or already `done`. Do not ack yet while retries remain: if
+      // the owner was actually killed, its heartbeat goes stale and a later
+      // redelivery reclaims and processes the message instead of losing it.
+      let existingStatus: string | undefined;
+      try {
+        const row = await env.DB.prepare(
+          "SELECT status FROM processed_chat_updates WHERE update_id=?"
+        ).bind(payload.updateId).first<{ status: string }>();
+        existingStatus = row?.status;
+      } catch { /* fall through to the bounded re-check below */ }
+      if (existingStatus === CHAT_UPDATE_STATUS_PROCESSING &&
+          (item.attempts ?? 1) < CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS) {
+        item.retry({ delaySeconds: CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS });
+        summary.duplicates++;
+        continue;
+      }
       console.log("Skipping duplicate chat update delivery:", payload.updateId);
       item.ack();
       summary.duplicates++;
       continue;
     }
 
+    // Heartbeat: a live invocation keeps `updated_at` fresh so duplicate
+    // deliveries never reclaim it; a killed invocation stops heartbeating
+    // and its row becomes reclaimable after the stale window.
+    const heartbeat = setInterval(() => {
+      void markChatUpdateStatus(
+        env.DB, payload.updateId, CHAT_UPDATE_STATUS_PROCESSING, now()
+      ).catch(() => undefined);
+    }, CHAT_UPDATE_HEARTBEAT_MS);
     try {
       const tg = deps.createTelegram(env.TELEGRAM_BOT_TOKEN);
       const update: TelegramUpdate = { update_id: payload.updateId, message: payload.message };
@@ -661,6 +714,8 @@ export async function processChatQueueBatch(
       summary.failed++;
       if ((item.attempts ?? 1) <= 1) item.retry({ delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
       else item.ack();
+    } finally {
+      clearInterval(heartbeat);
     }
   }
 

@@ -10,6 +10,13 @@ export type AttachmentKind = "image" | "video" | "audio" | "file";
 
 /** Telegram bot download ceiling is 20 MB; stay safely below it. */
 export const TELEGRAM_DOWNLOAD_MAX_BYTES = 19 * 1024 * 1024;
+/**
+ * CPU-safe ceiling for one attachment forwarded to a model. The file is
+ * base64-encoded (+33%) and JSON-serialized inside the Worker; near 19 MB
+ * that alone can trip the CPU limit and kill the invocation
+ * (exceededCpu), losing the user's message.
+ */
+export const ATTACHMENT_CPU_MAX_BYTES = 10 * 1024 * 1024;
 /** Plain-text files larger than this are truncated before inlining. */
 export const TEXT_FILE_MAX_BYTES = 256 * 1024;
 export const TEXT_FILE_MAX_CHARS = 60000;

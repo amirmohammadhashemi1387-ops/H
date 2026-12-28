@@ -123,6 +123,19 @@ function createHardeningDb({ sessions = {}, activeUsers = [], languages = {} } =
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
     }
+    if (sql.includes("status='processing' AND updated_at<=?")) {
+      const [updatedAt, updateId, staleBefore] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "processing" || row.updated_at > staleBefore) {
+        return { run: { meta: { changes: 0 } } };
+      }
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("SELECT status FROM processed_chat_updates")) {
+      const row = processed.get(args[0]);
+      return { first: row ? { status: row.status } : null };
+    }
     if (sql.includes("UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?")) {
       const [status, updatedAt, updateId] = args;
       const row = processed.get(updateId);

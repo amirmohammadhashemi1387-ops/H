@@ -38,6 +38,8 @@ queue = "api-getaway-chat-queue"
 queue = "api-getaway-chat-queue"
 max_batch_size = 1
 max_batch_timeout = 1
-# One retry is enough for infrastructure failures; processed_chat_updates and
-# the handler's own fallback keep paid/slow AI requests from repeating.
-max_retries = 1
+# Retries let a duplicate delivery re-check a `processing` row: if the first
+# invocation was killed (exceededCpu), its heartbeat goes stale and the
+# redelivery reclaims and processes the message instead of losing it.
+# processed_chat_updates still prevents concurrent duplicate replies.
+max_retries = 10

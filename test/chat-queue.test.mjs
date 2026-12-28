@@ -90,6 +90,19 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa", imageM
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
     }
+    if (sql.includes("status='processing' AND updated_at<=?")) {
+      const [updatedAt, updateId, staleBefore] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "processing" || row.updated_at > staleBefore) {
+        return { run: { meta: { changes: 0 } } };
+      }
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("SELECT status FROM processed_chat_updates")) {
+      const row = processed.get(args[0]);
+      return { first: row ? { status: row.status } : null };
+    }
     if (sql.includes("UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?")) {
       const [status, updatedAt, updateId] = args;
       const row = processed.get(updateId);
@@ -415,7 +428,7 @@ test("consumer claims update_id once and skips duplicate deliveries without call
   assert.equal(llmCalls[0].origin, "https://origin.example");
 });
 
-test("consumer skips a delivery whose update_id is already processing", async () => {
+test("consumer re-checks (does not ack) a delivery whose update_id is freshly processing", async () => {
   const db = createFakeDb();
   db.processed.set(9001, { chat_id: 777, status: "processing", created_at: 1, updated_at: 1 });
   const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
@@ -429,8 +442,35 @@ test("consumer skips a delivery whose update_id is already processing", async ()
   ));
   assert.deepEqual(summary, { processed: 0, duplicates: 1, failed: 0, dropped: 0 });
   assert.equal(llmCalls, 0);
-  assert.equal(msg.calls.ack, 1);
+  // Not acked: if the owner was killed, a later redelivery must be able to
+  // reclaim the stale row instead of the message being lost as a duplicate.
+  assert.equal(msg.calls.ack, 0);
+  assert.equal(msg.calls.retry, 1);
   assert.equal(db.processed.get(9001).status, "processing");
+});
+
+test("consumer reclaims a stale processing row left by a killed invocation", async () => {
+  const db = createFakeDb();
+  // Heartbeat stopped long ago: previous invocation died (exceededCpu)
+  // before marking done/failed.
+  db.processed.set(9001, { chat_id: 777, status: "processing", created_at: 1, updated_at: 1 });
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let llmCalls = 0;
+  const msg = makeQueueMessage(makePayload(), { attempts: 2 });
+  const summary = await withSilencedConsole(() => processChatQueueBatch(
+    { messages: [msg] },
+    env,
+    {},
+    {
+      handleMessage: async () => { llmCalls++; },
+      createTelegram: () => ({}),
+      now: () => 1 + 121_000
+    }
+  ));
+  assert.deepEqual(summary, { processed: 1, duplicates: 0, failed: 0, dropped: 0 });
+  assert.equal(llmCalls, 1, "the lost message is processed, not dropped");
+  assert.equal(msg.calls.ack, 1);
+  assert.equal(db.processed.get(9001).status, "done");
 });
 
 test("consumer streams the reply through the Telegram editor and acks after the handler completes", async () => {

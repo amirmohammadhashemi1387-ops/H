@@ -180,6 +180,12 @@ export class TelegramApi {
     }
 
     const bytes = new Uint8Array(buffer);
+    // Native base64 (V8/Workers) avoids building a multi-MB binary string
+    // chunk by chunk, which is pure CPU on large attachments.
+    const native = (bytes as { toBase64?: () => string }).toBase64;
+    if (typeof native === "function") {
+      return { dataBase64: native.call(bytes), size: bytes.byteLength };
+    }
     const chunks: string[] = [];
     const chunkSize = 0x8000;
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {

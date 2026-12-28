@@ -77,11 +77,19 @@ function estimateTextTokens(value: string): number {
   let persianAndArabic = 0;
   let punctuation = 0;
 
-  for (const character of value) {
-    if (/\s/u.test(character)) continue;
-    if (/[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]/u.test(character)) {
+  // Char-code ranges instead of three regex tests per character: history
+  // can hold tens of thousands of characters and this runs every message.
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 32 || (code >= 9 && code <= 13)) continue;
+    if ((code >= 0x0600 && code <= 0x06ff) ||
+        (code >= 0x0750 && code <= 0x077f) ||
+        (code >= 0x08a0 && code <= 0x08ff)) {
       persianAndArabic++;
-    } else if (/[\p{L}\p{N}]/u.test(character)) {
+    } else if ((code >= 48 && code <= 57) ||
+               (code >= 65 && code <= 90) ||
+               (code >= 97 && code <= 122) ||
+               code >= 0x00c0) {
       latinLettersAndDigits++;
     } else {
       punctuation++;
