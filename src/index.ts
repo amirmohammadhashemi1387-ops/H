@@ -19,6 +19,7 @@ import {
   persistChatApiPreference
 } from "./chat-api-preferences";
 import { resolveUserSetupSession } from "./session";
+import { ensureRuntimeSchema } from "./schema-compat";
 import { disableImageMode, enableImageMode, isImageModeActiveForUser, isImageModePromptText } from "./image-mode";
 import { attachmentKindForMime, decodeTextFile, evaluateAttachment, isPlainTextFile, ATTACHMENT_CPU_MAX_BYTES, TEXT_FILE_MAX_BYTES, type AttachmentKind } from "./attachments";
 import { cleanupStaleState } from "./cleanup";
@@ -3811,6 +3812,10 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // Self-heal a pre-migration database before any handler query touches
+    // new tables/columns (model buttons broke when the Worker went live
+    // ahead of its D1 migration). Cached per isolate, never throws.
+    await ensureRuntimeSchema(env.DB);
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/") {
       return new Response("API getaway is running.", { status: 200 });
@@ -3943,6 +3948,7 @@ export default {
    * duplicate deliveries a no-op.
    */
   async queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext): Promise<void> {
+    await ensureRuntimeSchema(env.DB);
     await processChatQueueBatch(batch, env, ctx, {
       handleMessage: (queuedUpdate, queuedEnv, tg, queuedCtx, origin) =>
         handleMessage(queuedUpdate, queuedEnv, tg, queuedCtx, origin),
@@ -3958,6 +3964,7 @@ export default {
    * A cron invocation has a 15-minute wall budget, enough for image probes.
    */
   async scheduled(_controller: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+    await ensureRuntimeSchema(env.DB);
     try {
       await resumeModelTestRunsFromCron(env);
     } catch (error) {
