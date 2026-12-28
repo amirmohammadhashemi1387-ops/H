@@ -183,3 +183,24 @@ export function decodeTextFile(dataBase64: string): { text: string; truncated: b
   if (decoded.length <= TEXT_FILE_MAX_CHARS) return { text: decoded, truncated: false };
   return { text: decoded.slice(0, TEXT_FILE_MAX_CHARS), truncated: true };
 }
+
+/** OpenAI Responses API content part for an attachment. */
+export function responsesAttachmentPart(attachment: AttachmentPartInput): Record<string, unknown> {
+  const dataUrl = "data:" + attachment.mimeType + ";base64," + attachment.dataBase64;
+  switch (attachment.kind) {
+    case "image":
+      return { type: "input_image", image_url: dataUrl };
+    case "file":
+      return {
+        type: "input_file",
+        filename: attachment.fileName || "file",
+        file_data: dataUrl
+      };
+    case "audio": {
+      const format = attachment.mimeType.split("/")[1]?.split(";")[0] || "mp3";
+      return { type: "input_audio", input_audio: { data: attachment.dataBase64, format } };
+    }
+    case "video":
+      return { type: "video_url", video_url: { url: dataUrl } };
+  }
+}

@@ -428,6 +428,7 @@ interface ModelSmokeTestRow {
   status: string;
   capabilities_json: string | null;
   image_verified: number;
+  chat_api: string | null;
 }
 
 interface ModelSmokeTestSummary {
@@ -462,7 +463,7 @@ async function testDiscoveredModels(
   options: { allowImageProbe: boolean }
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
-    "SELECT m.id, m.model_id, m.status, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
+    "SELECT m.id, m.model_id, m.status, m.chat_api, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
     " FROM models m " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id WHERE m.provider_key_id=?"
   ).bind(keyId).all<ModelSmokeTestRow>();
@@ -566,7 +567,16 @@ async function testDiscoveredModels(
         MODEL_TEST_CHAT_TIMEOUT_MS - 1000,
         supportsLowReasoning ? "low" : undefined,
         true,
-        capabilities.inputModalities.includes("image")
+        capabilities.inputModalities.includes("image"),
+        undefined,
+        undefined,
+        {
+          apiFormat: model.chat_api === "responses" ? "responses" : null,
+          onApiFormatDetected: async () => {
+            await env.DB.prepare("UPDATE models SET chat_api='responses' WHERE id=?")
+              .bind(model.id).run();
+          }
+        }
       );
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timeoutHandle = setTimeout(() => reject(new Error("model_test_timeout")), MODEL_TEST_CHAT_TIMEOUT_MS);
@@ -1627,7 +1637,7 @@ async function rankChatModels(
 ): Promise<RankedChatModel[]> {
   const result = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
-    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, m.litellm_model_alias, c.capabilities_json, " +
+    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, m.litellm_model_alias, m.chat_api, c.capabilities_json, " +
     "(SELECT AVG(ul.latency_ms) FROM usage_logs ul WHERE ul.provider_key_id=k.id AND ul.model_id=m.model_id " +
     "AND ul.request_status='success' AND ul.latency_ms IS NOT NULL) AS avg_latency_ms, " +
     "(SELECT AVG(CASE WHEN ul.request_status='success' THEN 1.0 ELSE 0.0 END) FROM usage_logs ul " +
@@ -1657,6 +1667,7 @@ async function rankChatModels(
     litellm_key_ciphertext: string | null;
     litellm_key_iv: string | null;
     litellm_model_alias: string | null;
+    chat_api: string | null;
     capabilities_json: string | null;
     avg_latency_ms: number | null;
     usage_reliability: number | null;
@@ -1736,7 +1747,7 @@ async function startModelChat(
   const model = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
     "k.base_url, k.status AS key_status, k.litellm_key_ciphertext, k.litellm_key_iv, " +
-    "m.litellm_model_alias, c.capabilities_json " +
+    "m.litellm_model_alias, m.chat_api, c.capabilities_json " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "WHERE m.id=? AND k.user_id=?"
@@ -1769,7 +1780,7 @@ async function startModelChat(
     return;
   }
 
-  if (model.provider_name !== "cloudflare" &&
+  if (model.provider_name !== "cloudflare" && model.chat_api !== "responses" &&
       (!model.litellm_model_alias || !model.litellm_key_ciphertext || !model.litellm_key_iv)) {
     const routing = await ensureLiteLLMModelsProvisioned(
       env, userId, model.provider_key_id, [model.model_id], 1
@@ -1876,7 +1887,7 @@ async function handleActiveChatMessage(
   const conversation = await env.DB.prepare(
     "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, c.thinking_level, k.base_url, " +
     "k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, " +
-    "m.display_name, m.litellm_model_alias, k.status AS key_status, mc.capabilities_json " +
+    "m.display_name, m.litellm_model_alias, m.chat_api, k.status AS key_status, mc.capabilities_json " +
     "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
     "LEFT JOIN models m ON m.provider_key_id=c.provider_key_id AND m.model_id=c.model_id " +
     "LEFT JOIN model_capabilities mc ON mc.model_id=m.id " +
@@ -1893,6 +1904,7 @@ async function handleActiveChatMessage(
     litellm_key_ciphertext: string | null;
     litellm_key_iv: string | null;
     litellm_model_alias: string | null;
+    chat_api: string | null;
     key_status: string;
     capabilities_json: string | null;
     thinking_level: "low" | "normal" | "high" | null;
@@ -2189,12 +2201,16 @@ async function handleActiveChatMessage(
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
-        if (!isCloudflareModel && !env.LITELLM_BASE_URL) {
+        // Models whose provider disabled /chat/completions talk Responses
+        // directly to that provider; the central LiteLLM hop would call the
+        // upstream in chat/completions format again and hit the same 400.
+        const useDirectResponses = !isCloudflareModel && conversation.chat_api === "responses";
+        if (!isCloudflareModel && !useDirectResponses && !env.LITELLM_BASE_URL) {
           throw new Error("Central LiteLLM routing is not configured.");
         }
         let requestKey: string;
         let requestModelId: string;
-        if (isCloudflareModel) {
+        if (isCloudflareModel || useDirectResponses) {
           requestKey = await decryptSecret(conversation.api_key_ciphertext, conversation.api_key_iv, env.ENCRYPTION_MASTER_KEY);
           requestModelId = conversation.model_id;
         } else {
@@ -2230,8 +2246,8 @@ async function handleActiveChatMessage(
         // back to another model. Never retry once visible text streamed.
         result = await withRateLimitRetries(
           () => generateTextReply(
-            isCloudflareModel ? "cloudflare" : "litellm",
-            isCloudflareModel ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
+            isCloudflareModel ? "cloudflare" : useDirectResponses ? conversation.provider_name : "litellm",
+            isCloudflareModel || useDirectResponses ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
             requestKey,
             requestModelId,
             requestHistory,
@@ -2247,6 +2263,14 @@ async function handleActiveChatMessage(
             {
               displayName: conversation.display_name || conversation.model_id,
               modelId: conversation.model_id
+            },
+            {
+              apiFormat: useDirectResponses ? "responses" : null,
+              onApiFormatDetected: async () => {
+                await env.DB.prepare(
+                  "UPDATE models SET chat_api='responses' WHERE provider_key_id=? AND model_id=?"
+                ).bind(conversation.provider_key_id, conversation.model_id).run();
+              }
             }
           ),
           {
@@ -2323,7 +2347,7 @@ async function handleActiveChatMessage(
         const preparedFallbacks = new Map<number, { alias: string; virtualKey: string }>();
         const missingByKey = new Map<string, string[]>();
         for (const backup of fallbackCandidates) {
-          if (backup.provider_name === "cloudflare") continue;
+          if (backup.provider_name === "cloudflare" || backup.chat_api === "responses") continue;
           if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv || !backup.litellm_model_alias) {
             const modelIds = missingByKey.get(backup.provider_key_id) ?? [];
             if (!modelIds.includes(backup.model_id)) modelIds.push(backup.model_id);
@@ -2351,16 +2375,25 @@ async function handleActiveChatMessage(
             streamEditor, language, backupAttempt, backupTimeoutMs
           );
           try {
-            if (!env.LITELLM_BASE_URL) continue;
+            const backupDirectResponses = backup.chat_api === "responses";
+            if (!backupDirectResponses && !env.LITELLM_BASE_URL) continue;
             const prepared = preparedFallbacks.get(backup.id);
-            const backupAlias = prepared?.alias ?? backup.litellm_model_alias;
+            const backupAlias = backupDirectResponses
+              ? backup.model_id
+              : prepared?.alias ?? backup.litellm_model_alias;
             if (!backupAlias) continue;
-            let backupRequestKey = prepared?.virtualKey ?? null;
+            let backupRequestKey = backupDirectResponses ? null : prepared?.virtualKey ?? null;
             if (!backupRequestKey) {
-              if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv) continue;
-              backupRequestKey = await decryptSecret(
-                backup.litellm_key_ciphertext, backup.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
-              );
+              if (backupDirectResponses) {
+                backupRequestKey = await decryptSecret(
+                  backup.api_key_ciphertext, backup.api_key_iv, env.ENCRYPTION_MASTER_KEY
+                );
+              } else {
+                if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv) continue;
+                backupRequestKey = await decryptSecret(
+                  backup.litellm_key_ciphertext, backup.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
+                );
+              }
             }
             const backupCapabilities = readCapabilities(backup.capabilities_json);
             const backupMaxOutput = resolveChatMaxOutputTokens(backupCapabilities);
@@ -2372,8 +2405,8 @@ async function handleActiveChatMessage(
             const backupHistory = backupOptimized.history;
             if (!backupHistory.length) continue;
             const backupResult = await generateTextReply(
-              "litellm",
-              env.LITELLM_BASE_URL.replace(/\/+$/, "") + "/v1",
+              backupDirectResponses ? backup.provider_name : "litellm",
+              backupDirectResponses ? backup.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
               backupRequestKey,
               backupAlias,
               backupHistory,
@@ -2389,6 +2422,14 @@ async function handleActiveChatMessage(
               {
                 displayName: backup.display_name || backup.model_id,
                 modelId: backup.model_id
+              },
+              {
+                apiFormat: backupDirectResponses ? "responses" : null,
+                onApiFormatDetected: async () => {
+                  await env.DB.prepare(
+                    "UPDATE models SET chat_api='responses' WHERE provider_key_id=? AND model_id=?"
+                  ).bind(backup.provider_key_id, backup.model_id).run();
+                }
               }
             );
             await logModelRequest(

@@ -1,6 +1,6 @@
 import { validateBaseUrl } from "./security.ts";
 import { languageName, type Language } from "./i18n.ts";
-import { anthropicAttachmentPart, openAiAttachmentPart } from "./attachments.ts";
+import { anthropicAttachmentPart, openAiAttachmentPart, responsesAttachmentPart } from "./attachments.ts";
 export interface ChatAttachment {
   kind?: "image" | "video" | "audio" | "file";
   mimeType: string;
@@ -14,10 +14,21 @@ export interface ChatTurn {
   attachments?: ChatAttachment[];
 }
 
+export type ChatApiFormat = "chat_completions" | "responses";
+
 export interface ChatCompletionResult {
   text: string;
   inputTokens?: number;
   outputTokens?: number;
+  /** Wire format that actually produced this reply. */
+  apiFormat?: ChatApiFormat;
+}
+
+export interface ChatApiOptions {
+  /** Preferred wire format for this provider/model, when already known. */
+  apiFormat?: ChatApiFormat | null;
+  /** Called when auto-detection switches this provider/model to Responses. */
+  onApiFormatDetected?: (format: ChatApiFormat) => void | Promise<void>;
 }
 
 /** The model the user selected (or the fallback that took over) for this reply. */
@@ -112,6 +123,22 @@ export function shouldTryFallback(error: unknown): boolean {
   if (/HTTP\s+(401|403)\b/i.test(message)) return false;
   return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|stream was interrupted|model returned no text|ran out of output tokens/i.test(message);
 }
+
+/**
+ * Some OpenAI-compatible gateways have disabled /chat/completions entirely
+ * and answer HTTP 400 telling the client to use /v1/responses instead
+ * (observed live, in Chinese: "本站已停用 /v1/chat/completions 接口，请改用
+ * /v1/responses"). That specific refusal is recoverable: resend the same
+ * request once in Responses format and remember the preference.
+ */
+export function isResponsesRequiredError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (!/HTTP\s+400\b/i.test(message)) return false;
+  return /\/responses\b|responses\s+api/i.test(message) &&
+    /chat\/completions|停用|disabled|not supported|unsupported|改用|use\s+(?:the\s+)?responses/i.test(message);
+}
+
+const RESPONSES_PROVIDERS = ["openai", "gemini", "deepseek", "openrouter", "groq", "custom", "litellm"];
 
 /**
  * Extra same-model attempts after a provider rate limit (HTTP 429) before
@@ -349,10 +376,48 @@ function throwReasoningOrEmpty(
   // and return empty visible content. Say that accurately instead of blaming
   // the input format; shouldTryFallback() keeps this error fallback-eligible.
   if (hasReasoning || reasoningTokens > 0 ||
-      finishReason === "length" || finishReason === "max_tokens") {
+      finishReason === "length" || finishReason === "max_tokens" ||
+      finishReason === "max_output_tokens") {
     throw new Error("The model ran out of output tokens while reasoning before writing a reply.");
   }
   throw new Error("The model returned no text. It may require a different input format.");
+}
+
+/** Visible text from a Responses API payload (output_text / output[].content[]). */
+function getResponsesText(root: Record<string, unknown>): string {
+  if (typeof root.output_text === "string" && root.output_text.trim()) {
+    return root.output_text.trim();
+  }
+  const output = Array.isArray(root.output) ? root.output : [];
+  const parts: string[] = [];
+  for (const item of output) {
+    const entry = getObject(item);
+    if (!entry || (entry.type !== undefined && entry.type !== "message")) continue;
+    const content = Array.isArray(entry.content) ? entry.content : [];
+    for (const part of content) {
+      const block = getObject(part);
+      if (block && (block.type === "output_text" || block.type === "text") &&
+          typeof block.text === "string" && block.text) {
+        parts.push(block.text);
+      }
+    }
+  }
+  return parts.join("").trim();
+}
+
+function getResponsesReasoning(root: Record<string, unknown>): string {
+  const output = Array.isArray(root.output) ? root.output : [];
+  for (const item of output) {
+    const entry = getObject(item);
+    if (!entry || entry.type !== "reasoning") continue;
+    const summary = Array.isArray(entry.summary) ? entry.summary : [];
+    const text = summary.map((part) => {
+      const block = getObject(part);
+      return block && typeof block.text === "string" ? block.text : "";
+    }).filter(Boolean).join("\n").trim();
+    if (text) return text;
+  }
+  return "";
 }
 
 function parseChatPayload(
@@ -391,6 +456,15 @@ function parseChatPayload(
         (typeof responseObj?.content === "string" ? responseObj.content : "") ||
         (typeof result?.output_text === "string" ? result.output_text : "");
     }
+  } else if (Array.isArray(root.output) || typeof root.output_text === "string") {
+    // OpenAI Responses API shape.
+    if (root.status === "failed" || root.error) {
+      throw new Error(getProviderError(payload, status >= 400 ? status : 502));
+    }
+    const incomplete = getObject(root.incomplete_details);
+    finishReason = typeof incomplete?.reason === "string" ? incomplete.reason : "";
+    reasoning = getResponsesReasoning(root);
+    text = getResponsesText(root);
   } else {
     const choices = Array.isArray(root.choices) ? root.choices : [];
     const first = getObject(choices[0]);
@@ -457,6 +531,50 @@ function applyStreamChunk(payload: unknown, state: StreamAccumulator): void {
   if (usage.outputTokens !== undefined) state.outputTokens = usage.outputTokens;
   const reasoningTokens = getReasoningTokenCount(root);
   if (reasoningTokens > 0) state.reasoningTokens = reasoningTokens;
+
+  // OpenAI Responses API streaming events.
+  if (typeof root.type === "string" && root.type.startsWith("response.")) {
+    if (root.type === "response.output_text.delta" && typeof root.delta === "string" && root.delta) {
+      state.text += root.delta;
+      invokeStreamCallback(state.onDelta, root.delta);
+      return;
+    }
+    if ((root.type === "response.reasoning_summary_text.delta" ||
+         root.type === "response.reasoning_text.delta") &&
+        typeof root.delta === "string" && root.delta) {
+      state.reasoning += root.delta;
+      invokeStreamCallback(state.onReasoning, root.delta);
+      return;
+    }
+    if (root.type === "response.failed" || root.type === "response.error") {
+      const response = getObject(root.response);
+      throw new Error(getProviderError(response ?? root, 502));
+    }
+    if (root.type === "response.completed" || root.type === "response.incomplete") {
+      const response = getObject(root.response);
+      if (response) {
+        const finalUsage = getUsage(response);
+        if (finalUsage.inputTokens !== undefined) state.inputTokens = finalUsage.inputTokens;
+        if (finalUsage.outputTokens !== undefined) state.outputTokens = finalUsage.outputTokens;
+        const finalReasoningTokens = getReasoningTokenCount(response);
+        if (finalReasoningTokens > 0) state.reasoningTokens = finalReasoningTokens;
+        const incomplete = getObject(response.incomplete_details);
+        if (typeof incomplete?.reason === "string") state.finishReason = incomplete.reason;
+        if (!state.reasoning) state.reasoning = getResponsesReasoning(response);
+        // Some gateways send no deltas, only the completed response object.
+        if (!state.text) {
+          const finalText = getResponsesText(response);
+          if (finalText) {
+            state.text = finalText;
+            invokeStreamCallback(state.onDelta, finalText);
+          }
+        }
+      }
+      return;
+    }
+    return;
+  }
+  if (root.type === "error") throw new Error(getProviderError(root, 502));
 
   const choices = Array.isArray(root.choices) ? root.choices : [];
   const first = getObject(choices[0]);
@@ -550,7 +668,7 @@ async function readSseResponse(
   }
 }
 
-export async function generateTextReply(
+async function generateTextReplyOnce(
   provider: string,
   baseUrl: string,
   apiKey: string,
@@ -573,7 +691,8 @@ export async function generateTextReply(
   // Optional SSE streaming with live delta callbacks and idle/total streaming timeouts.
   streamOptions?: ChatStreamOptions,
   // Configured model identity shown to the model in the system prompt.
-  modelIdentity?: ChatModelIdentity
+  modelIdentity?: ChatModelIdentity,
+  apiFormat: ChatApiFormat = "chat_completions"
 ): Promise<ChatCompletionResult> {
   const imageInstruction = supportsImageInput === true
     ? "Inspect attached images and answer based on their actual content. Image understanding does not imply image generation or sending capability."
@@ -659,9 +778,12 @@ export async function generateTextReply(
     if (provider !== "custom" && provider !== "litellm" && !allowedBases[provider]?.includes(normalizedBase)) {
       throw new Error("The configured provider URL does not match the supported endpoint.");
     }
-    url = provider === "deepseek"
-      ? "https://api.deepseek.com/chat/completions"
-      : normalizedBase + "/chat/completions";
+    const useResponses = apiFormat === "responses";
+    url = useResponses
+      ? normalizedBase + "/responses"
+      : provider === "deepseek"
+        ? "https://api.deepseek.com/chat/completions"
+        : normalizedBase + "/chat/completions";
     headers = {
       "content-type": "application/json",
       authorization: "Bearer " + apiKey
@@ -688,18 +810,44 @@ export async function generateTextReply(
           : turn.content
       }))
     ];
-    body = {
-      model: modelId,
-      messages,
-      ...(supportsGroqReasoning
-        ? { max_completion_tokens: Math.max(maxOutputTokens, 256) }
-        : usesNewTokenLimit
-          ? { max_completion_tokens: maxOutputTokens }
-          : { max_tokens: maxOutputTokens }),
-      ...(supportsGroqReasoning ? { reasoning_effort: reasoningEffort ?? "medium", reasoning_format: "hidden" } : {}),
-      ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
-      ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
-    };
+    if (useResponses) {
+      body = {
+        model: modelId,
+        input: [
+          { role: "system", content: [{ type: "input_text", text: systemPrompt }] },
+          ...history.map((turn) => ({
+            role: turn.role,
+            content: turn.role === "assistant"
+              ? [{ type: "output_text", text: turn.content }]
+              : [
+                  ...(turn.content ? [{ type: "input_text", text: turn.content }] : []),
+                  ...(turn.attachments ?? []).map((attachment) => responsesAttachmentPart({
+                    kind: attachment.kind ?? "image",
+                    mimeType: attachment.mimeType,
+                    dataBase64: attachment.dataBase64,
+                    fileName: attachment.fileName
+                  }))
+                ]
+          }))
+        ],
+        max_output_tokens: maxOutputTokens,
+        ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
+        ...(wantsJson ? { text: { format: { type: "json_object" } } } : {})
+      };
+    } else {
+      body = {
+        model: modelId,
+        messages,
+        ...(supportsGroqReasoning
+          ? { max_completion_tokens: Math.max(maxOutputTokens, 256) }
+          : usesNewTokenLimit
+            ? { max_completion_tokens: maxOutputTokens }
+            : { max_tokens: maxOutputTokens }),
+        ...(supportsGroqReasoning ? { reasoning_effort: reasoningEffort ?? "medium", reasoning_format: "hidden" } : {}),
+        ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        ...(supportsGroqReasoning && wantsJson ? { response_format: { type: "json_object" } } : {})
+      };
+    }
   }
 
   const wantsStream = streamOptions?.stream === true && !probe &&
@@ -707,7 +855,7 @@ export async function generateTextReply(
   if (wantsStream) {
     body.stream = true;
     // LiteLLM and OpenAI report final usage in a trailing chunk when asked.
-    if (provider === "litellm" || provider === "openai") {
+    if (apiFormat !== "responses" && (provider === "litellm" || provider === "openai")) {
       body.stream_options = { include_usage: true };
     }
   }
@@ -844,5 +992,69 @@ export async function generateTextReply(
   } finally {
     clearTimeout(totalTimer);
     if (idleTimer !== undefined) clearTimeout(idleTimer);
+  }
+}
+
+/**
+ * Chat entry point with Responses API auto-detection. Providers that work
+ * over /chat/completions are untouched; only the specific HTTP 400 that
+ * tells the client to use /responses triggers one resend in Responses
+ * format, and the caller is told so it can persist the preference for that
+ * provider/model. A retry never happens after visible text streamed.
+ */
+export async function generateTextReply(
+  provider: string,
+  baseUrl: string,
+  apiKey: string,
+  modelId: string,
+  history: ChatTurn[],
+  language: Language,
+  maxOutputTokens = 1200,
+  timeoutMs?: number,
+  reasoningEffort?: "low" | "medium" | "high",
+  probe = false,
+  supportsImageInput?: boolean,
+  streamOptions?: ChatStreamOptions,
+  modelIdentity?: ChatModelIdentity,
+  apiOptions?: ChatApiOptions
+): Promise<ChatCompletionResult> {
+  const preferred: ChatApiFormat =
+    apiOptions?.apiFormat === "responses" && RESPONSES_PROVIDERS.includes(provider)
+      ? "responses"
+      : "chat_completions";
+  let visibleStreamed = false;
+  const guardedStreamOptions: ChatStreamOptions | undefined = streamOptions
+    ? {
+        ...streamOptions,
+        onDelta: (delta: string) => {
+          if (delta) visibleStreamed = true;
+          streamOptions.onDelta?.(delta);
+        }
+      }
+    : undefined;
+  const run = (format: ChatApiFormat) => generateTextReplyOnce(
+    provider, baseUrl, apiKey, modelId, history, language, maxOutputTokens,
+    timeoutMs, reasoningEffort, probe, supportsImageInput, guardedStreamOptions,
+    modelIdentity, format
+  );
+  try {
+    const result = await run(preferred);
+    return { ...result, apiFormat: preferred };
+  } catch (error) {
+    if (preferred === "responses" || visibleStreamed ||
+        !RESPONSES_PROVIDERS.includes(provider) ||
+        !isResponsesRequiredError(error)) {
+      throw error;
+    }
+    const result = await run("responses");
+    try {
+      await apiOptions?.onApiFormatDetected?.("responses");
+    } catch (persistError) {
+      // Remembering the preference is an optimisation; the reply already
+      // succeeded and must not be lost because persistence failed.
+      console.warn("Could not persist Responses API preference:",
+        persistError instanceof Error ? persistError.message : "unknown error");
+    }
+    return { ...result, apiFormat: "responses" };
   }
 }

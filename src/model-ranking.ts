@@ -10,6 +10,7 @@ export interface ChatModelRecord {
   key_status: string;
   capabilities_json: string | null;
   litellm_model_alias?: string | null;
+  chat_api?: string | null;
   litellm_key_ciphertext?: string | null;
   litellm_key_iv?: string | null;
 }
