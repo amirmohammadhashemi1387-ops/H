@@ -173,38 +173,12 @@ export async function generateImage(request: ImageGenerationRequest): Promise<Ge
       const body: Record<string, unknown> = { model: bareModel, prompt, n: 1 };
       // dall-e models default to URL output; gpt-image rejects response_format.
       if (/dall-e/i.test(bareModel)) body.response_format = "b64_json";
-      try {
-        const payload = await postJson(base + "/images/generations", headers, body);
-        const parsed = parseOpenAiImageResponse(payload);
-        if (parsed) return "url" in parsed ? fetchImageUrl(parsed.url) : parsed;
-        throw new ImageGenerationError("provider", "The provider returned no image data.");
-      } catch (firstError) {
-        // Aggregators often expose image models only through chat/completions
-        // with an image modality (OpenRouter-style). Billing/auth failures
-        // would fail there too, so surface those directly.
-        if (firstError instanceof ImageGenerationError && firstError.code === "billing") {
-          throw firstError;
-        }
-        console.error("Image generation fallback to chat/completions:", {
-          model: bareModel,
-          error: firstError instanceof Error ? firstError.message.slice(0, 300) : "unknown error"
-        });
-        try {
-          const payload = await postJson(base + "/chat/completions", headers, {
-            model: bareModel,
-            messages: [{ role: "user", content: prompt }],
-            modalities: ["image", "text"]
-          });
-          const image = parseOpenRouterImageResponse(payload);
-          if (!image) throw new ImageGenerationError("provider", "The provider returned no image data.");
-          return "url" in image ? fetchImageUrl(image.url) : image;
-        } catch (fallbackError) {
-          if (fallbackError instanceof ImageGenerationError && fallbackError.code === "billing") {
-            throw fallbackError;
-          }
-          throw firstError;
-        }
-      }
+      // No fallback endpoint: one image request makes exactly one provider
+      // call on the selected route. Errors surface directly to the user.
+      const payload = await postJson(base + "/images/generations", headers, body);
+      const parsed = parseOpenAiImageResponse(payload);
+      if (parsed) return "url" in parsed ? fetchImageUrl(parsed.url) : parsed;
+      throw new ImageGenerationError("provider", "The provider returned no image data.");
     }
 
     default:

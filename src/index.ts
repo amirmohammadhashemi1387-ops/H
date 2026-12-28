@@ -2653,7 +2653,11 @@ async function handleImageGenerationCommand(
         ? (fa
           ? "برای این ارائه‌دهنده/مدل مسیر ساخت تصویر پشتیبانی نمی‌شود. یک مدل تصویرساز از Cloudflare، Gemini/Imagen، OpenAI، OpenRouter یا ارائه‌دهنده سازگار با OpenAI انتخاب کن."
           : "No supported image route for this provider/model. Choose an image model from Cloudflare, Gemini/Imagen, OpenAI, OpenRouter, or an OpenAI-compatible provider.")
-        : error instanceof Error ? error.message.slice(0, 300) : "Unknown image generation error.";
+        : error instanceof Error
+          ? (fa
+            ? "مدل اصلی تصویر پاسخ نداد و مسیر جایگزینی استفاده نشد؛ لطفاً کمی بعد دوباره تلاش کن. جزئیات: " + error.message.slice(0, 300)
+            : "The selected image model did not respond and no fallback route was used; please try again later. Detail: " + error.message.slice(0, 300))
+          : "Unknown image generation error.";
     if (updateId !== undefined) {
       await markChatReplyStage(env.DB, updateId, "sending").catch(() => undefined);
     }

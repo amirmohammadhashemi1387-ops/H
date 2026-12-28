@@ -98,30 +98,26 @@ test("parses OpenRouter data-URI images", () => {
   assert.equal(image.bytes[0], 0x89);
 });
 
-test("generic provider falls back to chat-completions image modality", async () => {
+test("generic provider image error makes exactly one call, no fallback endpoint", async () => {
   const calls = [];
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     calls.push(String(url));
-    if (String(url).endsWith("/images/generations")) {
-      return new Response(JSON.stringify({ error: { message: "route not found" } }), { status: 404 });
-    }
-    return new Response(JSON.stringify({
-      choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${PNG_B64}` } }] } }]
-    }), { status: 200 });
+    return new Response(JSON.stringify({ error: { message: "route not found" } }), { status: 404 });
   };
   try {
-    const image = await generateImage({
-      provider: "custom",
-      baseUrl: "https://api.aggregator.dev/v1",
-      apiKey: "test-key",
-      modelId: "nano-banana-3",
-      prompt: "snow"
-    });
-    assert.equal(image.bytes[0], 0x89);
+    await assert.rejects(
+      generateImage({
+        provider: "custom",
+        baseUrl: "https://api.aggregator.dev/v1",
+        apiKey: "test-key",
+        modelId: "nano-banana-3",
+        prompt: "snow"
+      }),
+      (error) => error.code === "provider" && /route not found/.test(error.message)
+    );
     assert.deepEqual(calls, [
-      "https://api.aggregator.dev/v1/images/generations",
-      "https://api.aggregator.dev/v1/chat/completions"
+      "https://api.aggregator.dev/v1/images/generations"
     ]);
   } finally {
     globalThis.fetch = originalFetch;
