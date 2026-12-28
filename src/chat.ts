@@ -110,6 +110,102 @@ export function shouldTryFallback(error: unknown): boolean {
   return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|stream was interrupted|model returned no text|ran out of output tokens/i.test(message);
 }
 
+/**
+ * Extra same-model attempts after a provider rate limit (HTTP 429) before
+ * giving up to a fallback model. A provider's free queue often drains within
+ * seconds, so retrying the selected model is better than silently switching
+ * models on the first 429. Two extra attempts cost at most two subrequests.
+ */
+export const RATE_LIMIT_RETRY_DELAYS_MS = [5_000, 15_000];
+/** Cap for a provider-supplied Retry-After so one reply cannot stall for minutes. */
+export const RATE_LIMIT_RETRY_AFTER_CAP_MS = 30_000;
+
+/**
+ * Whether this failure is a transient provider rate limit worth retrying on
+ * the same model. A daily-quota exhaustion (e.g. Cloudflare Workers AI free
+ * allocation) is excluded: waiting seconds cannot refill it.
+ */
+export function isRateLimitError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  if (/daily free allocation|daily.*quota|quota.*exhausted/i.test(message)) return false;
+  return /HTTP\s+429\b|RateLimitError|rate.?limit|free queue full|too many requests/i.test(message);
+}
+
+/** Delay before retry number `retryIndex` (0-based), honouring Retry-After. */
+export function rateLimitRetryDelayMs(error: unknown, retryIndex: number): number {
+  const scheduled = RATE_LIMIT_RETRY_DELAYS_MS[
+    Math.min(retryIndex, RATE_LIMIT_RETRY_DELAYS_MS.length - 1)
+  ] ?? 5_000;
+  const retryAfterMs = (error as { retryAfterMs?: unknown } | null)?.retryAfterMs;
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.min(Math.max(retryAfterMs, scheduled), RATE_LIMIT_RETRY_AFTER_CAP_MS);
+  }
+  return scheduled;
+}
+
+export interface RateLimitRetryInfo {
+  /** 1-based number of the retry about to run. */
+  retry: number;
+  delayMs: number;
+  error: unknown;
+}
+
+/**
+ * Run `attempt`, retrying the same call after a rate-limit failure with
+ * backoff (RATE_LIMIT_RETRY_DELAYS_MS) before rethrowing. Non-429 errors and
+ * errors after visible output already reached the user (`canRetry` false)
+ * are never retried, so a partial streamed answer is never duplicated.
+ */
+export async function withRateLimitRetries<T>(
+  attempt: (attemptIndex: number) => Promise<T>,
+  options: {
+    canRetry?: () => boolean;
+    sleep?: (ms: number) => Promise<void>;
+    onRetry?: (info: RateLimitRetryInfo) => void;
+  } = {}
+): Promise<T> {
+  const sleep = options.sleep ??
+    ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  for (let attemptIndex = 0; ; attemptIndex++) {
+    try {
+      return await attempt(attemptIndex);
+    } catch (error) {
+      const retryIndex = attemptIndex;
+      if (retryIndex >= RATE_LIMIT_RETRY_DELAYS_MS.length ||
+          !isRateLimitError(error) ||
+          (options.canRetry && !options.canRetry())) {
+        throw error;
+      }
+      const delayMs = rateLimitRetryDelayMs(error, retryIndex);
+      options.onRetry?.({ retry: retryIndex + 1, delayMs, error });
+      await sleep(delayMs);
+    }
+  }
+}
+
+/** Parse a Retry-After header (delta-seconds or HTTP date) into milliseconds. */
+function retryAfterMsFromHeaders(headers: Headers): number | undefined {
+  const raw = headers.get("retry-after")?.trim();
+  if (!raw) return undefined;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds > 0) return seconds * 1000;
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return delta;
+  }
+  return undefined;
+}
+
+/** Attach the provider's Retry-After (when present) to a thrown HTTP error. */
+function withRetryAfter(error: Error, headers: Headers): Error {
+  const retryAfterMs = retryAfterMsFromHeaders(headers);
+  if (retryAfterMs !== undefined) {
+    (error as Error & { retryAfterMs?: number }).retryAfterMs = retryAfterMs;
+  }
+  return error;
+}
+
 /** In-chat thinking-level choices stored on a conversation. */
 export type ThinkingLevel = "low" | "normal" | "high";
 
@@ -635,7 +731,11 @@ export async function generateTextReply(
     } catch {
       throw new Error("The provider returned an unreadable response.");
     }
-    return parseChatPayload(provider, payload, response.ok, response.status);
+    try {
+      return parseChatPayload(provider, payload, response.ok, response.status);
+    } catch (error) {
+      throw error instanceof Error ? withRetryAfter(error, response.headers) : error;
+    }
   }
 
   const idleTimeoutMs = streamOptions?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
@@ -694,8 +794,12 @@ export async function generateTextReply(
       } catch {
         payload = undefined;
       }
-      if (payload !== undefined) throw new Error(getProviderError(payload, response.status));
-      throw new Error("Provider returned HTTP " + response.status + ".");
+      if (payload !== undefined) {
+        throw withRetryAfter(new Error(getProviderError(payload, response.status)), response.headers);
+      }
+      throw withRetryAfter(
+        new Error("Provider returned HTTP " + response.status + "."), response.headers
+      );
     }
 
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();

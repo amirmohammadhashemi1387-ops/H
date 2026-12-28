@@ -8,7 +8,7 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, STREAM_IDLE_TIMEOUT_MS, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
+import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, STREAM_IDLE_TIMEOUT_MS, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, withRateLimitRetries, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
 import {
   processChatQueueBatch, routeIncomingMessage, INTERNAL_QUEUE_ORIGIN,
   claimWebhookUpdate, markChatUpdateStatus,
@@ -2103,9 +2103,6 @@ async function handleActiveChatMessage(
       // visible text was shown, a fallback model must never overwrite it.
       let partialVisibleText = "";
       const primaryAttempt = { visibleText: "" };
-      const primaryStreamOptions = createChatStreamOptions(
-        streamEditor, language, primaryAttempt, remainingAttemptTimeoutMs()
-      );
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
@@ -2145,22 +2142,46 @@ async function handleActiveChatMessage(
           requestKey = virtualKey;
           requestModelId = modelAlias;
         }
-        result = await generateTextReply(
-          isCloudflareModel ? "cloudflare" : "litellm",
-          isCloudflareModel ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
-          requestKey,
-          requestModelId,
-          requestHistory,
-          language,
-          maxOutputTokens,
-          remainingAttemptTimeoutMs(),
-          resolveReasoningEffort(conversation.thinking_level),
-          false,
-          capabilities.inputModalities.includes("image"),
-          primaryStreamOptions,
+        // A provider 429 (e.g. a full free queue) usually clears within
+        // seconds: retry the selected model with backoff before falling
+        // back to another model. Never retry once visible text streamed.
+        result = await withRateLimitRetries(
+          () => generateTextReply(
+            isCloudflareModel ? "cloudflare" : "litellm",
+            isCloudflareModel ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
+            requestKey,
+            requestModelId,
+            requestHistory,
+            language,
+            maxOutputTokens,
+            remainingAttemptTimeoutMs(),
+            resolveReasoningEffort(conversation.thinking_level),
+            false,
+            capabilities.inputModalities.includes("image"),
+            createChatStreamOptions(
+              streamEditor, language, primaryAttempt, remainingAttemptTimeoutMs()
+            ),
+            {
+              displayName: conversation.display_name || conversation.model_id,
+              modelId: conversation.model_id
+            }
+          ),
           {
-            displayName: conversation.display_name || conversation.model_id,
-            modelId: conversation.model_id
+            canRetry: () => canFallbackAfterStreaming(primaryAttempt.visibleText),
+            onRetry: ({ retry, delayMs, error }) => {
+              console.error("Chat rate-limit retry:", {
+                provider: conversation.provider_name,
+                model: conversation.model_id,
+                retry,
+                delayMs,
+                error: error instanceof Error
+                  ? error.message.slice(0, 500)
+                  : String(error).slice(0, 500)
+              });
+              streamEditor.update(escapeTelegramHtml(language === "fa"
+                ? "⏳ مدل شلوغه (محدودیت نرخ)؛ چند ثانیه دیگه دوباره روی همون مدل تلاش می‌کنم..."
+                : "⏳ The model is rate-limited; retrying the same model in a few seconds..."));
+            }
           }
         );
         await logModelRequest(
