@@ -624,6 +624,9 @@ async function testDiscoveredModels(
         : /timed out|timeout|could not be reached/i.test(message) ? "timeout_or_network"
         : /no text|empty_response/i.test(message) ? "empty_response"
         : "request_failed";
+      console.error("Model test failed:", {
+        provider, model: model.model_id, kind: "chat", errorCode, errorDetail
+      });
     }
     completed++;
     batchCompleted++;
@@ -684,6 +687,12 @@ async function testDiscoveredModels(
       return;
     }
     if (probe.status === "passed") imageVerified++;
+    else {
+      console.error("Model test failed:", {
+        provider, model: model.model_id, kind: "image",
+        errorCode: probe.errorCode, errorDetail: probe.errorDetail
+      });
+    }
     batchCompleted++;
     try {
       const statements = [
@@ -908,8 +917,8 @@ async function finalizeModelCatalog(
 ): Promise<void> {
   const fa = language === "fa";
   const modelRows = await env.DB.prepare(
-    "SELECT m.id, m.model_id, m.display_name, m.status, k.status AS key_status, " +
-    "c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + " FROM models m " +
+    "SELECT m.id, k.provider_name, m.model_id, m.display_name, m.status, k.status AS key_status, " +
+    "c.capabilities_json, c.confidence, " + IMAGE_VERIFIED_SQL + ", " + LAST_ERROR_SQL + " FROM models m " +
     "INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "WHERE m.provider_key_id=? " +

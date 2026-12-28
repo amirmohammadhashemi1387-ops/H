@@ -47,10 +47,24 @@ export interface ImageProbeResult {
   latencyMs: number;
 }
 
-/** Truncates a provider error to a report-safe one-liner. */
+/**
+ * Truncates a provider error to a report-safe one-liner: internal probe
+ * codes become readable reasons and anything key-like is redacted, so the
+ * detail can be shown to the user and written to the Worker log.
+ */
 export function sanitizeErrorDetail(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error ?? "");
-  return message.replace(/\s+/g, " ").trim().slice(0, 220) || "unknown_error";
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const message = raw.replace(/\s+/g, " ").trim();
+  if (message === "model_test_timeout" || message === "image_probe_timeout") {
+    return "Timeout: the model did not reply in time";
+  }
+  if (message === "empty_response") return "Empty response from provider";
+  const redacted = message
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\b(api[_-]?key|access[_-]?token|authorization)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .replace(/\b[A-Za-z0-9+/=_-]{40,}\b/g, "[redacted]");
+  return redacted.slice(0, 220) || "unknown_error";
 }
 
 export function classifyImageProbeError(error: unknown): ImageProbeErrorCode {
