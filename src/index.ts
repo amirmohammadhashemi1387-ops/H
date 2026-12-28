@@ -15,6 +15,7 @@ import {
   CHAT_UPDATE_STATUS_DONE, CHAT_UPDATE_STATUS_FAILED
 } from "./chat-queue";
 import { resolveUserSetupSession } from "./session";
+import { disableImageMode, enableImageMode, isImageModeActiveForUser, isImageModePromptText } from "./image-mode";
 import { cleanupStaleState } from "./cleanup";
 import { ThrottledMessageEditor, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
 import {
@@ -2485,8 +2486,8 @@ async function sendImageModelCatalog(
       }]);
     }
     blocks.push({ type: "paragraph", text: fa
-      ? "پس از انتخاب مدل، دستور را به این شکل بفرست: /image یک منظره زیبا"
-      : "After selecting a model, send: /image a beautiful landscape" });
+      ? "روی مدل بزن تا حالت تصویر فعال شود؛ بعدش متن ساده‌ات عکس می‌شود، بدون نیاز به /image. برای برگشت به چت، «مدل‌های چت» یا «منوی اصلی» را بزن."
+      : "Tap a model to turn image mode on; after that your plain text becomes an image, no /image needed. Tap Chat models or Main menu to go back to chat." });
   } else {
     blocks.push({ type: "paragraph", text: fa
       ? "مدل تصویرساز تأییدشده‌ای نداری. مدل‌های تصویرساز فقط وقتی نمایش داده می‌شوند که تست ساخت تصویرشان با API تو موفق باشد؛ مثلاً مدل‌های Nano Banana با کلید رایگان Gemini کار نمی‌کنند. یک API مناسب وصل کن و از بخش «APIهای من» دوباره آزمایشش کن."
@@ -3102,6 +3103,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
   const fa = lang === "fa";
 
   if (data === "home") {
+    if (user) await disableImageMode(env.DB, user.id);
     await env.DB.prepare("DELETE FROM user_sessions WHERE telegram_id=?").bind(String(callback.from.id)).run();
     await replyHome(tg, env, chatId, callback.from.id, messageId);
   } else if (data === "provider:add") {
@@ -3293,17 +3295,22 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
       await tg.sendMessage(chatId, fa ? "این مدل قابلیت تولید تصویر ندارد." : "This model does not support image generation.");
       return;
     }
-    await env.DB.prepare(
-      "INSERT INTO user_image_model_preferences (user_id, model_id, updated_at) VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) " +
-      "ON CONFLICT(user_id) DO UPDATE SET model_id=excluded.model_id, updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-    ).bind(user.id, modelRowId).run();
+    await enableImageMode(env.DB, user.id, modelRowId);
     await sendImageModelCatalog(env, tg, chatId, messageId, user.id, lang);
+    await tg.sendMessage(chatId, fa
+      ? "🎨 حالت تصویر فعال شد. حالا متن ساده بفرست تا عکس شود، بدون نیاز به /image.\nحالت تصویر تا وقتی به چت برنگردی فعال می‌ماند؛ برای برگشت «مدل‌های چت» یا «منوی اصلی» را بزن."
+      : "🎨 Image mode is on. Send plain text and it becomes an image, no /image needed.\nImage mode stays on until you go back to chat; tap Chat models or Main menu to return.",
+      { inline_keyboard: [[
+        { text: fa ? "💬 مدل‌های چت" : "💬 Chat models", callback_data: "models:list" },
+        { text: fa ? "↩️ منوی اصلی" : "↩️ Main menu", callback_data: "home" }
+      ]] });
   } else if (data.startsWith("model:chat:") && user) {
     const modelRowId = Number(data.slice("model:chat:".length));
     if (!Number.isSafeInteger(modelRowId) || modelRowId <= 0) {
       await tg.sendMessage(chatId, fa ? "شناسه مدل معتبر نیست." : "Invalid model identifier.");
       return;
     }
+    await disableImageMode(env.DB, user.id);
     await startModelChat(env, tg, chatId, user.id, modelRowId, lang);
   } else if (data.startsWith("chat:thinking:") && user) {
     const level = data.slice("chat:thinking:".length);
@@ -3325,12 +3332,14 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
       ? "سطح تفکر مدل روی «" + labels[level]![0] + "» تنظیم شد."
       : "Model thinking level set to " + labels[level]![1] + ".");
   } else if (data === "chat:stop" && user) {
+    await disableImageMode(env.DB, user.id);
     await env.DB.prepare(
       "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
       "WHERE user_id=? AND status='active'"
     ).bind(user.id).run();
     await tg.sendMessage(chatId, fa ? "گفتگو پایان یافت." : "Chat ended.");
   } else if ((data === "models:list" || data === "chat:start") && user) {
+    await disableImageMode(env.DB, user.id);
     const result = await env.DB.prepare(
       "SELECT COUNT(*) AS count FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id WHERE k.user_id=?"
     ).bind(user.id).first<{ count: number }>();
@@ -3404,6 +3413,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
   const sessionKey = String(message.from.id);
 
   if (messageText === "/start") {
+    if (user) await disableImageMode(env.DB, user.id);
     await tg.sendMessage(message.chat.id,
       tr(lang, "welcome") + " " + tr(lang, "choose"),
       mainKeyboard(lang, user?.role === "admin"));
@@ -3417,6 +3427,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
   }
 
   if (["/exit", "/stop", "/end"].includes(messageText.trim().toLowerCase())) {
+    if (user) await disableImageMode(env.DB, user.id);
     const stopped = await env.DB.prepare(
       "UPDATE conversations SET status='archived', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') " +
       "WHERE user_id=? AND status='active'"
@@ -3516,6 +3527,13 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
   if (messageText.trim().toLowerCase().startsWith("/image")) {
     const prompt = messageText.trim().replace(/^\/image(?:@\w+)?\s*/i, "");
     await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, prompt);
+    return;
+  }
+
+  if (message.text && !message.photo?.length && !message.document &&
+      isImageModePromptText(messageText) &&
+      await isImageModeActiveForUser(env.DB, user!.id)) {
+    await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, messageText.trim());
     return;
   }
 

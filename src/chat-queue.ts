@@ -7,6 +7,7 @@ import {
   type ChatRateLimitDecision,
   type RateLimitKind
 } from "./rate-limit.ts";
+import { isImageModeActiveForTelegramId, isImageModePromptText } from "./image-mode.ts";
 
 /** Cloudflare Queue used for heavy AI chat replies (see wrangler.toml). */
 export const CHAT_QUEUE_NAME = "api-getaway-chat-queue";
@@ -73,6 +74,9 @@ export async function shouldEnqueueChatMessage(
 
   const telegramId = String(message.from.id);
   if (await isInSetupFlow(env, telegramId)) return false;
+  if (message.text && !message.photo?.length && !message.document &&
+      isImageModePromptText(textValue) &&
+      await isImageModeActiveForTelegramId(env.DB, telegramId)) return false;
 
   const active = await env.DB.prepare(
     "SELECT 1 AS active FROM conversations c " +
@@ -110,11 +114,17 @@ export async function shouldEnqueueImageMessage(
   if (!message.from || !Number.isSafeInteger(message.from.id)) return false;
   if (message.chat?.type !== "private" || !Number.isSafeInteger(message.chat?.id)) return false;
   const textValue = message.text ?? message.caption ?? "";
-  if (!isImageCommandText(textValue)) return false;
-  const prompt = imagePromptFromText(textValue).trim();
-  if (!prompt || prompt.length > IMAGE_PROMPT_MAX_LENGTH) return false;
   if (await isInSetupFlow(env, String(message.from.id))) return false;
-  return true;
+  if (isImageCommandText(textValue)) {
+    const prompt = imagePromptFromText(textValue).trim();
+    return !!prompt && prompt.length <= IMAGE_PROMPT_MAX_LENGTH;
+  }
+  // Image mode (image model button tapped): a plain text message is an
+  // image prompt and takes the same queue + image rate limit as /image.
+  // Commands and setup-flow text (keys / base URLs) never reach here.
+  if (!message.text || message.photo?.length || message.document) return false;
+  if (!isImageModePromptText(textValue)) return false;
+  return isImageModeActiveForTelegramId(env.DB, String(message.from.id));
 }
 
 function sanitizeSender(from: TelegramUser): TelegramUser | null {

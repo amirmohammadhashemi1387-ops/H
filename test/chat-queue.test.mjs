@@ -20,16 +20,20 @@ import { ThrottledMessageEditor } from "../src/streaming.ts";
 const realFetch = globalThis.fetch;
 test.afterEach(() => { globalThis.fetch = realFetch; });
 
-function createFakeDb({ sessions = {}, activeUsers = [], language = "fa" } = {}) {
+function createFakeDb({ sessions = {}, activeUsers = [], language = "fa", imageModeUsers = [] } = {}) {
   const processed = new Map();
   const sessionMap = new Map(Object.entries(sessions));
   const active = new Set(activeUsers.map(String));
   const rateLimits = new Map();
+  const imageMode = new Set(imageModeUsers.map(String));
 
   function execute(sql, args) {
     if (sql.includes("SELECT step FROM user_sessions")) {
       const step = sessionMap.get(String(args[0]));
       return { first: step ? { step } : null };
+    }
+    if (sql.includes("pref.image_mode")) {
+      return { first: imageMode.has(String(args[0])) ? { image_mode: 1 } : null };
     }
     if (sql.includes("SELECT COALESCE(p.language")) {
       return { first: { language } };
@@ -102,6 +106,7 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa" } = {})
     active,
     sessionMap,
     rateLimits,
+    imageMode,
     prepare(sql) {
       return {
         bind(...args) {
@@ -716,4 +721,80 @@ test("empty /image and setup-flow /image stay synchronous and consume no image q
   assert.equal(sent.length, 0);
   assert.equal(syncCalls.length, 2);
   assert.equal(db.rateLimits.size, 0, "synchronous /image replies must not consume image quota");
+});
+
+test("image mode: plain text is queued as an image request, not chat", async () => {
+  const db = createFakeDb({ activeUsers: ["777"], imageModeUsers: ["777"] });
+  const sent = [];
+  const notices = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const options = { now: () => 1_800_000_000_000, notify: async (chatId, text) => { notices.push({ chatId, text }); } };
+  const route = await routeIncomingMessage(
+    env,
+    updateWithId(9501, { text: "یک عکس از یک موز روی آب یخی بساز" }),
+    () => { assert.fail("image-mode text must not run synchronously"); },
+    options
+  );
+  assert.equal(route, "enqueued");
+  assert.equal(sent.length, 1);
+  assert.ok(notices.some((n) => /صف/.test(n.text)), "queued-image notice expected");
+  assert.ok([...db.rateLimits.values()].some((r) => r.kind === "image"), "image rate-limit bucket expected");
+  assert.ok(![...db.rateLimits.values()].some((r) => r.kind === "chat"), "chat bucket must stay untouched");
+});
+
+test("image mode off: plain text goes back to chat queue", async () => {
+  const db = createFakeDb({ activeUsers: ["777"] });
+  const sent = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const route = await routeIncomingMessage(
+    env,
+    updateWithId(9502, { text: "سلام، خوبی؟" }),
+    () => { assert.fail("active chat must be queued"); },
+    { now: () => 1_800_000_000_000, notify: async () => {} }
+  );
+  assert.equal(route, "enqueued");
+  assert.ok([...db.rateLimits.values()].some((r) => r.kind === "chat"));
+  assert.ok(![...db.rateLimits.values()].some((r) => r.kind === "image"));
+});
+
+test("image mode: commands and setup-flow text are never image prompts", async () => {
+  const db = createFakeDb({
+    activeUsers: ["777", "778"],
+    imageModeUsers: ["777", "778"],
+    sessions: { 778: "awaiting_key" }
+  });
+  const sent = [];
+  const syncCalls = [];
+  const env = {
+    DB: db,
+    TELEGRAM_BOT_TOKEN: "token",
+    CHAT_QUEUE: { send: async (body) => { sent.push(body); } }
+  };
+  const options = { now: () => 1_800_000_000_000, notify: async () => {} };
+  for (const [id, text] of [[9511, "/start"], [9512, "/exit"]]) {
+    const route = await routeIncomingMessage(env, updateWithId(id, { text }), (u) => { syncCalls.push(u); }, options);
+    assert.equal(route, "synchronous", text + " must stay synchronous in image mode");
+  }
+  const keyRoute = await routeIncomingMessage(
+    env,
+    updateWithId(9514, { from: { id: 778 }, chat: { id: 778, type: "private" }, text: "sk-some-key-value" }),
+    (u) => { syncCalls.push(u); },
+    options
+  );
+  assert.equal(keyRoute, "synchronous", "setup-flow key entry must stay synchronous");
+  // An unknown slash command may still reach the chat model, but it must
+  // never consume image quota or be treated as an image prompt.
+  const helpRoute = await routeIncomingMessage(
+    env, updateWithId(9515, { text: "/help" }), (u) => { syncCalls.push(u); }, options
+  );
+  assert.ok(["enqueued", "synchronous"].includes(helpRoute));
+  assert.ok(![...db.rateLimits.values()].some((r) => r.kind === "image"), "no image quota may be consumed");
 });
