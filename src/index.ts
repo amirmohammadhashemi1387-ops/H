@@ -8,7 +8,7 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, MIN_CHAT_ATTEMPT_MS, STREAM_IDLE_TIMEOUT_MS, remainingAttemptTimeoutMs, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, withRateLimitRetries, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
+import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, MIN_CHAT_ATTEMPT_MS, STREAM_IDLE_TIMEOUT_MS, remainingAttemptTimeoutMs, resolveChatMaxOutputTokens, resolveReasoningEffort, withRateLimitRetries, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
 import {
   processChatQueueBatch, routeIncomingMessage, INTERNAL_QUEUE_ORIGIN,
   claimWebhookUpdate, markChatReplyStage, markChatUpdateStatus,
@@ -37,7 +37,7 @@ import {
 } from "./model-labels";
 import {
   scoreChatModel, estimateModelCost, modelSupportsRequiredAttachments,
-  orderReadyFallbacks, type ChatModelRecord, type RankedChatModel,
+  type ChatModelRecord, type RankedChatModel,
   type RequiredAttachment
 } from "./model-ranking";
 import { safeEqual } from "./text-utils";
@@ -1720,7 +1720,6 @@ async function logModelRequest(
   latencyMs: number,
   inputTokens?: number,
   outputTokens?: number,
-  usedFallback = false,
   errorMessage?: string
 ): Promise<void> {
   const cost = status === "success"
@@ -1741,7 +1740,7 @@ async function logModelRequest(
       Math.max(0, Math.floor(latencyMs)),
       status,
       cost?.source ?? null,
-      usedFallback ? 1 : 0,
+      0, // used_fallback: historical column, fallback models are never used
       errorMessage ? errorMessage.slice(0, 500) : null
     ).run();
   } catch (error) {
@@ -2195,7 +2194,7 @@ async function handleActiveChatMessage(
     })
   );
 
-  // Absolute reply deadline (primary + one short 429 retry + fallbacks).
+  // Absolute reply deadline (primary attempt + one short same-model retry).
   // After it passes, no attempt gets extra time and no new attempt starts.
   const replyDeadline = Date.now() + CHAT_REPLY_BUDGET_MS;
   const attemptTimeoutMs = () => remainingAttemptTimeoutMs(replyDeadline);
@@ -2250,7 +2249,6 @@ async function handleActiveChatMessage(
     let usedProviderName = conversation.provider_name;
     let usedModelId = conversation.model_id;
     let usedProviderKeyId = conversation.provider_key_id;
-    let usedFallback = false;
 
     if (cached) {
       responseText = cached.response_text;
@@ -2261,8 +2259,8 @@ async function handleActiveChatMessage(
     } else {
       let result: Awaited<ReturnType<typeof generateTextReply>> | null = null;
       let lastError: unknown;
-      // Visible text already streamed to the user by a failed attempt. Once any
-      // visible text was shown, a fallback model must never overwrite it.
+      // Visible text already streamed to the user by a failed attempt. Once
+      // any visible text was shown, a retry must never overwrite it.
       let partialVisibleText = "";
       const primaryAttempt = { visibleText: "" };
       const primaryStartedAt = Date.now();
@@ -2310,9 +2308,10 @@ async function handleActiveChatMessage(
           requestKey = virtualKey;
           requestModelId = modelAlias;
         }
-        // A provider 429 (e.g. a full free queue) usually clears within
-        // seconds: retry the selected model with backoff before falling
-        // back to another model. Never retry once visible text streamed.
+        // A transient provider failure (e.g. a full free queue) often
+        // clears within seconds: retry the selected model once with
+        // backoff. There is no fallback model; never retry once visible
+        // text streamed.
         result = await withRateLimitRetries(
           () => {
             if (!hasAttemptTime()) {
@@ -2356,7 +2355,7 @@ async function handleActiveChatMessage(
             deadlineMs: replyDeadline,
             canRetry: () => canFallbackAfterStreaming(primaryAttempt.visibleText),
             onRetry: ({ retry, delayMs, error }) => {
-              console.error("Chat rate-limit retry:", {
+              console.error("Chat same-model retry:", {
                 provider: conversation.provider_name,
                 model: conversation.model_id,
                 retry,
@@ -2366,8 +2365,8 @@ async function handleActiveChatMessage(
                   : String(error).slice(0, 500)
               });
               streamEditor.update(escapeTelegramHtml(language === "fa"
-                ? "⏳ مدل شلوغه (محدودیت نرخ)؛ چند ثانیه دیگه دوباره روی همون مدل تلاش می‌کنم..."
-                : "⏳ The model is rate-limited; retrying the same model in a few seconds..."));
+                ? "⏳ مدل اصلی پاسخ نداد؛ چند ثانیه دیگه دوباره روی همون مدل تلاش می‌کنم..."
+                : "⏳ The selected model did not respond; retrying the same model in a few seconds..."));
             }
           }
         );
@@ -2399,173 +2398,8 @@ async function handleActiveChatMessage(
           Date.now() - primaryStartedAt,
           undefined,
           undefined,
-          false,
           error instanceof Error ? error.message : String(error)
         );
-      }
-
-      if (!result && canFallbackAfterStreaming(partialVisibleText) && shouldTryFallback(lastError)) {
-        console.error("Chat fallback triggered:", {
-          provider: conversation.provider_name,
-          model: conversation.model_id,
-          error: lastError instanceof Error ? lastError.message.slice(0, 500) : String(lastError).slice(0, 500)
-        });
-        streamEditor.update(escapeTelegramHtml(language === "fa"
-          ? "⚠️ مدل فعلی پاسخ نداد؛ در حال امتحان مدل‌های جایگزین متصل به حساب تو..."
-          : "⚠️ The selected model failed. Trying your other verified chat models..."));
-        const requiredAttachments: RequiredAttachment[] = requestHistory.flatMap(
-          (turn) => (turn.attachments ?? []).map((attachment) => ({
-            kind: attachment.kind ?? "image",
-            mimeType: attachment.mimeType
-          }))
-        );
-        const backups = await rankChatModels(
-          env,
-          userId,
-          conversation.provider_key_id,
-          conversation.model_id,
-          requiredAttachments
-        );
-        const isReadyFallback = (backup: RankedChatModel) =>
-          backup.provider_name === "cloudflare" ||
-          backup.chat_api_direct === 1 ||
-          !!(backup.litellm_model_alias && backup.litellm_key_ciphertext && backup.litellm_key_iv);
-        // Ready fallbacks are attempted before any provisioning work, even
-        // when an unready model ranked slightly higher.
-        const fallbackCandidates = orderReadyFallbacks(backups, isReadyFallback).slice(0, 3);
-        const preparedFallbacks = new Map<number, { alias: string; virtualKey: string }>();
-        for (const backup of fallbackCandidates) {
-          if (!canFallbackAfterStreaming(partialVisibleText) || !hasAttemptTime()) break;
-          const attemptStartedAt = Date.now();
-          const backupAttempt = { visibleText: "" };
-          try {
-            const backupCloudflare = backup.provider_name === "cloudflare";
-            const backupDirectResponses = !backupCloudflare && backup.chat_api_direct === 1;
-            const backupLiteLLMResponses = !backupCloudflare && !backupDirectResponses &&
-              backup.chat_api_litellm === 1;
-            if (!backupCloudflare && !backupDirectResponses && !env.LITELLM_BASE_URL) continue;
-            // Provision only when an unready candidate is actually reached,
-            // after every ready fallback has had its chance.
-            if (!isReadyFallback(backup) && !preparedFallbacks.has(backup.id)) {
-              if (!hasAttemptTime()) break;
-              const routing = await provisionWithinDeadline(
-                backup.provider_key_id, [backup.model_id]
-              );
-              const virtualKey = routing.virtualKeys.get(backup.provider_key_id);
-              const alias = routing.aliases.get(
-                backup.provider_key_id + ":" + backup.model_id
-              ) ?? backup.litellm_model_alias;
-              if (virtualKey && alias) {
-                preparedFallbacks.set(backup.id, { alias, virtualKey });
-              }
-              if (!hasAttemptTime()) break;
-            }
-            const prepared = preparedFallbacks.get(backup.id);
-            const backupAlias = backupCloudflare || backupDirectResponses
-              ? backup.model_id
-              : prepared?.alias ?? backup.litellm_model_alias;
-            if (!backupAlias) continue;
-            let backupRequestKey = backupCloudflare || backupDirectResponses
-              ? null
-              : prepared?.virtualKey ?? null;
-            if (!backupRequestKey) {
-              if (backupCloudflare || backupDirectResponses) {
-                backupRequestKey = await decryptSecret(
-                  backup.api_key_ciphertext, backup.api_key_iv, env.ENCRYPTION_MASTER_KEY
-                );
-              } else {
-                if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv) continue;
-                backupRequestKey = await decryptSecret(
-                  backup.litellm_key_ciphertext, backup.litellm_key_iv, env.ENCRYPTION_MASTER_KEY
-                );
-              }
-            }
-            const backupCapabilities = readCapabilities(backup.capabilities_json);
-            const backupMaxOutput = resolveChatMaxOutputTokens(backupCapabilities);
-            const backupOptimized = compactChatHistory(history, {
-              contextWindow: backupCapabilities.contextWindow,
-              maxOutputTokens: backupMaxOutput,
-              maxTurns: 12
-            });
-            const backupHistory = backupOptimized.history;
-            if (!backupHistory.length) continue;
-            if (!hasAttemptTime()) break;
-            const backupResult = await generateTextReply(
-              backupCloudflare ? "cloudflare" : backupDirectResponses ? backup.provider_name : "litellm",
-              backupCloudflare || backupDirectResponses ? backup.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
-              backupRequestKey,
-              backupAlias,
-              backupHistory,
-              language,
-              backupMaxOutput,
-              attemptTimeoutMs(),
-              backupCapabilities.supportedParameters.includes("reasoning_effort")
-                ? resolveReasoningEffort(conversation.thinking_level)
-                : undefined,
-              false,
-              backupCapabilities.inputModalities.includes("image"),
-              createChatStreamOptions(streamEditor, language, backupAttempt, attemptTimeoutMs()),
-              {
-                displayName: backup.display_name || backup.model_id,
-                modelId: backup.model_id
-              },
-              {
-                apiFormat: backupDirectResponses || backupLiteLLMResponses ? "responses" : null,
-                onApiFormatDetected: async () => {
-                  await persistChatApiPreference(env.DB, {
-                    providerKeyId: backup.provider_key_id,
-                    modelId: backup.model_id,
-                    route: backupDirectResponses ? "direct" : "litellm",
-                    endpoint: backupDirectResponses
-                      ? backup.base_url
-                      : litellmChatEndpoint(env.LITELLM_BASE_URL)
-                  });
-                }
-              }
-            );
-            await logModelRequest(
-              env, userId, {
-                provider_key_id: backup.provider_key_id,
-                model_id: backup.model_id,
-                provider_name: backup.provider_name,
-                capabilities_json: backup.capabilities_json
-              },
-              "success",
-              Date.now() - attemptStartedAt,
-              backupResult.inputTokens,
-              backupResult.outputTokens,
-              true
-            );
-            result = backupResult;
-            usedProviderName = backup.provider_name;
-            usedModelId = backup.model_id;
-            usedProviderKeyId = backup.provider_key_id;
-            usedFallback = true;
-            compactionTokensSaved = backupOptimized.estimatedTokensSaved;
-            compactionModelId = backup.model_id;
-            break;
-          } catch (backupError) {
-            lastError = backupError;
-            if (!canFallbackAfterStreaming(backupAttempt.visibleText)) {
-              partialVisibleText = backupAttempt.visibleText;
-            }
-            await logModelRequest(
-              env, userId, {
-                provider_key_id: backup.provider_key_id,
-                model_id: backup.model_id,
-                provider_name: backup.provider_name,
-                capabilities_json: backup.capabilities_json
-              },
-              "failed",
-              Date.now() - attemptStartedAt,
-              undefined,
-              undefined,
-              true,
-              backupError instanceof Error ? backupError.message : String(backupError)
-            );
-            if (!canFallbackAfterStreaming(partialVisibleText)) break;
-          }
-        }
       }
 
       if (!result) {
@@ -2581,7 +2415,7 @@ async function handleActiveChatMessage(
         inputTokens = result.inputTokens;
         outputTokens = result.outputTokens;
 
-        if (cacheKey && !usedFallback) {
+        if (cacheKey) {
           await writeChatResponseCache(env.DB, cacheKey, userId, conversation.provider_key_id, result);
         }
       }
@@ -2617,10 +2451,7 @@ async function handleActiveChatMessage(
 
     // Convert the model's Markdown into balanced Telegram HTML and split safely
     // under the 4096-character limit without cutting tags or entities.
-    const finalMarkdown =
-      (usedFallback
-        ? (language === "fa" ? "✅ پاسخ از مدل جایگزین دریافت شد.\n\n" : "✅ Replied using a fallback model.\n\n")
-        : "") + responseText;
+    const finalMarkdown = responseText;
     const finalChunks = splitTelegramHtml(
       markdownToTelegramHtml(finalMarkdown),
       TELEGRAM_SAFE_MESSAGE_LENGTH
@@ -2655,7 +2486,9 @@ async function handleActiveChatMessage(
     await tg.editMessageText(
       chatId,
       progress.message_id,
-      (language === "fa" ? "❌ دریافت پاسخ از مدل ناموفق بود. " : "❌ Model request failed. ") + detail
+      (language === "fa"
+        ? "❌ مدل اصلی در دسترس نیست و پاسخ نداد؛ مدل جایگزینی استفاده نشد. لطفاً کمی بعد دوباره تلاش کن.\n"
+        : "❌ The selected model is unavailable and did not respond; no fallback model was used. Please try again later.\n") + detail
     );
     if (updateId !== undefined) {
       await markChatReplyStage(env.DB, updateId, "sent").catch(() => undefined);
@@ -2931,20 +2764,20 @@ async function sendAdminUsage(
     "COALESCE(SUM(output_tokens),0) AS output_tokens, " +
     "COALESCE(SUM(CASE WHEN request_status='success' THEN 1 ELSE 0 END),0) AS successes, " +
     "COALESCE(SUM(CASE WHEN request_status='failed' THEN 1 ELSE 0 END),0) AS failures, " +
-    "COALESCE(SUM(used_fallback),0) AS fallbacks, AVG(latency_ms) AS avg_latency, " +
+    "AVG(latency_ms) AS avg_latency, " +
     "SUM(estimated_cost) AS known_cost, " +
     "SUM(CASE WHEN estimated_cost IS NOT NULL THEN 1 ELSE 0 END) AS priced_requests " +
     "FROM usage_logs " + where
   ).first<{
     requests: number; input_tokens: number; output_tokens: number;
-    successes: number; failures: number; fallbacks: number;
+    successes: number; failures: number;
     avg_latency: number | null; known_cost: number | null; priced_requests: number;
   }>();
   const models = await env.DB.prepare(
-    "SELECT model_id, COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens, " +
-    "COALESCE(SUM(used_fallback),0) AS fallbacks FROM usage_logs " + where +
+    "SELECT model_id, COUNT(*) AS requests, COALESCE(SUM(input_tokens + output_tokens),0) AS tokens " +
+    "FROM usage_logs " + where +
     " GROUP BY model_id ORDER BY requests DESC LIMIT 10"
-  ).all<{ model_id: string | null; requests: number; tokens: number; fallbacks: number }>();
+  ).all<{ model_id: string | null; requests: number; tokens: number }>();
   const n = (value: number | null | undefined) => (value ?? 0).toLocaleString(fa ? "fa-IR" : "en-US");
   const periodLabel: Record<UsagePeriod, string> = {
     today: fa ? "امروز" : "Today", week: fa ? "۷ روز اخیر" : "Last 7 days",
@@ -2961,7 +2794,6 @@ async function sendAdminUsage(
     (fa ? "مجموع توکن: " : "Total tokens: ") + n((summary?.input_tokens ?? 0) + (summary?.output_tokens ?? 0)),
     (fa ? "میانگین زمان پاسخ: " : "Average latency: ") +
       (summary?.avg_latency == null ? (fa ? "نامشخص" : "N/A") : n(Math.round(summary.avg_latency)) + " ms"),
-    (fa ? "تعداد Fallback: " : "Fallback count: ") + n(summary?.fallbacks),
     (fa ? "هزینه تخمینیِ قابل محاسبه: " : "Known estimated cost: ") +
       (summary?.known_cost == null ? (fa ? "نامشخص" : "N/A") : "$" + summary.known_cost.toFixed(6)),
     (fa ? "درخواست‌های دارای قیمت معتبر: " : "Requests with known pricing: ") + n(summary?.priced_requests)
@@ -2969,19 +2801,17 @@ async function sendAdminUsage(
   const modelCells: Record<string, unknown>[][] = [[
     { text: fa ? "مدل" : "Model", is_header: true, align: fa ? "right" : "left", valign: "middle" },
     { text: fa ? "تعداد درخواست" : "Requests", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "توکن مصرف‌شده" : "Used tokens", is_header: true, align: "center", valign: "middle" },
-    { text: fa ? "Fallback" : "Fallbacks", is_header: true, align: "center", valign: "middle" }
+    { text: fa ? "توکن مصرف‌شده" : "Used tokens", is_header: true, align: "center", valign: "middle" }
   ]];
   for (const row of models.results) {
     modelCells.push([
       { text: row.model_id || (fa ? "نامشخص" : "Unknown"), align: fa ? "right" : "left", valign: "middle" },
       { text: n(row.requests), align: "center", valign: "middle" },
-      { text: n(row.tokens), align: "center", valign: "middle" },
-      { text: n(row.fallbacks), align: "center", valign: "middle" }
+      { text: n(row.tokens), align: "center", valign: "middle" }
     ]);
   }
   if (!models.results.length) {
-    modelCells.push([{ text: fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.", align: fa ? "right" : "left", valign: "middle" }, { text: "—" }, { text: "—" }, { text: "—" }]);
+    modelCells.push([{ text: fa ? "هنوز آماری ثبت نشده است." : "No usage has been recorded yet.", align: fa ? "right" : "left", valign: "middle" }, { text: "—" }, { text: "—" }]);
   }
   const richMessage = {
     blocks: [

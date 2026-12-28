@@ -38,7 +38,7 @@ test("429 then success answers from the same model without fallback", async () =
   assert.equal(retries[0].retry, 1);
 });
 
-test("persistent 429 retries once with a 5s backoff, then rethrows for fallback", async () => {
+test("persistent 429 retries once with a 5s backoff, then rethrows (no fallback model)", async () => {
   const delays = [];
   let calls = 0;
   await assert.rejects(
@@ -53,15 +53,30 @@ test("persistent 429 retries once with a 5s backoff, then rethrows for fallback"
   assert.deepEqual(delays, [5_000]);
 });
 
-test("non-429 errors are not retried", async () => {
+test("transient 500 retries once on the same model, then surfaces the error", async () => {
+  const delays = [];
+  const modelsCalled = [];
+  await assert.rejects(
+    withRateLimitRetries(
+      async () => { modelsCalled.push("primary"); throw new Error("HTTP 500: boom"); },
+      { sleep: fakeSleep(delays) }
+    ),
+    /HTTP 500/
+  );
+  // Exactly two attempts, both on the primary model: no second model exists.
+  assert.deepEqual(modelsCalled, ["primary", "primary"]);
+  assert.deepEqual(delays, [5_000]);
+});
+
+test("auth errors are not retried", async () => {
   const delays = [];
   let calls = 0;
   await assert.rejects(
     withRateLimitRetries(
-      async () => { calls++; throw new Error("HTTP 500: boom"); },
+      async () => { calls++; throw new Error("HTTP 401: bad key"); },
       { sleep: fakeSleep(delays) }
     ),
-    /HTTP 500/
+    /HTTP 401/
   );
   assert.equal(calls, 1);
   assert.deepEqual(delays, []);

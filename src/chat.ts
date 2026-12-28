@@ -90,7 +90,7 @@ export const STREAM_IDLE_TIMEOUT_MS = 60_000;
 export const CHAT_TOTAL_TIMEOUT_MS = 240_000;
 /**
  * Overall budget for a whole chat reply (primary attempt, its short rate-limit
- * retry, and any fallback attempts). No new attempt may borrow time past it.
+ * retry). No new attempt may borrow time past it.
  */
 export const CHAT_REPLY_BUDGET_MS = 300_000;
 /** Timeout for a plain (non-streaming) chat request. */
@@ -148,12 +148,13 @@ export function supportsStreamingChat(provider: string): boolean {
 }
 
 /**
- * Whether a failed model attempt may be retried with a fallback model. Auth and
- * bad-request errors are not retried; transient/network/timeout/provider errors and
- * reasoning-budget exhaustion are. An error after visible text was already streamed
- * must still be filtered by the caller (see canFallbackAfterStreaming).
+ * Whether a failed attempt may be retried once on the SAME model. There is
+ * no fallback model. Auth and bad-request errors are not retried;
+ * transient/network/timeout/provider errors and reasoning-budget exhaustion
+ * are. An error after visible text was already streamed must still be
+ * filtered by the caller (see canFallbackAfterStreaming).
  */
-export function shouldTryFallback(error: unknown): boolean {
+export function shouldRetrySameModel(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
   if (/HTTP\s+(401|403)\b/i.test(message)) return false;
   return /HTTP\s+(404|408|409|425|429|5\d\d)\b|timeout|timed out|could not be reached|provider returned an unreadable response|stream was interrupted|model returned no text|ran out of output tokens/i.test(message);
@@ -176,11 +177,10 @@ export function isResponsesRequiredError(error: unknown): boolean {
 const RESPONSES_PROVIDERS = ["openai", "gemini", "deepseek", "openrouter", "groq", "custom", "litellm"];
 
 /**
- * One extra same-model attempt after a provider rate limit (HTTP 429) before
- * giving up to a fallback model. A provider's free queue often drains within
- * seconds, so retrying the selected model is better than silently switching
- * models on the first 429, but the whole reply budget no longer allows a
- * second, longer backoff.
+ * One extra same-model attempt after a transient provider failure. A
+ * provider's free queue often drains within seconds, and there is no
+ * fallback model to switch to, so the selected model gets one short retry
+ * inside the reply budget.
  */
 export const RATE_LIMIT_RETRY_DELAYS_MS = [5_000];
 /** Cap for a provider-supplied Retry-After so one reply cannot stall for minutes. */
@@ -191,9 +191,14 @@ export const RATE_LIMIT_RETRY_AFTER_CAP_MS = 10_000;
  * the same model. A daily-quota exhaustion (e.g. Cloudflare Workers AI free
  * allocation) is excluded: waiting seconds cannot refill it.
  */
+export function isDailyQuotaError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /daily free allocation|daily.*quota|quota.*exhausted/i.test(message);
+}
+
 export function isRateLimitError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error ?? "");
-  if (/daily free allocation|daily.*quota|quota.*exhausted/i.test(message)) return false;
+  if (isDailyQuotaError(error)) return false;
   return /HTTP\s+429\b|RateLimitError|rate.?limit|free queue full|too many requests/i.test(message);
 }
 
@@ -238,10 +243,12 @@ export interface RateLimitRetryOptions {
 }
 
 /**
- * Run `attempt`, retrying the same call after a rate-limit failure with
- * backoff (RATE_LIMIT_RETRY_DELAYS_MS) before rethrowing. Non-429 errors and
- * errors after visible output already reached the user (`canRetry` false)
- * are never retried, so a partial streamed answer is never duplicated.
+ * Run `attempt`, retrying the same call once after a transient failure
+ * (429/5xx/timeout/network, see shouldRetrySameModel) with backoff
+ * (RATE_LIMIT_RETRY_DELAYS_MS) before rethrowing. Auth/bad-request errors
+ * and errors after visible output already reached the user (`canRetry`
+ * false) are never retried, so a partial streamed answer is never
+ * duplicated and no other model is ever called.
  */
 export async function withRateLimitRetries<T>(
   attempt: (attemptIndex: number) => Promise<T>,
@@ -260,7 +267,8 @@ export async function withRateLimitRetries<T>(
     } catch (error) {
       const retryIndex = attemptIndex;
       if (retryIndex >= RATE_LIMIT_RETRY_DELAYS_MS.length ||
-          !isRateLimitError(error) ||
+          !shouldRetrySameModel(error) ||
+          isDailyQuotaError(error) ||
           (options.canRetry && !options.canRetry())) {
         throw error;
       }
@@ -269,8 +277,8 @@ export async function withRateLimitRetries<T>(
         const remainingMs = deadline - nowMs();
         const minimumMs = Number.isFinite(minAttemptMs) && minAttemptMs > 0 ? minAttemptMs : 0;
         // Do not sleep away the last useful attempt window: if the backoff
-        // plus a minimum attempt does not fit, surface the 429 immediately
-        // so the caller can fall back (or finish) inside the same budget.
+        // plus a minimum attempt does not fit, surface the error immediately
+        // so the caller can finish inside the same budget.
         if (Number.isNaN(remainingMs) || delayMs + minimumMs > remainingMs) {
           throw error;
         }
@@ -444,7 +452,7 @@ function throwReasoningOrEmpty(
 ): never {
   // A reasoning model can spend the whole output budget on hidden reasoning
   // and return empty visible content. Say that accurately instead of blaming
-  // the input format; shouldTryFallback() keeps this error fallback-eligible.
+  // the input format; shouldRetrySameModel() keeps this error retry-eligible.
   if (hasReasoning || reasoningTokens > 0 ||
       finishReason === "length" || finishReason === "max_tokens" ||
       finishReason === "max_output_tokens") {
@@ -708,7 +716,7 @@ function looksLikeSseText(text: string): boolean {
 }
 
 function providerBodyTooLargeError(): Error {
-  // Keep the "unreadable response" wording: shouldTryFallback() treats it as
+  // Keep the "unreadable response" wording: shouldRetrySameModel() treats it as
   // a transient provider failure rather than a permanent bad request.
   return new Error("The provider returned an unreadable response (body too large).");
 }

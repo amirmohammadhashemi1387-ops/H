@@ -106,7 +106,7 @@ export interface RequiredAttachment {
 }
 
 /**
- * A fallback model must accept every attachment kind actually present
+ * A candidate model must accept every attachment kind actually present
  * (image/video/audio/file), not merely "some image", and its provider
  * format must be able to carry each kind.
  */
@@ -123,14 +123,4 @@ export function modelSupportsRequiredAttachments(
     modelSupportsAttachment(item.kind, caps.inputModalities) &&
     providerSupportsAttachment(providerName, item.kind, item.mimeType)
   );
-}
-
-/** Ready fallbacks first (rank preserved inside each group); provisioning is a last resort. */
-export function orderReadyFallbacks<T>(candidates: readonly T[], isReady: (candidate: T) => boolean): T[] {
-  const ready: T[] = [];
-  const unready: T[] = [];
-  for (const candidate of candidates) {
-    (isReady(candidate) ? ready : unready).push(candidate);
-  }
-  return [...ready, ...unready];
 }

@@ -8,7 +8,7 @@ import {
   DIRECT_RESPONSES_SQL,
   LITELLM_RESPONSES_SQL
 } from "../src/chat-api-preferences.ts";
-import { modelSupportsRequiredAttachments, orderReadyFallbacks } from "../src/model-ranking.ts";
+import { modelSupportsRequiredAttachments } from "../src/model-ranking.ts";
 
 test("Responses preference is keyed by route and exact endpoint", async () => {
   const calls = [];
@@ -33,7 +33,7 @@ function caps(inputs) {
   return JSON.stringify({ inputModalities: inputs, outputModalities: ["text"], canChat: true, maxImagesPerRequest: 2 });
 }
 
-test("fallback ranking checks the real attachment kinds", () => {
+test("model ranking checks the real attachment kinds", () => {
   assert.equal(modelSupportsRequiredAttachments(caps(["text", "image"]), "custom",
     [{ kind: "video", mimeType: "video/mp4" }]), false);
   assert.equal(modelSupportsRequiredAttachments(caps(["text", "video"]), "custom",
@@ -46,12 +46,4 @@ test("fallback ranking checks the real attachment kinds", () => {
     [{ kind: "image", mimeType: "image/png" }]), false);
   assert.equal(modelSupportsRequiredAttachments(caps(["text", "image"]), "custom",
     [1, 2, 3].map(() => ({ kind: "image", mimeType: "image/png" }))), false);
-});
-
-test("ready fallbacks are tried before ones needing provisioning", () => {
-  const ordered = orderReadyFallbacks(
-    [{ id: "a", ready: false }, { id: "b", ready: true }, { id: "c", ready: false }, { id: "d", ready: true }],
-    (item) => item.ready
-  );
-  assert.deepEqual(ordered.map((item) => item.id), ["b", "d", "a", "c"]);
 });

@@ -10,7 +10,7 @@ import {
   STREAM_IDLE_TIMEOUT_MS,
   generateTextReply,
   remainingAttemptTimeoutMs,
-  shouldTryFallback
+  shouldRetrySameModel
 } from "../src/chat.ts";
 import {
   STREAM_EDIT_INTERVAL_MS,
@@ -237,7 +237,7 @@ test("idle timeout resets on each incoming chunk so a slow but healthy stream su
   assert.equal(deltas.join(""), "یک دو سه");
 });
 
-test("a stalled stream aborts after the idle timeout and is fallback-eligible", async () => {
+test("a stalled stream aborts after the idle timeout and is retry-eligible", async () => {
   globalThis.fetch = async (_url, options) => new Response(new ReadableStream({
     start(controller) {
       controller.enqueue(encoder.encode(sseData({ choices: [{ delta: { reasoning_content: "فکر" } }] })));
@@ -263,10 +263,10 @@ test("a stalled stream aborts after the idle timeout and is fallback-eligible", 
   }
   assert.ok(error instanceof Error);
   assert.match(error.message, /timed out/);
-  assert.equal(shouldTryFallback(error), true);
+  assert.equal(shouldRetrySameModel(error), true);
 });
 
-test("upstream failure before visible text keeps fallback eligible", async () => {
+test("upstream failure before visible text keeps same-model retry eligible", async () => {
   globalThis.fetch = async () => Response.json(
     { error: { message: "upstream unavailable" } },
     { status: 503 }
@@ -283,10 +283,10 @@ test("upstream failure before visible text keeps fallback eligible", async () =>
   assert.match(error.message, /HTTP 503: upstream unavailable/);
   assert.deepEqual(deltas, []);
   assert.equal(canFallbackAfterStreaming(deltas.join("")), true);
-  assert.equal(shouldTryFallback(error), true);
+  assert.equal(shouldRetrySameModel(error), true);
 });
 
-test("failure after visible text blocks fallback and preserves the partial answer", async () => {
+test("failure after visible text blocks retry and preserves the partial answer", async () => {
   const sse =
     sseData({ choices: [{ delta: { content: "پاسخ ناقص " } }] }) +
     sseData({ choices: [{ delta: { content: "تا اینجا" } }] }) +
