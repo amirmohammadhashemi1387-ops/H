@@ -226,6 +226,16 @@ test("Responses failure and incomplete reasoning surface as errors", async () =>
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// AbortSignal.timeout timers are unref'd on Node 22: while the mock fetch
+// stalls, the event loop empties and the test runner cancels the test
+// ("Promise resolution is still pending but the event loop has already
+// resolved"), which also cancels the rest of this file in CI. Keep the
+// loop alive for the duration of the stalling tests.
+async function withKeepAlive(fn) {
+  const timer = setInterval(() => {}, 50);
+  try { return await fn(); } finally { clearInterval(timer); }
+}
+
 test("Responses retry spends only the remaining timeout budget, not a fresh timeout", async () => {
   const calls = [];
   globalThis.fetch = async (url, options) => {
@@ -243,14 +253,14 @@ test("Responses retry spends only the remaining timeout budget, not a fresh time
   };
 
   const startedAt = Date.now();
-  await assert.rejects(
+  await withKeepAlive(() => assert.rejects(
     generateTextReply(
       "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
       [{ role: "user", content: "سلام" }],
       "fa", 4096, 400, undefined, false, false
     ),
     /timed out/
-  );
+  ));
   const elapsed = Date.now() - startedAt;
   assert.equal(calls.length, 2);
   assert.ok(calls[1].endsWith("/responses"));
@@ -282,7 +292,7 @@ test("Responses retry spends only the remaining streaming total budget", async (
   };
 
   const startedAt = Date.now();
-  await assert.rejects(
+  await withKeepAlive(() => assert.rejects(
     generateTextReply(
       "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
       [{ role: "user", content: "سلام" }],
@@ -290,7 +300,7 @@ test("Responses retry spends only the remaining streaming total budget", async (
       { stream: true, idleTimeoutMs: 5_000, totalTimeoutMs: 400 }
     ),
     /timed out/
-  );
+  ));
   const elapsed = Date.now() - startedAt;
   assert.equal(calls.length, 2);
   assert.ok(calls[1].endsWith("/responses"));
