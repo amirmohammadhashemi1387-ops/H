@@ -4,8 +4,12 @@ import {
   CHAT_TOTAL_TIMEOUT_MS,
   CHAT_JSON_TIMEOUT_MS,
   CHAT_REPLY_BUDGET_MS,
+  MIN_CHAT_ATTEMPT_MS,
+  PROVIDER_ERROR_BODY_MAX_BYTES,
+  PROVIDER_RESPONSE_BODY_MAX_BYTES,
   STREAM_IDLE_TIMEOUT_MS,
   generateTextReply,
+  remainingAttemptTimeoutMs,
   shouldTryFallback
 } from "../src/chat.ts";
 import {
@@ -63,12 +67,23 @@ function sseResponseFromText(text, splitPattern = [1, 3, 7]) {
   }), { headers: { "content-type": "text/event-stream" } });
 }
 
-test("streaming timeout constants keep heavy models alive inside the 15-minute queue budget", () => {
-  assert.equal(STREAM_IDLE_TIMEOUT_MS, 120_000);
-  assert.equal(CHAT_TOTAL_TIMEOUT_MS, 420_000);
+test("chat timeout caps fit the reply budget and remaining time never borrows past the deadline", () => {
+  assert.equal(STREAM_IDLE_TIMEOUT_MS, 60_000);
+  assert.equal(CHAT_TOTAL_TIMEOUT_MS, 240_000);
   assert.equal(CHAT_JSON_TIMEOUT_MS, 120_000);
-  assert.equal(CHAT_REPLY_BUDGET_MS, 780_000);
+  assert.equal(CHAT_REPLY_BUDGET_MS, 300_000);
+  assert.equal(MIN_CHAT_ATTEMPT_MS, 20_000);
   assert.ok(CHAT_REPLY_BUDGET_MS < 15 * 60 * 1000);
+
+  const now = 1_000_000;
+  // Far deadline: capped at one attempt's total.
+  assert.equal(remainingAttemptTimeoutMs(now + 10 * 60_000, now), CHAT_TOTAL_TIMEOUT_MS);
+  assert.equal(remainingAttemptTimeoutMs(now + 45_000, now), 45_000);
+  assert.equal(remainingAttemptTimeoutMs(now, now), 0);
+  // Past the deadline: exactly zero, no minimum allowance is borrowed.
+  assert.equal(remainingAttemptTimeoutMs(now - 1, now), 0);
+  assert.equal(remainingAttemptTimeoutMs(now - 60_000, now), 0);
+  assert.equal(remainingAttemptTimeoutMs(Number.POSITIVE_INFINITY, now), CHAT_TOTAL_TIMEOUT_MS);
 });
 
 test("chunked SSE parsing handles split UTF-8/Persian bytes, line boundaries and [DONE]", async () => {
@@ -346,4 +361,166 @@ test("throttled editor caps live edits so a long stream cannot blow the subreque
 test("reasoning status text follows the bot language", () => {
   assert.match(reasoningStatusText("en"), /Thinking/);
   assert.match(reasoningStatusText("fa"), /در حال فکر کردن/);
+});
+
+test("SSE labelled text/plain is parsed live, before the body ends", async () => {
+  let controller;
+  const body = new ReadableStream({
+    start(c) { controller = c; }
+  });
+  globalThis.fetch = async () => new Response(body, {
+    headers: { "content-type": "text/plain; charset=utf-8" }
+  });
+
+  const reasoning = [];
+  const deltas = [];
+  const replyPromise = generateTextReply(...streamArgs({
+    stream: true,
+    onReasoning: (delta) => reasoning.push(delta),
+    onDelta: (delta) => deltas.push(delta)
+  }));
+  await sleep(20);
+  controller.enqueue(encoder.encode(
+    sseData({ choices: [{ delta: { reasoning_content: "فکر" } }] }) +
+    sseData({ choices: [{ delta: { content: "زنده " } }] })
+  ));
+  await sleep(30);
+  // The stream is still open, yet the deltas have already been delivered:
+  // the body was sniffed as SSE and parsed incrementally, not buffered.
+  assert.deepEqual(reasoning, ["فکر"]);
+  assert.deepEqual(deltas, ["زنده "]);
+
+  controller.enqueue(encoder.encode(
+    sseData({ choices: [{ delta: { content: "رسید" }, finish_reason: "stop" }] }) +
+    "data: [DONE]\n\n"
+  ));
+  controller.close();
+  const reply = await replyPromise;
+  assert.equal(reply.text, "زنده رسید");
+});
+
+test("SSE and JSON bodies are read by content, not by their declared content-type", async () => {
+  const sse =
+    sseData({ choices: [{ delta: { content: "از SSE" }, finish_reason: "stop" }] }) +
+    "data: [DONE]\n\n";
+  globalThis.fetch = async () => new Response(sse, {
+    headers: { "content-type": "application/json" }
+  });
+  const sseReply = await generateTextReply(...streamArgs({ stream: true }));
+  assert.equal(sseReply.text, "از SSE");
+
+  for (const contentType of ["text/plain", "text/event-stream", "application/octet-stream"]) {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      choices: [{ message: { content: "از JSON" }, finish_reason: "stop" }],
+      usage: { prompt_tokens: 2, completion_tokens: 3 }
+    }), { headers: { "content-type": contentType } });
+    const deltas = [];
+    const reply = await generateTextReply(...streamArgs({
+      stream: true,
+      onDelta: (delta) => deltas.push(delta)
+    }));
+    assert.equal(reply.text, "از JSON", contentType);
+    assert.equal(reply.outputTokens, 3, contentType);
+    assert.deepEqual(deltas, [], contentType);
+  }
+});
+
+function endlessBody(firstChunk, fillerChunk, stats) {
+  return new ReadableStream({
+    pull(controller) {
+      stats.pulls++;
+      const chunk = stats.pulls === 1 ? firstChunk : fillerChunk;
+      stats.bytes += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel() { stats.cancelled = true; }
+  });
+}
+
+test("provider error bodies are capped at 64 KiB and the stream is cancelled", async () => {
+  assert.equal(PROVIDER_ERROR_BODY_MAX_BYTES, 64 * 1024);
+  for (const streamOptions of [{ stream: true }, undefined]) {
+    const stats = { pulls: 0, bytes: 0, cancelled: false };
+    const first = encoder.encode(
+      '{"error":{"message":"free queue full","pad":"' + "x".repeat(16_000)
+    );
+    const filler = encoder.encode("x".repeat(16_384));
+    globalThis.fetch = async () => new Response(endlessBody(first, filler, stats), {
+      status: 429,
+      headers: { "content-type": "text/plain", "retry-after": "60" }
+    });
+    await assert.rejects(
+      generateTextReply(...streamArgs(streamOptions)),
+      /HTTP 429: free queue full/
+    );
+    assert.equal(stats.cancelled, true);
+    // Reading stopped at the cap (plus at most the chunk that crossed it
+    // and one look-ahead pull), instead of draining an endless body.
+    assert.ok(stats.bytes <= PROVIDER_ERROR_BODY_MAX_BYTES + 2 * 16_384,
+      "bytes read: " + stats.bytes);
+  }
+});
+
+test("streamed success bodies are byte-capped instead of accumulating without bound", async () => {
+  assert.equal(PROVIDER_RESPONSE_BODY_MAX_BYTES, 4 * 1024 * 1024);
+  const stats = { pulls: 0, bytes: 0, cancelled: false };
+  const chunk = encoder.encode(sseData({
+    choices: [{ delta: { reasoning_content: "x".repeat(60_000) } }]
+  }));
+  globalThis.fetch = async () => new Response(endlessBody(chunk, chunk, stats), {
+    headers: { "content-type": "text/plain" }
+  });
+
+  let reasoningCalls = 0;
+  await assert.rejects(
+    generateTextReply(...streamArgs({
+      stream: true,
+      onReasoning: () => { reasoningCalls++; }
+    })),
+    /unreadable response \(body too large\)/
+  );
+  assert.ok(reasoningCalls > 0);
+  assert.equal(stats.cancelled, true);
+  assert.ok(stats.bytes <= PROVIDER_RESPONSE_BODY_MAX_BYTES + 2 * chunk.byteLength,
+    "bytes read: " + stats.bytes);
+});
+
+test("non-streaming JSON success bodies are byte-capped too", async () => {
+  const stats = { pulls: 0, bytes: 0, cancelled: false };
+  const first = encoder.encode(
+    '{"choices":[{"message":{"content":"' + "x".repeat(60_000)
+  );
+  const filler = encoder.encode("x".repeat(65_536));
+  globalThis.fetch = async () => new Response(endlessBody(first, filler, stats), {
+    headers: { "content-type": "text/plain" }
+  });
+  await assert.rejects(
+    generateTextReply(...streamArgs(undefined)),
+    /unreadable response \(body too large\)/
+  );
+  assert.equal(stats.cancelled, true);
+  assert.ok(stats.bytes <= PROVIDER_RESPONSE_BODY_MAX_BYTES + 2 * 65_536,
+    "bytes read: " + stats.bytes);
+});
+
+test("every reasoning delta is reported while only its presence is retained", async () => {
+  const pieces = [];
+  for (let i = 0; i < 200; i++) {
+    pieces.push(sseData({ choices: [{ delta: { reasoning_content: "فکر " + i + " " } }] }));
+  }
+  pieces.push(sseData({ choices: [{ delta: {}, finish_reason: "length" }] }));
+  pieces.push("data: [DONE]\n\n");
+  globalThis.fetch = async () => sseResponseFromText(pieces.join(""), [4096]);
+
+  const reasoning = [];
+  await assert.rejects(
+    generateTextReply(...streamArgs({
+      stream: true,
+      onReasoning: (delta) => reasoning.push(delta)
+    })),
+    /ran out of output tokens while reasoning/
+  );
+  assert.equal(reasoning.length, 200);
+  assert.equal(reasoning[0], "فکر 0 ");
+  assert.equal(reasoning[199], "فکر 199 ");
 });

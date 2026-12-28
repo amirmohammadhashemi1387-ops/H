@@ -105,41 +105,72 @@ function createHardeningDb({ sessions = {}, activeUsers = [], languages = {} } =
       return { run: { meta: { changes } } };
     }
     if (sql.includes("INSERT OR IGNORE INTO processed_chat_updates")) {
-      const [updateId, chatId, status, createdAt, updatedAt] = args;
+      const [updateId, chatId, status, leaseToken, createdAt, updatedAt] = args;
       if (processed.has(updateId)) return { run: { meta: { changes: 0 } } };
       processed.set(updateId, {
         chat_id: chatId,
         status,
+        lease_token: leaseToken ?? null,
+        reply_stage: null,
         created_at: createdAt,
         updated_at: updatedAt
       });
       return { run: { meta: { changes: 1 } } };
     }
-    if (sql.includes("SET status='processing', updated_at=? WHERE update_id=? AND status IN ('queued','failed')")) {
-      const [updatedAt, updateId] = args;
+    if (sql.includes("status IN ('queued','failed')")) {
+      const [leaseToken, updatedAt, updateId] = args;
       const row = processed.get(updateId);
       if (!row || !["queued", "failed"].includes(row.status)) return { run: { meta: { changes: 0 } } };
       row.status = CHAT_UPDATE_STATUS_PROCESSING;
+      row.lease_token = leaseToken;
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
     }
     if (sql.includes("status='processing' AND updated_at<=?")) {
-      const [updatedAt, updateId, staleBefore] = args;
+      const [leaseToken, updatedAt, updateId, staleBefore] = args;
       const row = processed.get(updateId);
       if (!row || row.status !== "processing" || row.updated_at > staleBefore) {
         return { run: { meta: { changes: 0 } } };
       }
+      row.lease_token = leaseToken;
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
     }
-    if (sql.includes("SELECT status FROM processed_chat_updates")) {
+    if (sql.includes("SELECT status, reply_stage FROM processed_chat_updates")) {
       const row = processed.get(args[0]);
-      return { first: row ? { status: row.status } : null };
+      return { first: row ? { status: row.status, reply_stage: row.reply_stage ?? null } : null };
     }
-    if (sql.includes("UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?")) {
-      const [status, updatedAt, updateId] = args;
+    if (sql.includes("SELECT reply_stage FROM processed_chat_updates")) {
+      const row = processed.get(args[0]);
+      return { first: row ? { reply_stage: row.reply_stage ?? null } : null };
+    }
+    if (sql.includes("SET reply_stage=?")) {
+      const [stage, updatedAt, updateId] = args;
       const row = processed.get(updateId);
       if (!row) return { run: { meta: { changes: 0 } } };
+      const current = row.reply_stage ?? null;
+      const allowed = current === null ||
+        (current === "generated" && ["sending", "sent"].includes(stage)) ||
+        (current === "sending" && stage === "sent");
+      if (!allowed) return { run: { meta: { changes: 0 } } };
+      row.reply_stage = stage;
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("status='processing' AND lease_token=?")) {
+      const [status, updatedAt, updateId, leaseToken] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "processing" || row.lease_token !== leaseToken) {
+        return { run: { meta: { changes: 0 } } };
+      }
+      row.status = status;
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("WHERE update_id=? AND status='queued'")) {
+      const [status, updatedAt, updateId] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "queued") return { run: { meta: { changes: 0 } } };
       row.status = status;
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
@@ -348,9 +379,12 @@ test("duplicate update_id is skipped quietly for queued chat messages and never 
   assert.equal(db.processed.get(424242).status, CHAT_UPDATE_STATUS_QUEUED);
   assert.equal(db.rateLimits.get("777:chat:60").count, 1, "duplicate must not consume another rate-limit slot");
 
-  // The queue consumer promotes the webhook reservation once; a redelivery is skipped.
-  assert.equal(await claimChatUpdate(db, 424242, 777, 2000), true);
-  assert.equal(await claimChatUpdate(db, 424242, 777, 2100), false);
+  // The queue consumer promotes the webhook reservation once (minting a
+  // lease token); a redelivery is skipped with null.
+  const leaseToken = await claimChatUpdate(db, 424242, 777, 2000);
+  assert.equal(typeof leaseToken, "string");
+  assert.equal(db.processed.get(424242).lease_token, leaseToken);
+  assert.equal(await claimChatUpdate(db, 424242, 777, 2100), null);
   assert.equal(db.processed.get(424242).status, CHAT_UPDATE_STATUS_PROCESSING);
 });
 
@@ -367,7 +401,7 @@ test("duplicate update_id is skipped for synchronous commands such as /start", a
   assert.equal(db.processed.get(555).status, CHAT_UPDATE_STATUS_PROCESSING);
 
   // The same guard marks completion; a repeated delivery afterwards is still ignored.
-  assert.equal(await claimWebhookUpdate(db, 555, 777, 1300), false);
+  assert.equal(await claimWebhookUpdate(db, 555, 777, 1300), null);
   assert.equal(db.processed.get(555).status, CHAT_UPDATE_STATUS_PROCESSING);
 });
 
@@ -375,13 +409,14 @@ test("callback updates are claimed by update_id so Telegram retries do not repla
   const db = createHardeningDb();
   const first = await claimWebhookUpdate(db, 777001, 777, 1000);
   const retry = await claimWebhookUpdate(db, 777001, 777, 1200);
-  assert.equal(first, true);
-  assert.equal(retry, false);
+  assert.equal(typeof first, "string");
+  assert.equal(db.processed.get(777001).lease_token, first);
+  assert.equal(retry, null);
   assert.equal(db.processed.get(777001).status, CHAT_UPDATE_STATUS_PROCESSING);
   assert.equal(db.processed.get(777001).chat_id, 777);
 
   // A distinct button press carries a distinct update_id and is processed normally.
-  assert.equal(await claimWebhookUpdate(db, 777002, 777, 1300), true);
+  assert.equal(typeof await claimWebhookUpdate(db, 777002, 777, 1300), "string");
   // A queued chat reservation shares the same namespace and cannot be reused.
   assert.equal(await reserveQueuedChatUpdate(db, 777002, 777, 1400), false);
   assert.equal(db.processed.get(777002).status, CHAT_UPDATE_STATUS_PROCESSING);

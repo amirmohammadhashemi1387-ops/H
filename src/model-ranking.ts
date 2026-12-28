@@ -1,4 +1,5 @@
-import { readCapabilities } from "./model-labels";
+import { readCapabilities } from "./model-labels.ts";
+import { modelSupportsAttachment, providerSupportsAttachment, type AttachmentKind } from "./attachments.ts";
 
 export interface ChatModelRecord {
   id: number;
@@ -11,6 +12,8 @@ export interface ChatModelRecord {
   capabilities_json: string | null;
   litellm_model_alias?: string | null;
   chat_api?: string | null;
+  chat_api_direct?: number | null;
+  chat_api_litellm?: number | null;
   litellm_key_ciphertext?: string | null;
   litellm_key_iv?: string | null;
 }
@@ -96,3 +99,38 @@ export function scoreChatModel(row: Omit<RankedChatModel, "route_score">): numbe
   return qualityScore * 0.45 + speedScore * 0.30 + costScore * 0.25;
 }
 
+
+export interface RequiredAttachment {
+  kind: AttachmentKind;
+  mimeType: string;
+}
+
+/**
+ * A fallback model must accept every attachment kind actually present
+ * (image/video/audio/file), not merely "some image", and its provider
+ * format must be able to carry each kind.
+ */
+export function modelSupportsRequiredAttachments(
+  capabilitiesJson: string | null,
+  providerName: string,
+  required: readonly RequiredAttachment[]
+): boolean {
+  const caps = readCapabilities(capabilitiesJson);
+  if (!caps.canChat) return false;
+  const imageCount = required.filter((item) => item.kind === "image").length;
+  if (imageCount > (caps.maxImagesPerRequest ?? 3)) return false;
+  return required.every((item) =>
+    modelSupportsAttachment(item.kind, caps.inputModalities) &&
+    providerSupportsAttachment(providerName, item.kind, item.mimeType)
+  );
+}
+
+/** Ready fallbacks first (rank preserved inside each group); provisioning is a last resort. */
+export function orderReadyFallbacks<T>(candidates: readonly T[], isReady: (candidate: T) => boolean): T[] {
+  const ready: T[] = [];
+  const unready: T[] = [];
+  for (const candidate of candidates) {
+    (isReady(candidate) ? ready : unready).push(candidate);
+  }
+  return [...ready, ...unready];
+}

@@ -42,4 +42,8 @@ max_batch_timeout = 1
 # invocation was killed (exceededCpu), its heartbeat goes stale and the
 # redelivery reclaims and processes the message instead of losing it.
 # processed_chat_updates still prevents concurrent duplicate replies.
-max_retries = 10
+# The duplicate re-check window must outlast the maximum reply time (~300s):
+# the consumer retries duplicates at attempts 1..15 every 45s (675s total,
+# see CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS in src/chat-queue.ts), so max_retries
+# stays comfortably above that bound.
+max_retries = 20

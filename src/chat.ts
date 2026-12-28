@@ -29,6 +29,13 @@ export interface ChatApiOptions {
   apiFormat?: ChatApiFormat | null;
   /** Called when auto-detection switches this provider/model to Responses. */
   onApiFormatDetected?: (format: ChatApiFormat) => void | Promise<void>;
+  /**
+   * Absolute epoch-ms deadline for the whole reply, when the caller has one.
+   * The attempt budget (and any Responses-format retry inside it) is capped
+   * by the time remaining to this deadline. `deadline` is an alias.
+   */
+  deadlineMs?: number;
+  deadline?: number;
 }
 
 /** The model the user selected (or the fallback that took over) for this reply. */
@@ -78,16 +85,44 @@ export function buildChatSystemPrompt(options: ChatSystemPromptOptions): string 
 export const CHAT_MAX_OUTPUT_TOKENS = 4096;
 
 /** Inactivity timeout while streaming: reset on every chunk received (including reasoning deltas). */
-export const STREAM_IDLE_TIMEOUT_MS = 120_000;
-/** Hard wall-clock cap for one streamed chat request; heavy reasoning models can take minutes. */
-export const CHAT_TOTAL_TIMEOUT_MS = 420_000;
+export const STREAM_IDLE_TIMEOUT_MS = 60_000;
+/** Hard wall-clock cap for one streamed chat request. */
+export const CHAT_TOTAL_TIMEOUT_MS = 240_000;
 /**
- * Overall budget for a whole chat reply (primary attempt + up to three fallback
- * attempts). Kept under the 15-minute Cloudflare Queue consumer wall clock.
+ * Overall budget for a whole chat reply (primary attempt, its short rate-limit
+ * retry, and any fallback attempts). No new attempt may borrow time past it.
  */
-export const CHAT_REPLY_BUDGET_MS = 780_000;
+export const CHAT_REPLY_BUDGET_MS = 300_000;
 /** Timeout for a plain (non-streaming) chat request. */
 export const CHAT_JSON_TIMEOUT_MS = 120_000;
+/** Minimum useful time that must remain before starting another chat attempt. */
+export const MIN_CHAT_ATTEMPT_MS = 20_000;
+
+/**
+ * Time left for one attempt before an absolute reply deadline, capped at the
+ * per-attempt total. Returns 0 once the deadline has passed (never a small
+ * "borrowed" allowance), so callers can refuse to start a new attempt.
+ */
+export function remainingAttemptTimeoutMs(deadline: number, now: number = Date.now()): number {
+  if (Number.isNaN(deadline) || Number.isNaN(now)) return 0;
+  return Math.max(0, Math.min(CHAT_TOTAL_TIMEOUT_MS, deadline - now));
+}
+
+/** A caller-supplied timeout, defaulted to and never above its hard cap. */
+function cappedTimeoutMs(value: number | undefined, cap: number): number {
+  if (value === undefined || Number.isNaN(value)) return cap;
+  if (value <= 0) return 0;
+  return Math.min(value, cap);
+}
+
+/** Provider error bodies are only needed for a short message: cap them tightly. */
+export const PROVIDER_ERROR_BODY_MAX_BYTES = 64 * 1024;
+/**
+ * Success bodies (SSE or JSON) are also bounded. 4 MiB is far above a
+ * 4096-token reply plus SSE framing/reasoning deltas, but stops a provider
+ * from streaming unbounded data into Worker memory.
+ */
+export const PROVIDER_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 
 const STREAM_IDLE_ERROR = "The provider timed out because the stream stopped sending data.";
 const STREAM_TOTAL_ERROR = "The provider request timed out before the reply was complete.";
@@ -141,14 +176,15 @@ export function isResponsesRequiredError(error: unknown): boolean {
 const RESPONSES_PROVIDERS = ["openai", "gemini", "deepseek", "openrouter", "groq", "custom", "litellm"];
 
 /**
- * Extra same-model attempts after a provider rate limit (HTTP 429) before
+ * One extra same-model attempt after a provider rate limit (HTTP 429) before
  * giving up to a fallback model. A provider's free queue often drains within
  * seconds, so retrying the selected model is better than silently switching
- * models on the first 429. Two extra attempts cost at most two subrequests.
+ * models on the first 429, but the whole reply budget no longer allows a
+ * second, longer backoff.
  */
-export const RATE_LIMIT_RETRY_DELAYS_MS = [5_000, 15_000];
+export const RATE_LIMIT_RETRY_DELAYS_MS = [5_000];
 /** Cap for a provider-supplied Retry-After so one reply cannot stall for minutes. */
-export const RATE_LIMIT_RETRY_AFTER_CAP_MS = 30_000;
+export const RATE_LIMIT_RETRY_AFTER_CAP_MS = 10_000;
 
 /**
  * Whether this failure is a transient provider rate limit worth retrying on
@@ -180,6 +216,27 @@ export interface RateLimitRetryInfo {
   error: unknown;
 }
 
+export interface RateLimitRetryOptions {
+  canRetry?: () => boolean;
+  sleep?: (ms: number) => Promise<void>;
+  onRetry?: (info: RateLimitRetryInfo) => void;
+  /**
+   * Absolute deadline (epoch ms) for the whole reply. A retry is skipped
+   * when the backoff plus a minimum useful attempt would cross it.
+   * `deadline` is accepted as an alias for `deadlineMs`.
+   */
+  deadlineMs?: number;
+  deadline?: number;
+  /** Clock override for tests; either a function or a fixed epoch-ms value. */
+  now?: (() => number) | number;
+  /**
+   * Minimum time the retried attempt itself needs after the backoff.
+   * Defaults to MIN_CHAT_ATTEMPT_MS. `minAttempt` is an alias.
+   */
+  minAttemptMs?: number;
+  minAttempt?: number;
+}
+
 /**
  * Run `attempt`, retrying the same call after a rate-limit failure with
  * backoff (RATE_LIMIT_RETRY_DELAYS_MS) before rethrowing. Non-429 errors and
@@ -188,14 +245,15 @@ export interface RateLimitRetryInfo {
  */
 export async function withRateLimitRetries<T>(
   attempt: (attemptIndex: number) => Promise<T>,
-  options: {
-    canRetry?: () => boolean;
-    sleep?: (ms: number) => Promise<void>;
-    onRetry?: (info: RateLimitRetryInfo) => void;
-  } = {}
+  options: RateLimitRetryOptions = {}
 ): Promise<T> {
   const sleep = options.sleep ??
     ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = options.deadlineMs ?? options.deadline;
+  const minAttemptMs = options.minAttemptMs ?? options.minAttempt ?? MIN_CHAT_ATTEMPT_MS;
+  const nowMs = (): number =>
+    typeof options.now === "function" ? options.now() :
+    typeof options.now === "number" ? options.now : Date.now();
   for (let attemptIndex = 0; ; attemptIndex++) {
     try {
       return await attempt(attemptIndex);
@@ -207,6 +265,16 @@ export async function withRateLimitRetries<T>(
         throw error;
       }
       const delayMs = rateLimitRetryDelayMs(error, retryIndex);
+      if (deadline !== undefined) {
+        const remainingMs = deadline - nowMs();
+        const minimumMs = Number.isFinite(minAttemptMs) && minAttemptMs > 0 ? minAttemptMs : 0;
+        // Do not sleep away the last useful attempt window: if the backoff
+        // plus a minimum attempt does not fit, surface the 429 immediately
+        // so the caller can fall back (or finish) inside the same budget.
+        if (Number.isNaN(remainingMs) || delayMs + minimumMs > remainingMs) {
+          throw error;
+        }
+      }
       options.onRetry?.({ retry: retryIndex + 1, delayMs, error });
       await sleep(delayMs);
     }
@@ -312,30 +380,32 @@ function getFinishReason(choice: Record<string, unknown> | undefined, root: Reco
   return value ?? "";
 }
 
-function getReasoningText(message: Record<string, unknown> | undefined): string {
-  if (!message) return "";
+/**
+ * Whether hidden reasoning is present. Only a boolean is kept: the full
+ * reasoning text is never retained, copied, or joined, it only distinguishes
+ * "ran out of tokens while reasoning" from a genuinely empty reply.
+ */
+function hasReasoningText(message: Record<string, unknown> | undefined): boolean {
+  if (!message) return false;
   for (const key of ["reasoning_content", "reasoning", "thinking"]) {
     const value = message[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-    if (Array.isArray(value)) {
-      const joined = getText(value);
-      if (joined) return joined;
-    }
+    if (typeof value === "string" && /\S/.test(value)) return true;
+    if (Array.isArray(value) && value.some((part) => {
+      const item = getObject(part);
+      return !!item && typeof item.text === "string" && /\S/.test(item.text);
+    })) return true;
   }
-  return "";
+  return false;
 }
 
-function getThinkingBlockText(content: unknown): string {
-  if (!Array.isArray(content)) return "";
-  for (const part of content) {
+function hasThinkingBlock(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some((part) => {
     const item = getObject(part);
-    if (!item) continue;
-    if ((item.type === "thinking" || item.type === "reasoning") &&
-        typeof item.thinking === "string" && item.thinking.trim()) {
-      return item.thinking.trim();
-    }
-  }
-  return "";
+    return !!item &&
+      (item.type === "thinking" || item.type === "reasoning") &&
+      typeof item.thinking === "string" && /\S/.test(item.thinking);
+  });
 }
 
 function getReasoningTokenCount(root: Record<string, unknown>): number {
@@ -405,19 +475,24 @@ function getResponsesText(root: Record<string, unknown>): string {
   return parts.join("").trim();
 }
 
-function getResponsesReasoning(root: Record<string, unknown>): string {
+/** Boolean-only Responses reasoning detection; summary text is not retained. */
+function hasResponsesReasoning(root: Record<string, unknown>): boolean {
   const output = Array.isArray(root.output) ? root.output : [];
   for (const item of output) {
     const entry = getObject(item);
     if (!entry || entry.type !== "reasoning") continue;
     const summary = Array.isArray(entry.summary) ? entry.summary : [];
-    const text = summary.map((part) => {
+    if (summary.some((part) => {
       const block = getObject(part);
-      return block && typeof block.text === "string" ? block.text : "";
-    }).filter(Boolean).join("\n").trim();
-    if (text) return text;
+      return !!block && typeof block.text === "string" && /\S/.test(block.text);
+    })) return true;
+    const content = Array.isArray(entry.content) ? entry.content : [];
+    if (content.some((part) => {
+      const block = getObject(part);
+      return !!block && typeof block.text === "string" && /\S/.test(block.text);
+    })) return true;
   }
-  return "";
+  return false;
 }
 
 function parseChatPayload(
@@ -434,11 +509,11 @@ function parseChatPayload(
 
   let text = "";
   let finishReason = "";
-  let reasoning = "";
+  let hasReasoning = false;
   if (provider === "anthropic") {
     text = getText(root.content);
     finishReason = getFinishReason(undefined, root);
-    reasoning = getThinkingBlockText(root.content);
+    hasReasoning = hasThinkingBlock(root.content);
   } else if (provider === "cloudflare") {
     const result = getObject(root.result);
     if (typeof result?.response === "string") {
@@ -451,7 +526,7 @@ function parseChatPayload(
       const message = getObject(first?.message);
       const responseObj = getObject(result?.response);
       finishReason = getFinishReason(first, root);
-      reasoning = getReasoningText(message);
+      hasReasoning = hasReasoningText(message);
       text = getText(message?.content) ||
         (typeof responseObj?.content === "string" ? responseObj.content : "") ||
         (typeof result?.output_text === "string" ? result.output_text : "");
@@ -463,19 +538,19 @@ function parseChatPayload(
     }
     const incomplete = getObject(root.incomplete_details);
     finishReason = typeof incomplete?.reason === "string" ? incomplete.reason : "";
-    reasoning = getResponsesReasoning(root);
+    hasReasoning = hasResponsesReasoning(root);
     text = getResponsesText(root);
   } else {
     const choices = Array.isArray(root.choices) ? root.choices : [];
     const first = getObject(choices[0]);
     const message = getObject(first?.message);
     finishReason = getFinishReason(first, root);
-    reasoning = getReasoningText(message);
+    hasReasoning = hasReasoningText(message);
     text = getText(message?.content);
   }
 
   if (!text) {
-    throwReasoningOrEmpty(finishReason, !!reasoning, getReasoningTokenCount(root));
+    throwReasoningOrEmpty(finishReason, hasReasoning, getReasoningTokenCount(root));
   }
   return { text, ...getUsage(root) };
 }
@@ -502,7 +577,9 @@ function getDeltaReasoningText(delta: Record<string, unknown>): string {
 
 interface StreamAccumulator {
   text: string;
-  reasoning: string;
+  /** Reasoning is counted, never retained: only its presence/length matter. */
+  reasoningChars: number;
+  hasReasoning: boolean;
   finishReason: string;
   reasoningTokens: number;
   inputTokens?: number;
@@ -542,7 +619,8 @@ function applyStreamChunk(payload: unknown, state: StreamAccumulator): void {
     if ((root.type === "response.reasoning_summary_text.delta" ||
          root.type === "response.reasoning_text.delta") &&
         typeof root.delta === "string" && root.delta) {
-      state.reasoning += root.delta;
+      state.reasoningChars += root.delta.length;
+      state.hasReasoning = true;
       invokeStreamCallback(state.onReasoning, root.delta);
       return;
     }
@@ -560,7 +638,7 @@ function applyStreamChunk(payload: unknown, state: StreamAccumulator): void {
         if (finalReasoningTokens > 0) state.reasoningTokens = finalReasoningTokens;
         const incomplete = getObject(response.incomplete_details);
         if (typeof incomplete?.reason === "string") state.finishReason = incomplete.reason;
-        if (!state.reasoning) state.reasoning = getResponsesReasoning(response);
+        if (!state.hasReasoning && hasResponsesReasoning(response)) state.hasReasoning = true;
         // Some gateways send no deltas, only the completed response object.
         if (!state.text) {
           const finalText = getResponsesText(response);
@@ -588,7 +666,8 @@ function applyStreamChunk(payload: unknown, state: StreamAccumulator): void {
   // Reasoning tokens stay hidden: they are reported to onReasoning and never appended to text.
   const reasoning = getDeltaReasoningText(source);
   if (reasoning) {
-    state.reasoning += reasoning;
+    state.reasoningChars += reasoning.length;
+    state.hasReasoning = true;
     invokeStreamCallback(state.onReasoning, reasoning);
   }
   const content = extractDeltaText(source.content);
@@ -600,7 +679,7 @@ function applyStreamChunk(payload: unknown, state: StreamAccumulator): void {
 
 // Returns true when the [DONE] sentinel is reached.
 function processSseLine(line: string, state: StreamAccumulator): boolean {
-  const normalized = line.replace(/\r$/, "");
+  const normalized = line.replace(/\r$/, "").trimStart();
   if (!normalized.trim() || normalized.startsWith(":")) return false;
   if (!normalized.startsWith("data:")) return false;
   let data = normalized.slice(5);
@@ -628,44 +707,342 @@ function looksLikeSseText(text: string): boolean {
   return /(?:^|\n)\s*(?:data|event):/.test(text.slice(0, 2048)) && text.includes("data:");
 }
 
-async function readSseResponse(
-  body: ReadableStream<Uint8Array>,
-  state: StreamAccumulator,
-  onActivity: () => void
-): Promise<void> {
-  const reader = body.getReader();
+function providerBodyTooLargeError(): Error {
+  // Keep the "unreadable response" wording: shouldTryFallback() treats it as
+  // a transient provider failure rather than a permanent bad request.
+  return new Error("The provider returned an unreadable response (body too large).");
+}
+
+interface BoundedBody {
+  text: string;
+  truncated: boolean;
+}
+
+/**
+ * Read a response body with a hard byte cap. Reading stops (and the stream
+ * is cancelled) as soon as the cap is exceeded, so neither an error body nor
+ * a success body can grow Worker memory without bound. For error bodies the
+ * capped prefix is returned for message extraction; success callers treat
+ * `truncated` as an unreadable response.
+ */
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  onActivity?: () => void
+): Promise<BoundedBody> {
+  if (!response.body) {
+    const raw = await response.text();
+    const byteLength = raw.length > maxBytes
+      ? raw.length
+      : new TextEncoder().encode(raw).length;
+    return byteLength > maxBytes
+      ? { text: raw.slice(0, maxBytes), truncated: true }
+      : { text: raw, truncated: false };
+  }
+  const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let done = false;
+  let text = "";
+  let totalBytes = 0;
+  let truncated = false;
   try {
-    while (!done) {
+    for (;;) {
       const chunk = await reader.read();
-      if (chunk.done) {
-        buffer += decoder.decode();
-        if (buffer.trim()) processSseLine(buffer, state);
+      if (chunk.done) break;
+      onActivity?.();
+      const value = chunk.value;
+      if (totalBytes + value.byteLength > maxBytes) {
+        const allowed = Math.max(0, maxBytes - totalBytes);
+        if (allowed > 0) text += decoder.decode(value.subarray(0, allowed));
+        truncated = true;
+        try {
+          await reader.cancel();
+        } catch {
+          // The stream may already be closed or errored.
+        }
         break;
       }
-      onActivity();
-      buffer += decoder.decode(chunk.value, { stream: true });
-      let newlineIndex = buffer.indexOf("\n");
-      while (newlineIndex >= 0) {
-        const line = buffer.slice(0, newlineIndex);
-        buffer = buffer.slice(newlineIndex + 1);
-        if (processSseLine(line, state)) {
-          done = true;
-          break;
-        }
-        onActivity();
-        newlineIndex = buffer.indexOf("\n");
-      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
     }
-  } finally {
+    if (!truncated) text += decoder.decode();
+    return { text, truncated };
+  } catch (error) {
     try {
       await reader.cancel();
     } catch {
-      // The stream may already be closed or errored.
+      // Preserve the original read/abort error.
+    }
+    throw error;
+  }
+}
+
+/** Best-effort `"message": "..."` extraction from a capped error-body prefix. */
+function extractProviderErrorMessage(raw: string): string {
+  const match = /"message"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(raw.slice(0, PROVIDER_ERROR_BODY_MAX_BYTES));
+  if (!match) return "";
+  try {
+    const parsed: unknown = JSON.parse('"' + match[1] + '"');
+    return typeof parsed === "string" ? parsed : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Build the HTTP error for a non-2xx provider response from a capped body
+ * read. A truncated/oversized error body still yields the status (and the
+ * provider message when it appears in the capped prefix), never an
+ * unbounded read. Retry-After is attached for the rate-limit retry logic.
+ */
+async function readProviderHttpError(
+  response: Response,
+  onActivity?: () => void,
+  shouldPropagateReadError?: (error: unknown) => boolean
+): Promise<Error> {
+  let raw = "";
+  try {
+    raw = (await readBoundedResponseText(response, PROVIDER_ERROR_BODY_MAX_BYTES, onActivity)).text;
+  } catch (error) {
+    if (shouldPropagateReadError?.(error)) throw error;
+    raw = "";
+  }
+  if (raw.trim()) {
+    try {
+      const payload: unknown = JSON.parse(raw);
+      return withRetryAfter(new Error(getProviderError(payload, response.status)), response.headers);
+    } catch {
+      const message = extractProviderErrorMessage(raw);
+      if (message) {
+        return withRetryAfter(
+          new Error("HTTP " + response.status + ": " + message.slice(0, 330)),
+          response.headers
+        );
+      }
     }
   }
+  return withRetryAfter(
+    new Error("Provider returned HTTP " + response.status + "."),
+    response.headers
+  );
+}
+
+type StreamingBodyKind = "sse" | "json" | "other" | "unknown";
+
+/**
+ * Classify a streamed success body from its first bytes, ignoring the
+ * declared content-type: gateways routinely label SSE as text/plain (or
+ * JSON as text/event-stream), and the body itself is the only truth.
+ * "unknown" means more bytes are needed (only whitespace or a partial
+ * SSE field name so far).
+ */
+function classifyStreamingBodyPrefix(text: string): StreamingBodyKind {
+  const stripped = text.replace(/^\uFEFF/, "").trimStart();
+  if (!stripped) return "unknown";
+  if (stripped.startsWith("{") || stripped.startsWith("[")) return "json";
+  if (stripped.startsWith(":")) return "sse";
+  if (/^(?:data|event|id|retry):/.test(stripped)) return "sse";
+  const lower = stripped.toLowerCase();
+  if (["data:", "event:", "id:", "retry:"].some((field) => field.startsWith(lower))) {
+    return "unknown";
+  }
+  return "other";
+}
+
+/**
+ * Read a streamed success body live, whatever its content-type claims.
+ * SSE is parsed line-by-line as chunks arrive (deltas fire before the body
+ * ends); a plain JSON body is buffered under the same byte cap and parsed
+ * at the end. Returns the parsed result for JSON, or null when SSE was
+ * accumulated into `state`.
+ */
+async function readStreamingSuccessBody(
+  response: Response,
+  provider: string,
+  state: StreamAccumulator,
+  onActivity: () => void
+): Promise<ChatCompletionResult | null> {
+  const finishBuffered = (raw: string): ChatCompletionResult | null => {
+    if (looksLikeSseText(raw)) {
+      processSseText(raw, state);
+      return null;
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(raw);
+    } catch {
+      throw new Error("The provider returned an unreadable response.");
+    }
+    // The provider ignored stream:true and answered with a plain JSON completion.
+    return parseChatPayload(provider, payload, true, response.status);
+  };
+
+  if (!response.body) {
+    const { text, truncated } = await readBoundedResponseText(
+      response, PROVIDER_RESPONSE_BODY_MAX_BYTES, onActivity
+    );
+    if (truncated) throw providerBodyTooLargeError();
+    return finishBuffered(text);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let mode: StreamingBodyKind = "unknown";
+  let pending = "";
+  let sseBuffer = "";
+  let bufferedText = "";
+  let totalBytes = 0;
+  let sawDone = false;
+  let reachedEof = false;
+
+  const processCompleteSseLines = (): void => {
+    let newlineIndex = sseBuffer.indexOf("\n");
+    while (newlineIndex >= 0 && !sawDone) {
+      const line = sseBuffer.slice(0, newlineIndex);
+      sseBuffer = sseBuffer.slice(newlineIndex + 1);
+      if (processSseLine(line, state)) sawDone = true;
+      onActivity();
+      newlineIndex = sseBuffer.indexOf("\n");
+    }
+  };
+
+  const feed = (textChunk: string): void => {
+    if (!textChunk || sawDone) return;
+    if (mode === "unknown") {
+      pending += textChunk;
+      const kind = classifyStreamingBodyPrefix(pending);
+      if (kind === "unknown") {
+        // Only whitespace / a partial field name so far. Bound the sniffing
+        // window; anything longer is buffered and judged at the end.
+        if (pending.length <= 8192) return;
+        mode = "other";
+        bufferedText = pending;
+        pending = "";
+        return;
+      }
+      mode = kind;
+      if (kind === "sse") {
+        sseBuffer = pending;
+      } else {
+        bufferedText = pending;
+      }
+      pending = "";
+    } else if (mode === "sse") {
+      sseBuffer += textChunk;
+    } else {
+      bufferedText += textChunk;
+    }
+    if (mode === "sse") processCompleteSseLines();
+  };
+
+  try {
+    while (!sawDone) {
+      const chunk = await reader.read();
+      if (chunk.done) {
+        reachedEof = true;
+        feed(decoder.decode());
+        break;
+      }
+      onActivity();
+      totalBytes += chunk.value.byteLength;
+      if (totalBytes > PROVIDER_RESPONSE_BODY_MAX_BYTES) {
+        throw providerBodyTooLargeError();
+      }
+      feed(decoder.decode(chunk.value, { stream: true }));
+    }
+  } finally {
+    if (!reachedEof) {
+      try {
+        await reader.cancel();
+      } catch {
+        // The stream may already be closed or errored.
+      }
+    }
+  }
+
+  // `mode` is mutated inside the feed closure; read it back through a
+  // widened binding so control-flow narrowing does not pin it to "unknown".
+  const finalMode = mode as StreamingBodyKind;
+  if (finalMode === "sse") {
+    if (!sawDone && sseBuffer.trim()) processSseLine(sseBuffer, state);
+    return null;
+  }
+  return finishBuffered(finalMode === "unknown" ? pending : bufferedText);
+}
+
+/**
+ * Whether the user explicitly asked for JSON-formatted output. Merely
+ * mentioning JSON ("What is JSON?", "این JSON چیه؟", code that parses JSON)
+ * must not force `json_object` mode; only an explicit output/format request
+ * in English or Persian does.
+ */
+export function isExplicitJsonOutputRequest(text: string): boolean {
+  const normalized = String(text ?? "")
+    .toLowerCase()
+    .replace(/ي/g, "ی")
+    .replace(/ك/g, "ک")
+    .replace(/[\u200c\u0640]/g, " ")
+    .replace(/[\u064b-\u0652]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!normalized) return false;
+
+  const json = "(?:json|جیسون)";
+  // Questions about JSON / code help ("How do I return JSON from my API?")
+  // are not output-format requests, unless the user also directly tells
+  // this assistant how to reply ("Explain X and reply in JSON format").
+  const addressedReply =
+    /\b(?:reply|respond|answer)\b[^.!?\n]{0,60}?\b(?:in|as)\s+(?:a\s+|an\s+)?(?:valid\s+)?json\b/.test(normalized) ||
+    new RegExp("(?:پاسخ|جواب)[^.!؟\\n]{0,40}?(?:در قالب|به صورت|با فرمت|به فرمت)\\s+" + json + "(?=$|[\\s،,.!?؟:؛;])").test(normalized);
+  const questionAboutJson =
+    /^(?:what|why|how|explain|describe|define)\b/.test(normalized) ||
+    /\b(?:what is|how do i|how to|difference between)\b[^.!?\n]{0,60}?\bjson\b/.test(normalized) ||
+    (/(?:^|\s)(?:چیه|چیست|یعنی چه)(?:\s|$)/.test(normalized) &&
+      (normalized.includes("json") || normalized.includes("جیسون")));
+  if (questionAboutJson && !addressedReply) return false;
+
+  // Strong, direct instructions to this assistant.
+  const directPatterns = [
+    // reply/respond/answer/output ... in/as JSON (format/object/...)
+    new RegExp("\\b(?:reply|respond|answer|output|return|format)\\b[^.!?\\n]{0,60}?\\b(?:in|as)\\s+(?:a\\s+|an\\s+)?(?:valid\\s+)?json(?:\\s+(?:format|object|output|response))?\\b"),
+    // return/output/give/provide/send (only/me) JSON (object/format/...)
+    /\b(?:return|output|give|provide|send|produce|generate)\s+(?:me\s+|us\s+)?(?:only\s+)?(?:a\s+|an\s+)?(?:valid\s+)?json(?:\s+(?:format|object|output|response))?\b/,
+    // verb ... JSON format/object/output/response
+    /\b(?:reply|respond|answer|output|return|give|provide|send|use|want|need)\b[^.!?\n]{0,60}?\bjson\s+(?:format|object|output|response)\b/,
+    /\bonly\s+(?:a\s+|an\s+)?(?:valid\s+)?json(?:\s+(?:format|object|output|response))?\b/,
+    /\bjson\s+(?:format|object|output|response)?\s*only\b/,
+    /\b(?:answer|response|output|result)\s+(?:must|should|needs to|has to)\s+be\s+(?:in\s+)?(?:a\s+|an\s+)?(?:valid\s+)?json\b/,
+    /\b(?:convert|transform|turn)\b[^.!?\n]{0,80}?\b(?:to|into)\s+json\b/,
+    /\bin\s+json\s+format\b/,
+    /\b(?:reply|respond|answer)\s+with\s+(?:a\s+|an\s+)?(?:valid\s+)?json\b/,
+    /\bjson\s+(?:format|object|output|response)\s+please\b/,
+    /\b(?:want|need)\s+(?:only\s+)?(?:a\s+|an\s+)?json\s*(?:only|please|with\b|for\b|$)/,
+    // Persian: پاسخ/خروجی در قالب یا به صورت JSON ...
+    new RegExp("(?:پاسخ|جواب|خروجی|نتیجه)[^.!؟\\n]{0,40}?(?:در قالب|به صورت|با فرمت|به فرمت|قالب|فرمت)\\s+" + json + "(?=$|[\\s،,.!?؟:؛;])"),
+    new RegExp("(?:در قالب|به صورت|با فرمت|به فرمت)\\s+" + json + "[^.!؟\\n]{0,40}?(?:بده|بفرست|برگردان|پاسخ|خروجی|باشه|باشد|استفاده کن)"),
+    // فقط JSON / خروجی JSON بده / JSON برگردان ...
+    new RegExp("فقط\\s+" + json + "(?=$|[\\s،,.!?؟:؛;])"),
+    new RegExp("(?:پاسخ|جواب|خروجی|نتیجه)\\s+" + json + "\\s*(?:بده|بفرست|برگردان|می خواهم|می خوام|میخوام|باشه|باشد|لطفا|لطفاً)"),
+    new RegExp(json + "\\s*(?:می خواهم|می خوام|میخوام)(?=$|[\\s،,.!?؟:؛;])"),
+    new RegExp("(?:^|[،,؛;]\\s*)" + json + "\\s+(?:بده|بفرست|برگردان)(?=$|[\\s،,.!?؟:؛;])"),
+    // به JSON تبدیل کن / پاسخ را JSON کن
+    new RegExp("به\\s+" + json + "\\s+تبدیل\\s*(?:کن|کنید)?"),
+    new RegExp("تبدیل[^.!؟\\n]{0,40}?به\\s+" + json + "(?=$|[\\s،,.!?؟:؛;])"),
+    new RegExp("(?:پاسخ|جواب|خروجی|نتیجه)\\s+را\\s+" + json + "\\s+کن"),
+    // قالب/فرمت JSON بده/استفاده کن
+    new RegExp("(?:قالب|فرمت)\\s+" + json + "\\s*(?:بده|بفرست|استفاده کن|باشه|باشد|لطفا|لطفاً)"),
+    // Explicit structured-output request (not merely mentioning it).
+    /\b(?:give|provide|return|output|respond|use|want|need)\b[^.!?\n]{0,60}?\bstructured\s+(?:json\s+)?output\b/,
+    /خروجی\s+ساختاریافته\s*(?:بده|بفرست|برگردان|می خواهم|می خوام|میخوام|باشه|باشد|لطفا|لطفاً)/,
+    /به صورت\s+ساختاریافته\s+(?:پاسخ|جواب|خروجی)/
+  ];
+  if (directPatterns.some((pattern) => pattern.test(normalized))) return true;
+
+  const weakerPatterns = [
+    // "..., in JSON" as a trailing format instruction.
+    /(?:^|[,;]\s*)(?:in|as)\s+(?:a\s+)?json\s*[.!]?$/,
+    /\bstructured\s+(?:json\s+)?output\s+(?:only|please)\b/
+  ];
+  return weakerPatterns.some((pattern) => pattern.test(normalized));
 }
 
 async function generateTextReplyOnce(
@@ -791,26 +1168,14 @@ async function generateTextReplyOnce(
     const usesNewTokenLimit = provider === "openai" && /^(gpt-5|gpt-6|o1|o3|o4)/i.test(modelId);
     const supportsGroqReasoning = provider === "groq" && /qwen3\.8-27b/i.test(modelId);
     const lastTurn = history.at(-1);
-    const wantsJson = !!lastTurn &&
-      /(?:\bjson\b|جیسون|خروجی\s+ساختاریافته)/i.test(lastTurn.content);
-    const messages = [
-      { role: "system", content: systemPrompt },
-      ...history.map((turn) => ({
-        role: turn.role,
-        content: turn.attachments?.length
-          ? [
-              ...(turn.content ? [{ type: "text", text: turn.content }] : []),
-              ...turn.attachments.map((attachment) => openAiAttachmentPart({
-                kind: attachment.kind ?? "image",
-                mimeType: attachment.mimeType,
-                dataBase64: attachment.dataBase64,
-                fileName: attachment.fileName
-              }))
-            ]
-          : turn.content
-      }))
-    ];
+    // Only an explicit JSON output/format request from the user enables
+    // json_object mode; merely mentioning JSON must not.
+    const wantsJson = !!lastTurn && lastTurn.role === "user" &&
+      isExplicitJsonOutputRequest(lastTurn.content);
     if (useResponses) {
+      // Responses requests build only `input`: the legacy chat/completions
+      // `messages` array (and its attachment conversion, which duplicates
+      // every base64 payload) is never constructed for this format.
       body = {
         model: modelId,
         input: [
@@ -835,6 +1200,23 @@ async function generateTextReplyOnce(
         ...(wantsJson ? { text: { format: { type: "json_object" } } } : {})
       };
     } else {
+      const messages = [
+        { role: "system", content: systemPrompt },
+        ...history.map((turn) => ({
+          role: turn.role,
+          content: turn.attachments?.length
+            ? [
+                ...(turn.content ? [{ type: "text", text: turn.content }] : []),
+                ...turn.attachments.map((attachment) => openAiAttachmentPart({
+                  kind: attachment.kind ?? "image",
+                  mimeType: attachment.mimeType,
+                  dataBase64: attachment.dataBase64,
+                  fileName: attachment.fileName
+                }))
+              ]
+            : turn.content
+        }))
+      ];
       body = {
         model: modelId,
         messages,
@@ -861,6 +1243,8 @@ async function generateTextReplyOnce(
   }
 
   if (!wantsStream) {
+    const isAbortError = (error: unknown): boolean =>
+      error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
     let response: Response;
     try {
       response = await fetch(url, {
@@ -868,15 +1252,35 @@ async function generateTextReplyOnce(
         headers,
         body: JSON.stringify(body),
         redirect: "manual",
-        signal: AbortSignal.timeout(timeoutMs ?? CHAT_JSON_TIMEOUT_MS)
+        signal: AbortSignal.timeout(cappedTimeoutMs(timeoutMs, CHAT_JSON_TIMEOUT_MS))
       });
-    } catch {
+    } catch (error) {
+      if (isAbortError(error)) throw new Error(STREAM_TOTAL_ERROR);
       throw new Error("The provider could not be reached. Please try again.");
     }
 
+    if (!response.ok) {
+      try {
+        throw await readProviderHttpError(response, undefined, isAbortError);
+      } catch (error) {
+        if (isAbortError(error)) throw new Error(STREAM_TOTAL_ERROR);
+        throw error;
+      }
+    }
+
+    let raw: string;
+    try {
+      const bounded = await readBoundedResponseText(response, PROVIDER_RESPONSE_BODY_MAX_BYTES);
+      if (bounded.truncated) throw providerBodyTooLargeError();
+      raw = bounded.text;
+    } catch (error) {
+      if (isAbortError(error)) throw new Error(STREAM_TOTAL_ERROR);
+      if (error instanceof Error && /body too large/.test(error.message)) throw error;
+      throw new Error("The provider returned an unreadable response.");
+    }
     let payload: unknown;
     try {
-      payload = await response.json();
+      payload = JSON.parse(raw);
     } catch {
       throw new Error("The provider returned an unreadable response.");
     }
@@ -887,8 +1291,8 @@ async function generateTextReplyOnce(
     }
   }
 
-  const idleTimeoutMs = streamOptions?.idleTimeoutMs ?? STREAM_IDLE_TIMEOUT_MS;
-  const totalTimeoutMs = streamOptions?.totalTimeoutMs ?? CHAT_TOTAL_TIMEOUT_MS;
+  const idleTimeoutMs = cappedTimeoutMs(streamOptions?.idleTimeoutMs, STREAM_IDLE_TIMEOUT_MS);
+  const totalTimeoutMs = cappedTimeoutMs(streamOptions?.totalTimeoutMs, CHAT_TOTAL_TIMEOUT_MS);
   const controller = new AbortController();
   let abortReason: "idle" | "total" | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -907,7 +1311,8 @@ async function generateTextReplyOnce(
 
   const state: StreamAccumulator = {
     text: "",
-    reasoning: "",
+    reasoningChars: 0,
+    hasReasoning: false,
     finishReason: "",
     reasoningTokens: 0,
     onReasoning: streamOptions?.onReasoning,
@@ -932,53 +1337,22 @@ async function generateTextReplyOnce(
     armIdleTimer();
 
     if (!response.ok) {
-      let payload: unknown;
-      try {
-        const raw = await response.text();
-        try {
-          payload = JSON.parse(raw);
-        } catch {
-          payload = undefined;
-        }
-      } catch {
-        payload = undefined;
-      }
-      if (payload !== undefined) {
-        throw withRetryAfter(new Error(getProviderError(payload, response.status)), response.headers);
-      }
-      throw withRetryAfter(
-        new Error("Provider returned HTTP " + response.status + "."), response.headers
+      throw await readProviderHttpError(
+        response,
+        armIdleTimer,
+        () => abortReason !== null
       );
     }
 
-    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-    if (contentType.includes("text/event-stream") && response.body) {
-      await readSseResponse(response.body, state, armIdleTimer);
-    } else {
-      let raw: string;
-      try {
-        raw = await response.text();
-      } catch {
-        throw new Error("The provider returned an unreadable response.");
-      }
-      armIdleTimer();
-      if (looksLikeSseText(raw)) {
-        processSseText(raw, state);
-      } else {
-        let payload: unknown;
-        try {
-          payload = JSON.parse(raw);
-        } catch {
-          throw new Error("The provider returned an unreadable response.");
-        }
-        // The provider ignored stream:true and answered with a plain JSON completion.
-        return parseChatPayload(provider, payload, true, response.status);
-      }
-    }
+    // Content-Type is not trusted: SSE labelled text/plain is parsed live,
+    // and a JSON body labelled text/event-stream is read as JSON. Both are
+    // byte-capped inside readStreamingSuccessBody.
+    const jsonResult = await readStreamingSuccessBody(response, provider, state, armIdleTimer);
+    if (jsonResult) return jsonResult;
 
     const finalText = state.text.trim();
     if (!finalText) {
-      throwReasoningOrEmpty(state.finishReason, state.reasoning.length > 0, state.reasoningTokens);
+      throwReasoningOrEmpty(state.finishReason, state.hasReasoning || state.reasoningChars > 0, state.reasoningTokens);
     }
     return {
       text: finalText,
@@ -1032,13 +1406,45 @@ export async function generateTextReply(
         }
       }
     : undefined;
-  const run = (format: ChatApiFormat) => generateTextReplyOnce(
+
+  // One shared budget for the first attempt and a possible Responses-format
+  // retry: the retry gets only the time remaining from the original
+  // timeout/total (and the caller's reply deadline, when supplied), never a
+  // fresh full timeout.
+  const startedAt = Date.now();
+  const willStream = streamOptions?.stream === true && !probe &&
+    provider !== "anthropic" && provider !== "cloudflare" && supportsStreamingChat(provider);
+  let initialBudgetMs = willStream
+    ? Math.min(
+        cappedTimeoutMs(streamOptions?.totalTimeoutMs, CHAT_TOTAL_TIMEOUT_MS),
+        timeoutMs === undefined
+          ? CHAT_TOTAL_TIMEOUT_MS
+          : cappedTimeoutMs(timeoutMs, CHAT_TOTAL_TIMEOUT_MS)
+      )
+    : cappedTimeoutMs(timeoutMs, CHAT_JSON_TIMEOUT_MS);
+  const externalDeadline = apiOptions?.deadlineMs ?? apiOptions?.deadline;
+  if (externalDeadline !== undefined && Number.isFinite(externalDeadline)) {
+    initialBudgetMs = Math.min(initialBudgetMs, Math.max(0, externalDeadline - startedAt));
+  }
+  const attemptDeadline = startedAt + initialBudgetMs;
+
+  const run = (format: ChatApiFormat, budgetMs: number) => generateTextReplyOnce(
     provider, baseUrl, apiKey, modelId, history, language, maxOutputTokens,
-    timeoutMs, reasoningEffort, probe, supportsImageInput, guardedStreamOptions,
+    budgetMs, reasoningEffort, probe, supportsImageInput,
+    guardedStreamOptions && willStream
+      ? {
+          ...guardedStreamOptions,
+          idleTimeoutMs: Math.min(
+            cappedTimeoutMs(guardedStreamOptions.idleTimeoutMs, STREAM_IDLE_TIMEOUT_MS),
+            budgetMs
+          ),
+          totalTimeoutMs: budgetMs
+        }
+      : guardedStreamOptions,
     modelIdentity, format
   );
   try {
-    const result = await run(preferred);
+    const result = await run(preferred, initialBudgetMs);
     return { ...result, apiFormat: preferred };
   } catch (error) {
     if (preferred === "responses" || visibleStreamed ||
@@ -1046,7 +1452,14 @@ export async function generateTextReply(
         !isResponsesRequiredError(error)) {
       throw error;
     }
-    const result = await run("responses");
+    const remainingMs = attemptDeadline - Date.now();
+    // Do not start a new attempt on negligible time. The floor is
+    // MIN_CHAT_ATTEMPT_MS for a full-size attempt, scaled down for a short
+    // budget so an immediate 400 during a ~10s probe still retries with
+    // essentially its whole remaining budget.
+    const minRetryMs = Math.min(MIN_CHAT_ATTEMPT_MS, initialBudgetMs / 4);
+    if (remainingMs <= 0 || remainingMs < minRetryMs) throw error;
+    const result = await run("responses", remainingMs);
     try {
       await apiOptions?.onApiFormatDetected?.("responses");
     } catch (persistError) {

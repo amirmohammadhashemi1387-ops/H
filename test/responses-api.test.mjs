@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { generateTextReply, isResponsesRequiredError } from "../src/chat.ts";
+import { generateTextReply, isExplicitJsonOutputRequest, isResponsesRequiredError } from "../src/chat.ts";
 
 const realFetch = globalThis.fetch;
 test.afterEach(() => { globalThis.fetch = realFetch; });
@@ -51,7 +51,7 @@ test("400 pointing at Responses retries once on /responses and reports the prefe
   const reply = await generateTextReply(
     "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
     [{ role: "user", content: "Reply with exactly: OK" }],
-    "en", 16, 5000, undefined, true, false, undefined, undefined,
+    "en", 16, 10_000, undefined, true, false, undefined, undefined,
     { onApiFormatDetected: async (format) => detected.push(format) }
   );
 
@@ -67,6 +67,8 @@ test("400 pointing at Responses retries once on /responses and reports the prefe
   assert.equal(calls[1].body.max_output_tokens, 16);
   assert.equal(calls[1].body.input[0].role, "system");
   assert.equal(calls[1].body.input[1].content[0].type, "input_text");
+  // Responses requests carry only `input`, never the legacy messages array.
+  assert.equal(calls[1].body.messages, undefined);
 });
 
 test("a stored Responses preference goes straight to /responses with reasoning effort", async () => {
@@ -155,6 +157,7 @@ test("image and file attachments use Responses input_image/input_file parts", as
   );
 
   assert.equal(reply.text, "دیدمش");
+  assert.equal(seenBody.messages, undefined);
   const parts = seenBody.input[1].content;
   assert.equal(parts[0].type, "input_text");
   assert.equal(parts[1].type, "input_image");
@@ -219,4 +222,239 @@ test("Responses failure and incomplete reasoning surface as errors", async () =>
     ),
     /ran out of output tokens/
   );
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("Responses retry spends only the remaining timeout budget, not a fresh timeout", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push(String(url));
+    if (calls.length === 1) {
+      await sleep(150);
+      return jsonResponse({ error: { message: CHINESE_400 } }, 400);
+    }
+    // Second attempt stalls until its abort signal fires.
+    return new Promise((_resolve, reject) => {
+      options.signal.addEventListener("abort", () => {
+        reject(new DOMException("Aborted", "AbortError"));
+      });
+    });
+  };
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    generateTextReply(
+      "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+      [{ role: "user", content: "سلام" }],
+      "fa", 4096, 400, undefined, false, false
+    ),
+    /timed out/
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].endsWith("/responses"));
+  // 150ms first attempt + ~250ms remaining ≈ 400ms total. A fresh 400ms
+  // timeout for the retry would take ~550ms.
+  assert.ok(elapsed >= 330, "elapsed " + elapsed);
+  assert.ok(elapsed < 490, "elapsed " + elapsed);
+});
+
+test("Responses retry spends only the remaining streaming total budget", async () => {
+  const calls = [];
+  globalThis.fetch = async (url, options) => {
+    calls.push(String(url));
+    if (calls.length === 1) {
+      await sleep(150);
+      return jsonResponse({ error: { message: CHINESE_400 } }, 400);
+    }
+    return new Response(new ReadableStream({
+      start(controller) {
+        options.signal.addEventListener("abort", () => {
+          try {
+            controller.error(new DOMException("Aborted", "AbortError"));
+          } catch {
+            // Stream already closed.
+          }
+        });
+      }
+    }), { headers: { "content-type": "text/plain" } });
+  };
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    generateTextReply(
+      "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+      [{ role: "user", content: "سلام" }],
+      "fa", 4096, undefined, undefined, false, false,
+      { stream: true, idleTimeoutMs: 5_000, totalTimeoutMs: 400 }
+    ),
+    /timed out/
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.equal(calls.length, 2);
+  assert.ok(calls[1].endsWith("/responses"));
+  assert.ok(elapsed >= 330, "elapsed " + elapsed);
+  assert.ok(elapsed < 490, "elapsed " + elapsed);
+});
+
+test("no Responses retry starts when only negligible time remains", async () => {
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    await sleep(320);
+    return jsonResponse({ error: { message: CHINESE_400 } }, 400);
+  };
+
+  await assert.rejects(
+    generateTextReply(
+      "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+      [{ role: "user", content: "سلام" }],
+      "fa", 4096, 400, undefined, false, false
+    ),
+    /HTTP 400/
+  );
+  // ~80ms of the 400ms budget remained: too little for a new attempt, so
+  // the original 400 surfaces and /responses is never called.
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].endsWith("/chat/completions"));
+});
+
+test("Responses requests never build the legacy messages attachment conversion", async () => {
+  let dataAccesses = 0;
+  const attachment = { kind: "image", mimeType: "image/png" };
+  Object.defineProperty(attachment, "dataBase64", {
+    enumerable: true,
+    get() {
+      dataAccesses++;
+      return "aGVsbG8=";
+    }
+  });
+  let seenBody;
+  globalThis.fetch = async (_url, options) => {
+    seenBody = JSON.parse(options.body);
+    return jsonResponse({ status: "completed", output_text: "دیدمش" });
+  };
+
+  const reply = await generateTextReply(
+    "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+    [{ role: "user", content: "این چیه؟", attachments: [attachment] }],
+    "fa", 4096, undefined, undefined, false, true, undefined, undefined,
+    { apiFormat: "responses" }
+  );
+
+  assert.equal(reply.text, "دیدمش");
+  assert.equal(seenBody.messages, undefined);
+  assert.equal(seenBody.input[1].content[1].type, "input_image");
+  // The base64 payload was read once, for the Responses part only; building
+  // the legacy messages array as well would have read (and copied) it again.
+  assert.equal(dataAccesses, 1);
+});
+
+test("Responses reasoning in the completed event alone still reports budget exhaustion", async () => {
+  globalThis.fetch = async () => sseResponse([
+    { type: "response.created", response: { id: "resp_3", status: "in_progress" } },
+    {
+      type: "response.completed",
+      response: {
+        id: "resp_3",
+        status: "completed",
+        output: [{
+          type: "reasoning",
+          summary: [{ type: "summary_text", text: "فکر طولانی بدون پاسخ" }]
+        }],
+        usage: { input_tokens: 5, output_tokens: 4096 }
+      }
+    }
+  ]);
+
+  const reasoning = [];
+  const deltas = [];
+  await assert.rejects(
+    generateTextReply(
+      "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+      [{ role: "user", content: "سلام" }],
+      "fa", 4096, undefined, "low", false, false,
+      { stream: true, onDelta: (d) => deltas.push(d), onReasoning: (d) => reasoning.push(d) },
+      undefined,
+      { apiFormat: "responses" }
+    ),
+    /ran out of output tokens while reasoning/
+  );
+  assert.deepEqual(deltas, []);
+  assert.deepEqual(reasoning, []);
+});
+
+test("only an explicit JSON output request enables json_object mode", async () => {
+  const mentionsOnly = [
+    "What is JSON?",
+    "Explain JSON vs XML",
+    "Write Python code that parses JSON",
+    "How do I return JSON from my API?",
+    "این JSON چیه؟",
+    "درباره جیسون توضیح بده",
+    "خروجی ساختاریافته چیست؟"
+  ];
+  for (const text of mentionsOnly) {
+    assert.equal(isExplicitJsonOutputRequest(text), false, text);
+  }
+  const explicit = [
+    "Reply in JSON format with name and age",
+    "Return only a JSON object",
+    "Convert this list to JSON",
+    "Explain gravity and reply in JSON format",
+    "Respond with JSON",
+    "JSON output please",
+    "جواب JSON بده",
+    "JSON می‌خوام",
+    "فقط خروجی JSON بده",
+    "پاسخ را در قالب JSON بفرست",
+    "به صورت جیسون برگردان",
+    "خروجی ساختاریافته بده"
+  ];
+  for (const text of explicit) {
+    assert.equal(isExplicitJsonOutputRequest(text), true, text);
+  }
+
+  const bodies = [];
+  globalThis.fetch = async (_url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return jsonResponse({ status: "completed", output_text: "ok" });
+  };
+  await generateTextReply(
+    "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+    [{ role: "user", content: "What is JSON?" }],
+    "en", 4096, undefined, undefined, false, false, undefined, undefined,
+    { apiFormat: "responses" }
+  );
+  assert.equal(bodies[0].text, undefined);
+
+  await generateTextReply(
+    "custom", "https://provider.example.com/v1", "key", "gpt-6.3-astra",
+    [{ role: "user", content: "فقط خروجی JSON بده" }],
+    "fa", 4096, undefined, undefined, false, false, undefined, undefined,
+    { apiFormat: "responses" }
+  );
+  assert.deepEqual(bodies[1].text, { format: { type: "json_object" } });
+});
+
+test("chat/completions json_object follows the same explicit-request rule", async () => {
+  const bodies = [];
+  globalThis.fetch = async (_url, options) => {
+    bodies.push(JSON.parse(options.body));
+    return jsonResponse({
+      choices: [{ message: { content: "ok" }, finish_reason: "stop" }]
+    });
+  };
+  const groqArgs = (content) => [
+    "groq", "https://api.groq.com/openai/v1", "key", "qwen3.8-27b",
+    [{ role: "user", content }],
+    "en", 4096, 5000, undefined, false, false
+  ];
+
+  await generateTextReply(...groqArgs("What is JSON?"));
+  assert.equal(bodies[0].response_format, undefined);
+
+  await generateTextReply(...groqArgs("Reply in JSON format"));
+  assert.deepEqual(bodies[1].response_format, { type: "json_object" });
 });

@@ -37,9 +37,29 @@ export const CHAT_QUEUE_RETRY_DELAY_SECONDS = 10;
  */
 export const CHAT_UPDATE_STALE_PROCESSING_MS = 120_000;
 export const CHAT_UPDATE_HEARTBEAT_MS = 30_000;
-/** Duplicate deliveries re-check a fresh `processing` row this many times. */
-export const CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS = 8;
+/**
+ * Duplicate deliveries re-check a fresh `processing` row until this queue
+ * attempt. A reply may legitimately take up to ~300s, so the re-check window
+ * must outlast it with margin: retries at attempts 1..15 with a 45s delay
+ * span 15 * 45 = 675s (>600s) before a duplicate is finally acked. The
+ * consumer's wrangler `max_retries` must stay >= this attempt bound.
+ */
+export const CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS = 16;
 export const CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS = 45;
+
+/**
+ * How far the user-visible reply for an update has progressed. Transitions
+ * are monotonic (generated -> sending -> sent, `sent` is final) so a late or
+ * duplicated writer can never move the stage backwards and trick a retry
+ * into sending a second reply.
+ */
+export const CHAT_REPLY_STAGE_GENERATED = "generated";
+export const CHAT_REPLY_STAGE_SENDING = "sending";
+export const CHAT_REPLY_STAGE_SENT = "sent";
+export type ChatReplyStage =
+  | typeof CHAT_REPLY_STAGE_GENERATED
+  | typeof CHAT_REPLY_STAGE_SENDING
+  | typeof CHAT_REPLY_STAGE_SENT;
 
 /** Placeholder origin for continuation links; chat processing never depends on it. */
 export const INTERNAL_QUEUE_ORIGIN = "https://api-getaway.internal";
@@ -279,38 +299,52 @@ export function isValidChatQueuePayload(value: unknown): value is ChatQueuePaylo
   }
 }
 
+function newLeaseToken(): string {
+  return crypto.randomUUID();
+}
+
 async function insertProcessedUpdate(
   db: D1Database,
   updateId: number,
   chatId: number,
   status: string,
+  leaseToken: string | null,
   now: number
 ): Promise<boolean> {
   const inserted = await db.prepare(
-    "INSERT OR IGNORE INTO processed_chat_updates (update_id, chat_id, status, created_at, updated_at) " +
-    "VALUES (?, ?, ?, ?, ?)"
-  ).bind(updateId, chatId, status, now, now).run();
+    "INSERT OR IGNORE INTO processed_chat_updates " +
+    "(update_id, chat_id, status, lease_token, reply_stage, created_at, updated_at) " +
+    "VALUES (?, ?, ?, ?, NULL, ?, ?)"
+  ).bind(updateId, chatId, status, leaseToken, now, now).run();
   return Number(inserted.meta?.changes ?? 0) > 0;
 }
 
 /**
  * Atomically claims an update_id for the synchronous webhook paths (commands,
- * callbacks and setup flows). Returns true only for the delivery that owns
- * processing, so Telegram retries cannot execute a command or button twice.
+ * callbacks and setup flows). Returns the unique lease token only for the
+ * delivery that owns processing (null for a duplicate), so Telegram retries
+ * cannot execute a command or button twice. The owner must pass the token to
+ * markChatUpdateStatus/heartbeatChatUpdate to record the outcome; without it
+ * the row cannot be moved out of `processing`.
  */
 export async function claimWebhookUpdate(
   db: D1Database,
   updateId: number,
   chatId: number,
   now = Date.now()
-): Promise<boolean> {
-  return insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_PROCESSING, now);
+): Promise<string | null> {
+  const leaseToken = newLeaseToken();
+  const inserted = await insertProcessedUpdate(
+    db, updateId, chatId, CHAT_UPDATE_STATUS_PROCESSING, leaseToken, now
+  );
+  return inserted ? leaseToken : null;
 }
 
 /**
  * Reserves an update_id before enqueueing it on CHAT_QUEUE. The queue consumer
- * later promotes `queued` to `processing` atomically when it starts the model
- * call, so a duplicate webhook delivery can never enqueue the same message twice.
+ * later promotes `queued` to `processing` atomically (minting its lease
+ * token then) when it starts the model call, so a duplicate webhook delivery
+ * can never enqueue the same message twice.
  */
 export async function reserveQueuedChatUpdate(
   db: D1Database,
@@ -318,54 +352,169 @@ export async function reserveQueuedChatUpdate(
   chatId: number,
   now = Date.now()
 ): Promise<boolean> {
-  return insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_QUEUED, now);
+  return insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_QUEUED, null, now);
 }
 
 /**
  * Atomically claims a Telegram update_id before the AI model is called.
- * Returns true only for the delivery that owns processing. Duplicate deliveries
- * (already `processing` or `done`) return false; a `queued` row (reserved by the
- * webhook) or a previously `failed` row may be claimed for processing/retry.
+ * Returns a unique lease token only for the delivery that owns processing;
+ * duplicate deliveries (fresh `processing` or `done`) return null. A `queued`
+ * row (reserved by the webhook), a previously `failed` row, or a stale
+ * `processing` row (owner killed, heartbeat stopped) may be claimed, and
+ * every successful claim mints a fresh token so a previous owner can no
+ * longer heartbeat or overwrite the new owner's result. `reply_stage` is
+ * deliberately preserved across claims: if a previous owner already reached
+ * `sending`/`sent`, the consumer must see that and not reply a second time.
  */
 export async function claimChatUpdate(
   db: D1Database,
   updateId: number,
   chatId: number,
   now = Date.now()
-): Promise<boolean> {
-  const inserted = await insertProcessedUpdate(db, updateId, chatId, CHAT_UPDATE_STATUS_PROCESSING, now);
-  if (inserted) return true;
+): Promise<string | null> {
+  const leaseToken = newLeaseToken();
+  const inserted = await insertProcessedUpdate(
+    db, updateId, chatId, CHAT_UPDATE_STATUS_PROCESSING, leaseToken, now
+  );
+  if (inserted) return leaseToken;
 
   const retried = await db.prepare(
-    "UPDATE processed_chat_updates SET status='processing', updated_at=? " +
+    "UPDATE processed_chat_updates SET status='processing', lease_token=?, updated_at=? " +
     "WHERE update_id=? AND status IN ('queued','failed')"
-  ).bind(now, updateId).run();
-  if (Number(retried.meta?.changes ?? 0) > 0) return true;
+  ).bind(leaseToken, now, updateId).run();
+  if (Number(retried.meta?.changes ?? 0) > 0) return leaseToken;
 
   // Reclaim a stale `processing` row: the previous invocation was killed
   // (exceededCpu, eviction) before marking done/failed, and its heartbeat
   // stopped. Without this the queue redelivery is acked as a duplicate and
   // the user's message is silently lost behind a stuck progress message.
   const reclaimed = await db.prepare(
-    "UPDATE processed_chat_updates SET status='processing', updated_at=? " +
+    "UPDATE processed_chat_updates SET status='processing', lease_token=?, updated_at=? " +
     "WHERE update_id=? AND status='processing' AND updated_at<=?"
-  ).bind(now, updateId, now - CHAT_UPDATE_STALE_PROCESSING_MS).run();
+  ).bind(leaseToken, now, updateId, now - CHAT_UPDATE_STALE_PROCESSING_MS).run();
   if (Number(reclaimed.meta?.changes ?? 0) > 0) {
     console.error("Reclaimed stale processing chat update:", updateId);
-    return true;
+    return leaseToken;
   }
-  return false;
+  return null;
 }
 
+/**
+ * Records a status transition for a claimed update. Returns true only when
+ * the row actually changed.
+ *
+ * With a lease token the transition applies only while the row is still
+ * `processing` under that exact token: a heartbeat, `done`, `failed` or
+ * `rate_limited` from a previous owner (after a reclaim minted a new token)
+ * or after a terminal status is a no-op, so a late heartbeat can never
+ * resurrect `done` back to `processing`.
+ *
+ * Without a token only a still-`queued` reservation may be closed out
+ * (`failed` when the queue send failed, `rate_limited` before enqueueing).
+ * A tokenless heartbeat or `done` is always refused, and a tokenless write
+ * can never touch a `processing`/`done` row owned by someone else.
+ */
 export async function markChatUpdateStatus(
   db: D1Database,
   updateId: number,
   status: string,
-  now = Date.now()
-): Promise<void> {
-  await db.prepare(
-    "UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?"
+  now = Date.now(),
+  leaseToken?: string | null
+): Promise<boolean> {
+  if (leaseToken) {
+    const updated = await db.prepare(
+      "UPDATE processed_chat_updates SET status=?, updated_at=? " +
+      "WHERE update_id=? AND status='processing' AND lease_token=?"
+    ).bind(status, now, updateId, leaseToken).run();
+    return Number(updated.meta?.changes ?? 0) > 0;
+  }
+  if (status !== CHAT_UPDATE_STATUS_FAILED && status !== CHAT_UPDATE_STATUS_RATE_LIMITED) {
+    return false;
+  }
+  const updated = await db.prepare(
+    "UPDATE processed_chat_updates SET status=?, updated_at=? " +
+    "WHERE update_id=? AND status='queued'"
   ).bind(status, now, updateId).run();
+  return Number(updated.meta?.changes ?? 0) > 0;
+}
+
+/**
+ * Keeps a live owner's `processing` row fresh so duplicate deliveries never
+ * reclaim it. Only the current lease token may heartbeat, and only from
+ * `processing`: a late heartbeat after `done` (or after a reclaim) changes
+ * nothing. Returns true when the heartbeat landed.
+ */
+export async function heartbeatChatUpdate(
+  db: D1Database,
+  updateId: number,
+  leaseToken: string,
+  now = Date.now()
+): Promise<boolean> {
+  return markChatUpdateStatus(db, updateId, CHAT_UPDATE_STATUS_PROCESSING, now, leaseToken);
+}
+
+/**
+ * Advances the reply stage for an update (generated -> sending -> sent).
+ * Forward jumps are allowed, backwards moves and any move out of `sent` are
+ * refused by the WHERE clause, so concurrent/late writers cannot rewind the
+ * stage. Callers mark `generated` once the reply text exists, `sending`
+ * immediately before the Telegram send, and `sent` right after it succeeds;
+ * the consumer uses the stage to decide whether a retry could double-send.
+ * Returns true only when the stage actually advanced.
+ */
+export async function markChatReplyStage(
+  db: D1Database,
+  updateId: number,
+  stage: ChatReplyStage,
+  now = Date.now()
+): Promise<boolean> {
+  const updated = await db.prepare(
+    "UPDATE processed_chat_updates SET reply_stage=?, updated_at=? " +
+    "WHERE update_id=? AND (reply_stage IS NULL " +
+    "OR (reply_stage='generated' AND ? IN ('sending','sent')) " +
+    "OR (reply_stage='sending' AND ?='sent'))"
+  ).bind(stage, now, updateId, stage, stage).run();
+  return Number(updated.meta?.changes ?? 0) > 0;
+}
+
+/** Current reply stage for an update, or null if none was recorded yet. */
+export async function getChatReplyStage(
+  db: D1Database,
+  updateId: number
+): Promise<ChatReplyStage | null> {
+  const row = await db.prepare(
+    "SELECT reply_stage FROM processed_chat_updates WHERE update_id=?"
+  ).bind(updateId).first<{ reply_stage: string | null }>();
+  const stage = row?.reply_stage;
+  return stage === CHAT_REPLY_STAGE_GENERATED ||
+      stage === CHAT_REPLY_STAGE_SENDING ||
+      stage === CHAT_REPLY_STAGE_SENT
+    ? stage
+    : null;
+}
+
+interface ChatUpdateState {
+  status: string;
+  replyStage: ChatReplyStage | null;
+}
+
+async function readChatUpdateState(
+  db: D1Database,
+  updateId: number
+): Promise<ChatUpdateState | null> {
+  const row = await db.prepare(
+    "SELECT status, reply_stage FROM processed_chat_updates WHERE update_id=?"
+  ).bind(updateId).first<{ status: string; reply_stage: string | null }>();
+  if (!row) return null;
+  const stage = row.reply_stage;
+  return {
+    status: row.status,
+    replyStage: stage === CHAT_REPLY_STAGE_GENERATED ||
+        stage === CHAT_REPLY_STAGE_SENDING ||
+        stage === CHAT_REPLY_STAGE_SENT
+      ? stage
+      : null
+  };
 }
 
 export interface RouteIncomingMessageOptions {
@@ -434,11 +583,17 @@ async function sendRateLimitNotice(
  * rate-limit slot and run synchronously; /image never does — a generation
  * that outlives waitUntil would be killed mid-flight — so the user is told
  * the image queue is unavailable and can retry with a fresh message.
+ *
+ * When the update runs synchronously under a claim, `runSynchronously`
+ * receives the claim's lease token as its second argument so the caller can
+ * record done/failed with markChatUpdateStatus(db, id, status, now, token).
+ * It is null when no claim is held (enqueued work is claimed by the
+ * consumer, and a claim storage error fails open without a token).
  */
 export async function routeIncomingMessage(
   env: Env,
   update: TelegramUpdate,
-  runSynchronously: (update: TelegramUpdate) => void | Promise<void>,
+  runSynchronously: (update: TelegramUpdate, leaseToken: string | null) => void | Promise<void>,
   options: RouteIncomingMessageOptions = {}
 ): Promise<IncomingMessageRoute> {
   const now = () => options.now?.() ?? Date.now();
@@ -471,11 +626,17 @@ export async function routeIncomingMessage(
       // Claim/deduplicate before consuming quota or enqueueing so a Telegram
       // retry of the same update_id is a quiet no-op.
       let claimed = true;
+      // Lease token when this delivery owns `processing` itself (no queue);
+      // a queued reservation has no token until the consumer claims it.
+      let leaseToken: string | null = null;
       if (updateIdValid) {
         try {
-          claimed = env.CHAT_QUEUE
-            ? await reserveQueuedChatUpdate(env.DB, update.update_id, chatId, now())
-            : await claimWebhookUpdate(env.DB, update.update_id, chatId, now());
+          if (env.CHAT_QUEUE) {
+            claimed = await reserveQueuedChatUpdate(env.DB, update.update_id, chatId, now());
+          } else {
+            leaseToken = await claimWebhookUpdate(env.DB, update.update_id, chatId, now());
+            claimed = leaseToken !== null;
+          }
         } catch (error) {
           console.error("Could not claim chat update:", error instanceof Error ? error.message : "unknown error");
         }
@@ -497,7 +658,7 @@ export async function routeIncomingMessage(
       if (rateDecision && !rateDecision.allowed) {
         if (updateIdValid) {
           try {
-            await markChatUpdateStatus(env.DB, update.update_id, CHAT_UPDATE_STATUS_RATE_LIMITED, now());
+            await markChatUpdateStatus(env.DB, update.update_id, CHAT_UPDATE_STATUS_RATE_LIMITED, now(), leaseToken);
           } catch (error) {
             console.error("Could not mark rate-limited update:", error instanceof Error ? error.message : "unknown error");
           }
@@ -543,7 +704,7 @@ export async function routeIncomingMessage(
         // of leaving a stuck "generating" message behind.
         if (updateIdValid) {
           try {
-            await markChatUpdateStatus(env.DB, update.update_id, CHAT_UPDATE_STATUS_FAILED, now());
+            await markChatUpdateStatus(env.DB, update.update_id, CHAT_UPDATE_STATUS_FAILED, now(), leaseToken);
           } catch (error) {
             console.error("Could not mark queue-unavailable update:", error instanceof Error ? error.message : "unknown error");
           }
@@ -564,24 +725,26 @@ export async function routeIncomingMessage(
         // synchronous fallback; if another delivery already claimed it, stop.
         if (updateIdValid) {
           try {
-            const promoted = await claimChatUpdate(env.DB, update.update_id, chatId, now());
-            if (!promoted) return "duplicate";
+            leaseToken = await claimChatUpdate(env.DB, update.update_id, chatId, now());
+            if (!leaseToken) return "duplicate";
           } catch (error) {
             console.error("Could not promote queued chat update:", error instanceof Error ? error.message : "unknown error");
           }
         }
       }
 
-      await runSynchronously(update);
+      await runSynchronously(update, leaseToken);
       return "synchronous";
     }
 
     // Commands, setup flows, groups and other non-queued messages are still
     // deduplicated by update_id before running synchronously.
+    let leaseToken: string | null = null;
     if (updateIdValid) {
       let claimed = true;
       try {
-        claimed = await claimWebhookUpdate(env.DB, update.update_id, chatId, now());
+        leaseToken = await claimWebhookUpdate(env.DB, update.update_id, chatId, now());
+        claimed = leaseToken !== null;
       } catch (error) {
         console.error("Could not claim webhook update:", error instanceof Error ? error.message : "unknown error");
       }
@@ -590,9 +753,11 @@ export async function routeIncomingMessage(
         return "duplicate";
       }
     }
+    await runSynchronously(update, leaseToken);
+    return "synchronous";
   }
 
-  await runSynchronously(update);
+  await runSynchronously(update, null);
   return "synchronous";
 }
 
@@ -629,9 +794,15 @@ export interface ChatQueueBatchSummary {
 
 /**
  * Cloudflare Queue consumer: `max_batch_size = 1`, so each message gets the full
- * 15-minute consumer invocation budget. Each update_id is claimed once; a
- * duplicate delivery is acked without calling the LLM again. Permanent errors
- * are acked so Telegram users do not receive repeated replies.
+ * 15-minute consumer invocation budget. Each update_id is claimed once under a
+ * unique lease token; a duplicate delivery re-checks the row over a window
+ * longer than the maximum reply time instead of acking, so a killed owner is
+ * reclaimed rather than the message being lost. The reply stage decides
+ * retries after a handler error: once `sending`/`sent`, retrying could send
+ * the user a second reply, so only pre-send failures (no stage/`generated`)
+ * are retried, and only once. If recording `done` itself fails, the delivery
+ * is retried (bounded by queue attempts) so the redelivery finishes as a
+ * stage-aware no-op instead of acking over a stuck `processing` row.
  */
 export async function processChatQueueBatch(
   batch: ChatQueueBatchLike<unknown>,
@@ -650,70 +821,164 @@ export async function processChatQueueBatch(
       summary.dropped++;
       continue;
     }
+    const attempts = item.attempts ?? 1;
+    // Retry while queue attempts remain (bounded); ack only at the bound so
+    // a poisoned delivery cannot loop forever.
+    const retryBounded = (delaySeconds = CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS): void => {
+      if (attempts < CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS) item.retry({ delaySeconds });
+      else item.ack();
+    };
 
-    let claimed = false;
+    let leaseToken: string | null;
     try {
-      claimed = await claimChatUpdate(env.DB, payload.updateId, payload.chatId, now());
+      leaseToken = await claimChatUpdate(env.DB, payload.updateId, payload.chatId, now());
     } catch (error) {
+      // A claim storage error proves nothing about ownership: never ack it
+      // away, retry within the attempt bound.
       console.error("Could not claim queued chat update:", error instanceof Error ? error.message : "unknown error");
       summary.failed++;
-      if ((item.attempts ?? 1) <= 1) item.retry({ delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
-      else item.ack();
+      retryBounded();
       continue;
     }
-    if (!claimed) {
+    if (!leaseToken) {
       // The update is `processing` with a fresh heartbeat (a live invocation
-      // owns it) or already `done`. Do not ack yet while retries remain: if
-      // the owner was actually killed, its heartbeat goes stale and a later
-      // redelivery reclaims and processes the message instead of losing it.
-      let existingStatus: string | undefined;
+      // owns it), already terminal, or raced with another delivery. Do not
+      // ack yet while retries remain: if the owner was actually killed, its
+      // heartbeat goes stale and a later redelivery reclaims and processes
+      // the message instead of losing it.
+      let state: ChatUpdateState | null;
       try {
-        const row = await env.DB.prepare(
-          "SELECT status FROM processed_chat_updates WHERE update_id=?"
-        ).bind(payload.updateId).first<{ status: string }>();
-        existingStatus = row?.status;
-      } catch { /* fall through to the bounded re-check below */ }
-      if (existingStatus === CHAT_UPDATE_STATUS_PROCESSING &&
-          (item.attempts ?? 1) < CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS) {
-        item.retry({ delaySeconds: CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS });
+        state = await readChatUpdateState(env.DB, payload.updateId);
+      } catch (error) {
+        // Unknown state must not be acked as a duplicate; re-check later.
+        console.error("Could not read duplicate chat update state:", error instanceof Error ? error.message : "unknown error");
+        summary.failed++;
+        retryBounded();
+        continue;
+      }
+      if (state && (state.status === CHAT_UPDATE_STATUS_DONE ||
+          state.status === CHAT_UPDATE_STATUS_RATE_LIMITED)) {
+        console.log("Skipping duplicate chat update delivery:", payload.updateId);
+        item.ack();
         summary.duplicates++;
         continue;
       }
-      console.log("Skipping duplicate chat update delivery:", payload.updateId);
-      item.ack();
+      if (attempts < CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS) {
+        item.retry({ delaySeconds: CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS });
+      } else {
+        console.log("Skipping duplicate chat update delivery:", payload.updateId);
+        item.ack();
+      }
       summary.duplicates++;
       continue;
     }
 
     // Heartbeat: a live invocation keeps `updated_at` fresh so duplicate
     // deliveries never reclaim it; a killed invocation stops heartbeating
-    // and its row becomes reclaimable after the stale window.
+    // and its row becomes reclaimable after the stale window. Only this
+    // claim's lease token may heartbeat, so a late tick after `done` or a
+    // reclaim cannot resurrect the row.
     const heartbeat = setInterval(() => {
-      void markChatUpdateStatus(
-        env.DB, payload.updateId, CHAT_UPDATE_STATUS_PROCESSING, now()
-      ).catch(() => undefined);
+      void heartbeatChatUpdate(env.DB, payload.updateId, leaseToken, now())
+        .catch(() => undefined);
     }, CHAT_UPDATE_HEARTBEAT_MS);
+    // Records `done` under this lease; false means the write failed or the
+    // lease was lost, in which case the caller retries (bounded) instead of
+    // acking over a row that is not done.
+    const markDone = async (): Promise<boolean> => {
+      try {
+        return await markChatUpdateStatus(
+          env.DB, payload.updateId, CHAT_UPDATE_STATUS_DONE, now(), leaseToken
+        );
+      } catch (error) {
+        console.error("Could not mark chat update done:", error instanceof Error ? error.message : "unknown error");
+        return false;
+      }
+    };
     try {
+      let stage: ChatReplyStage | null;
+      try {
+        stage = await getChatReplyStage(env.DB, payload.updateId);
+      } catch (error) {
+        // Without the stage we cannot prove a previous owner did not already
+        // send the reply, so do not run the handler; fail this claim and let
+        // a bounded redelivery re-read the stage.
+        console.error("Could not read chat reply stage:", error instanceof Error ? error.message : "unknown error");
+        try {
+          await markChatUpdateStatus(
+            env.DB, payload.updateId, CHAT_UPDATE_STATUS_FAILED, now(), leaseToken
+          );
+        } catch { /* the bounded retry below still re-checks the row */ }
+        summary.failed++;
+        retryBounded();
+        continue;
+      }
+      if (stage === CHAT_REPLY_STAGE_SENT || stage === CHAT_REPLY_STAGE_SENDING) {
+        // A previous owner already sent (or may have sent) the reply and died
+        // before recording `done`. Finish the ledger as a no-op; running the
+        // handler again would send the user a second reply.
+        if (await markDone()) {
+          item.ack();
+          summary.duplicates++;
+        } else {
+          summary.failed++;
+          retryBounded();
+        }
+        continue;
+      }
+
       const tg = deps.createTelegram(env.TELEGRAM_BOT_TOKEN);
       const update: TelegramUpdate = { update_id: payload.updateId, message: payload.message };
       await deps.handleMessage(update, env, tg, ctx, deps.origin ?? INTERNAL_QUEUE_ORIGIN);
-      try {
-        await markChatUpdateStatus(env.DB, payload.updateId, CHAT_UPDATE_STATUS_DONE, now());
-      } catch (error) {
-        console.error("Could not mark chat update done:", error instanceof Error ? error.message : "unknown error");
+      if (await markDone()) {
+        item.ack();
+        summary.processed++;
+      } else {
+        // The reply went out but `done` was not recorded. Do not ack: the
+        // bounded redelivery reclaims the stale row, sees stage
+        // `sent`/`sending`, and finishes as a no-op.
+        summary.failed++;
+        retryBounded();
       }
-      item.ack();
-      summary.processed++;
     } catch (error) {
       console.error("Queued chat update failed:", error instanceof Error ? error.message : "unknown error");
-      try {
-        await markChatUpdateStatus(env.DB, payload.updateId, CHAT_UPDATE_STATUS_FAILED, now());
-      } catch (markError) {
-        console.error("Could not mark chat update failed:", markError instanceof Error ? markError.message : "unknown error");
-      }
       summary.failed++;
-      if ((item.attempts ?? 1) <= 1) item.retry({ delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
-      else item.ack();
+      let stage: ChatReplyStage | null;
+      try {
+        stage = await getChatReplyStage(env.DB, payload.updateId);
+      } catch (stageError) {
+        console.error("Could not read chat reply stage:", stageError instanceof Error ? stageError.message : "unknown error");
+        // Cannot prove the failure happened before sending; assume it may
+        // have sent and never retry into a possible second reply.
+        stage = CHAT_REPLY_STAGE_SENDING;
+      }
+      if (stage === CHAT_REPLY_STAGE_SENT || stage === CHAT_REPLY_STAGE_SENDING) {
+        // The reply is (or may be) already with the user: close the ledger
+        // and ack without retrying. Only a failed `done` write retries, so
+        // the redelivery can finish as a stage-aware no-op.
+        if (await markDone()) item.ack();
+        else retryBounded();
+      } else {
+        // Pre-send failure (no stage yet, or only `generated`): safe to
+        // retry exactly once.
+        let markedFailed = false;
+        try {
+          markedFailed = await markChatUpdateStatus(
+            env.DB, payload.updateId, CHAT_UPDATE_STATUS_FAILED, now(), leaseToken
+          );
+        } catch (markError) {
+          console.error("Could not mark chat update failed:", markError instanceof Error ? markError.message : "unknown error");
+        }
+        if (!markedFailed) {
+          // The row is not recorded failed (write error or lost lease);
+          // re-check it on a bounded redelivery instead of acking blindly.
+          retryBounded();
+        } else if (attempts <= 1) {
+          item.retry({ delaySeconds: CHAT_QUEUE_RETRY_DELAY_SECONDS });
+        } else {
+          item.ack();
+        }
+      }
     } finally {
       clearInterval(heartbeat);
     }

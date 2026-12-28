@@ -1,12 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
+  CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS,
+  CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS,
   CHAT_QUEUE_MAX_PAYLOAD_BYTES,
   CHAT_QUEUE_NAME,
   CHAT_QUEUE_RETRY_DELAY_SECONDS,
+  CHAT_UPDATE_STALE_PROCESSING_MS,
   buildChatQueuePayload,
   chatQueuePayloadByteLength,
   claimChatUpdate,
+  claimWebhookUpdate,
+  getChatReplyStage,
+  heartbeatChatUpdate,
+  markChatReplyStage,
+  markChatUpdateStatus,
+  reserveQueuedChatUpdate,
   isChatQueuePayloadWithinLimit,
   isSynchronousOnlyText,
   isValidChatQueuePayload,
@@ -26,8 +36,15 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa", imageM
   const active = new Set(activeUsers.map(String));
   const rateLimits = new Map();
   const imageMode = new Set(imageModeUsers.map(String));
+  const failures = [];
 
   function execute(sql, args) {
+    for (const failure of failures) {
+      if (failure.remaining > 0 && sql.includes(failure.match)) {
+        failure.remaining--;
+        throw new Error("injected DB failure: " + failure.match);
+      }
+    }
     if (sql.includes("SELECT step FROM user_sessions")) {
       const step = sessionMap.get(String(args[0]));
       return { first: step ? { step } : null };
@@ -72,41 +89,72 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa", imageM
       return { run: { meta: { changes: 1 } } };
     }
     if (sql.includes("INSERT OR IGNORE INTO processed_chat_updates")) {
-      const [updateId, chatId, status, createdAt, updatedAt] = args;
+      const [updateId, chatId, status, leaseToken, createdAt, updatedAt] = args;
       if (processed.has(updateId)) return { run: { meta: { changes: 0 } } };
       processed.set(updateId, {
         chat_id: chatId,
         status,
+        lease_token: leaseToken ?? null,
+        reply_stage: null,
         created_at: createdAt,
         updated_at: updatedAt
       });
       return { run: { meta: { changes: 1 } } };
     }
-    if (sql.includes("SET status='processing', updated_at=? WHERE update_id=? AND status IN ('queued','failed')")) {
-      const [updatedAt, updateId] = args;
+    if (sql.includes("status IN ('queued','failed')")) {
+      const [leaseToken, updatedAt, updateId] = args;
       const row = processed.get(updateId);
       if (!row || !["queued", "failed"].includes(row.status)) return { run: { meta: { changes: 0 } } };
       row.status = "processing";
+      row.lease_token = leaseToken;
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
     }
     if (sql.includes("status='processing' AND updated_at<=?")) {
-      const [updatedAt, updateId, staleBefore] = args;
+      const [leaseToken, updatedAt, updateId, staleBefore] = args;
       const row = processed.get(updateId);
       if (!row || row.status !== "processing" || row.updated_at > staleBefore) {
         return { run: { meta: { changes: 0 } } };
       }
+      row.lease_token = leaseToken;
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
     }
-    if (sql.includes("SELECT status FROM processed_chat_updates")) {
+    if (sql.includes("SELECT status, reply_stage FROM processed_chat_updates")) {
       const row = processed.get(args[0]);
-      return { first: row ? { status: row.status } : null };
+      return { first: row ? { status: row.status, reply_stage: row.reply_stage ?? null } : null };
     }
-    if (sql.includes("UPDATE processed_chat_updates SET status=?, updated_at=? WHERE update_id=?")) {
-      const [status, updatedAt, updateId] = args;
+    if (sql.includes("SELECT reply_stage FROM processed_chat_updates")) {
+      const row = processed.get(args[0]);
+      return { first: row ? { reply_stage: row.reply_stage ?? null } : null };
+    }
+    if (sql.includes("SET reply_stage=?")) {
+      const [stage, updatedAt, updateId] = args;
       const row = processed.get(updateId);
       if (!row) return { run: { meta: { changes: 0 } } };
+      const current = row.reply_stage ?? null;
+      const allowed = current === null ||
+        (current === "generated" && ["sending", "sent"].includes(stage)) ||
+        (current === "sending" && stage === "sent");
+      if (!allowed) return { run: { meta: { changes: 0 } } };
+      row.reply_stage = stage;
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("status='processing' AND lease_token=?")) {
+      const [status, updatedAt, updateId, leaseToken] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "processing" || row.lease_token !== leaseToken) {
+        return { run: { meta: { changes: 0 } } };
+      }
+      row.status = status;
+      row.updated_at = updatedAt;
+      return { run: { meta: { changes: 1 } } };
+    }
+    if (sql.includes("WHERE update_id=? AND status='queued'")) {
+      const [status, updatedAt, updateId] = args;
+      const row = processed.get(updateId);
+      if (!row || row.status !== "queued") return { run: { meta: { changes: 0 } } };
       row.status = status;
       row.updated_at = updatedAt;
       return { run: { meta: { changes: 1 } } };
@@ -116,6 +164,7 @@ function createFakeDb({ sessions = {}, activeUsers = [], language = "fa", imageM
 
   return {
     processed,
+    failWhen(match, times = 1) { failures.push({ match, remaining: times }); },
     active,
     sessionMap,
     rateLimits,
@@ -374,16 +423,23 @@ test("routeIncomingMessage falls back synchronously if the queue send fails", as
 
 test("claimChatUpdate atomically claims an update_id once and skips duplicates", async () => {
   const db = createFakeDb();
-  assert.equal(await claimChatUpdate(db, 1234, 777, 100), true);
-  assert.equal(await claimChatUpdate(db, 1234, 777, 200), false);
+  const token = await claimChatUpdate(db, 1234, 777, 100);
+  assert.equal(typeof token, "string");
+  assert.ok(token.length > 0);
+  assert.equal(db.processed.get(1234).lease_token, token);
+  assert.equal(await claimChatUpdate(db, 1234, 777, 200), null);
   assert.equal(db.processed.get(1234).status, "processing");
   assert.equal(db.processed.get(1234).chat_id, 777);
   assert.equal(db.processed.get(1234).created_at, 100);
   assert.equal(db.processed.get(1234).updated_at, 100);
 
-  // Only an explicitly failed row can be reclaimed (for the single retry).
+  // Only an explicitly failed row can be reclaimed (for the single retry),
+  // and the reclaim mints a fresh lease token.
   db.processed.get(1234).status = "failed";
-  assert.equal(await claimChatUpdate(db, 1234, 777, 300), true);
+  const retryToken = await claimChatUpdate(db, 1234, 777, 300);
+  assert.equal(typeof retryToken, "string");
+  assert.notEqual(retryToken, token);
+  assert.equal(db.processed.get(1234).lease_token, retryToken);
   assert.equal(db.processed.get(1234).status, "processing");
   assert.equal(db.processed.get(1234).updated_at, 300);
 });
@@ -837,4 +893,309 @@ test("image mode: commands and setup-flow text are never image prompts", async (
   );
   assert.ok(["enqueued", "synchronous"].includes(helpRoute));
   assert.ok(![...db.rateLimits.values()].some((r) => r.kind === "image"), "no image quota may be consumed");
+});
+
+test("lease token guards heartbeat and outcome; late heartbeat cannot resurrect done", async () => {
+  const db = createFakeDb();
+  const token = await claimWebhookUpdate(db, 20001, 777, 1000);
+  assert.equal(typeof token, "string");
+  assert.equal(await claimWebhookUpdate(db, 20001, 777, 1100), null);
+
+  // Wrong/absent token: no heartbeat, no outcome, row untouched.
+  assert.equal(await heartbeatChatUpdate(db, 20001, "wrong-token", 2000), false);
+  assert.equal(await markChatUpdateStatus(db, 20001, "processing", 2000), false);
+  assert.equal(await markChatUpdateStatus(db, 20001, "done", 2000), false);
+  assert.equal(await markChatUpdateStatus(db, 20001, "failed", 2000), false);
+  assert.equal(db.processed.get(20001).status, "processing");
+  assert.equal(db.processed.get(20001).updated_at, 1000);
+
+  // The owner heartbeats and finishes.
+  assert.equal(await heartbeatChatUpdate(db, 20001, token, 3000), true);
+  assert.equal(db.processed.get(20001).updated_at, 3000);
+  assert.equal(await markChatUpdateStatus(db, 20001, "done", 4000, token), true);
+  assert.equal(db.processed.get(20001).status, "done");
+
+  // A late heartbeat/outcome from the same (now finished) owner is a no-op.
+  assert.equal(await heartbeatChatUpdate(db, 20001, token, 5000), false);
+  assert.equal(await markChatUpdateStatus(db, 20001, "failed", 5000, token), false);
+  assert.equal(await markChatUpdateStatus(db, 20001, "processing", 5000), false);
+  assert.equal(db.processed.get(20001).status, "done");
+  assert.equal(db.processed.get(20001).updated_at, 4000);
+});
+
+test("tokenless close-out only applies to a still-queued reservation", async () => {
+  const db = createFakeDb();
+  assert.equal(await reserveQueuedChatUpdate(db, 20002, 777, 1000), true);
+  assert.equal(db.processed.get(20002).lease_token, null);
+  assert.equal(await markChatUpdateStatus(db, 20002, "done", 1100), false);
+  assert.equal(await markChatUpdateStatus(db, 20002, "processing", 1100), false);
+  assert.equal(db.processed.get(20002).status, "queued");
+  assert.equal(await markChatUpdateStatus(db, 20002, "rate_limited", 1200), true);
+  assert.equal(db.processed.get(20002).status, "rate_limited");
+  // Terminal rows stay terminal for tokenless writes.
+  assert.equal(await markChatUpdateStatus(db, 20002, "failed", 1300), false);
+  assert.equal(db.processed.get(20002).status, "rate_limited");
+});
+
+test("reclaimed stale owner cannot overwrite the new owner's result", async () => {
+  const db = createFakeDb();
+  const oldToken = await claimChatUpdate(db, 20003, 777, 10_000);
+  assert.equal(typeof oldToken, "string");
+  // Fresh processing is not reclaimable.
+  assert.equal(await claimChatUpdate(db, 20003, 777, 10_000 + CHAT_UPDATE_STALE_PROCESSING_MS - 1), null);
+  const newToken = await claimChatUpdate(db, 20003, 777, 10_000 + CHAT_UPDATE_STALE_PROCESSING_MS + 1);
+  assert.equal(typeof newToken, "string");
+  assert.notEqual(newToken, oldToken);
+
+  const reclaimAt = db.processed.get(20003).updated_at;
+  assert.equal(await heartbeatChatUpdate(db, 20003, oldToken, reclaimAt + 1000), false);
+  assert.equal(await markChatUpdateStatus(db, 20003, "done", reclaimAt + 1000, oldToken), false);
+  assert.equal(await markChatUpdateStatus(db, 20003, "failed", reclaimAt + 1000, oldToken), false);
+  assert.equal(db.processed.get(20003).status, "processing");
+  assert.equal(db.processed.get(20003).lease_token, newToken);
+  assert.equal(db.processed.get(20003).updated_at, reclaimAt);
+
+  assert.equal(await markChatUpdateStatus(db, 20003, "done", reclaimAt + 2000, newToken), true);
+  assert.equal(db.processed.get(20003).status, "done");
+});
+
+test("reply stage only moves forward: generated -> sending -> sent, sent is final", async () => {
+  const db = createFakeDb();
+  const token = await claimChatUpdate(db, 20004, 777, 1000);
+  assert.ok(token);
+  assert.equal(await getChatReplyStage(db, 20004), null);
+  assert.equal(await markChatReplyStage(db, 20004, "generated", 1100), true);
+  assert.equal(await markChatReplyStage(db, 20004, "generated", 1150), false);
+  assert.equal(await markChatReplyStage(db, 20004, "sending", 1200), true);
+  // sending must not be rewound to generated.
+  assert.equal(await markChatReplyStage(db, 20004, "generated", 1300), false);
+  assert.equal(await getChatReplyStage(db, 20004), "sending");
+  assert.equal(await markChatReplyStage(db, 20004, "sent", 1400), true);
+  assert.equal(await markChatReplyStage(db, 20004, "generated", 1500), false);
+  assert.equal(await markChatReplyStage(db, 20004, "sending", 1500), false);
+  assert.equal(await markChatReplyStage(db, 20004, "sent", 1500), false);
+  assert.equal(await getChatReplyStage(db, 20004), "sent");
+  assert.equal(db.processed.get(20004).updated_at, 1400);
+});
+
+test("duplicate re-check window outlasts a 300s reply and wrangler retries cover it", () => {
+  const windowSeconds =
+    (CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS - 1) * CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS;
+  assert.ok(windowSeconds > 600, "duplicate window must exceed 600s, got " + windowSeconds);
+  assert.ok(windowSeconds > 300, "duplicate window must exceed the 300s max reply");
+  const wrangler = readFileSync(new URL("../wrangler.toml", import.meta.url), "utf8");
+  const maxRetries = Number(wrangler.match(/max_retries\s*=\s*(\d+)/)?.[1]);
+  assert.ok(maxRetries >= CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS,
+    "wrangler max_retries must cover the duplicate attempt bound");
+  const migration = readFileSync(
+    new URL("../migrations/0017_processed_chat_update_lease_and_reply_stage.sql", import.meta.url),
+    "utf8"
+  );
+  assert.match(migration, /ADD COLUMN lease_token TEXT/);
+  assert.match(migration, /ADD COLUMN reply_stage TEXT/);
+});
+
+test("consumer retries (does not ack) when reading duplicate state fails", async () => {
+  const db = createFakeDb();
+  db.processed.set(9001, {
+    chat_id: 777, status: "processing", lease_token: "owner", reply_stage: null,
+    created_at: 1, updated_at: 1
+  });
+  db.failWhen("SELECT status, reply_stage FROM processed_chat_updates");
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let llmCalls = 0;
+  const msg = makeQueueMessage(makePayload());
+  const summary = await withSilencedConsole(() => processChatQueueBatch(
+    { messages: [msg] }, env, {},
+    { handleMessage: async () => { llmCalls++; }, createTelegram: () => ({}), now: () => 2 }
+  ));
+  assert.deepEqual(summary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 });
+  assert.equal(llmCalls, 0);
+  assert.equal(msg.calls.ack, 0, "unknown duplicate state must not be acked");
+  assert.equal(msg.calls.retry, 1);
+  assert.deepEqual(msg.calls.retryOptions[0],
+    { delaySeconds: CHAT_QUEUE_DUPLICATE_RETRY_DELAY_SECONDS });
+});
+
+test("consumer retries a claim DB error within the attempt bound, then acks", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let llmCalls = 0;
+  const deps = {
+    handleMessage: async () => { llmCalls++; },
+    createTelegram: () => ({}),
+    now: () => 50_000
+  };
+
+  db.failWhen("INSERT OR IGNORE INTO processed_chat_updates");
+  const first = makeQueueMessage(makePayload(), { attempts: 1 });
+  const firstSummary = await withSilencedConsole(() =>
+    processChatQueueBatch({ messages: [first] }, env, {}, deps));
+  assert.deepEqual(firstSummary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 });
+  assert.equal(first.calls.ack, 0, "claim error must not be acked away");
+  assert.equal(first.calls.retry, 1);
+  assert.equal(llmCalls, 0);
+
+  db.failWhen("INSERT OR IGNORE INTO processed_chat_updates");
+  const last = makeQueueMessage(makePayload(), { attempts: CHAT_QUEUE_DUPLICATE_MAX_ATTEMPTS });
+  const lastSummary = await withSilencedConsole(() =>
+    processChatQueueBatch({ messages: [last] }, env, {}, deps));
+  assert.deepEqual(lastSummary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 });
+  assert.equal(last.calls.retry, 0, "claim-error retries are bounded by queue attempts");
+  assert.equal(last.calls.ack, 1);
+  assert.equal(llmCalls, 0);
+});
+
+test("handler error after stage sent/sending acks as done and never retries", async () => {
+  for (const finalStage of ["sent", "sending"]) {
+    const db = createFakeDb();
+    const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+    const deps = {
+      handleMessage: async () => {
+        await markChatReplyStage(db, 9001, "generated", 60_000);
+        await markChatReplyStage(db, 9001, "sending", 60_000);
+        if (finalStage === "sent") await markChatReplyStage(db, 9001, "sent", 60_000);
+        throw new Error("post-send bookkeeping failed");
+      },
+      createTelegram: () => ({}),
+      now: () => 60_000
+    };
+    const msg = makeQueueMessage(makePayload(), { attempts: 1 });
+    const summary = await withSilencedConsole(() =>
+      processChatQueueBatch({ messages: [msg] }, env, {}, deps));
+    assert.deepEqual(summary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 }, finalStage);
+    assert.equal(msg.calls.retry, 0, finalStage + " must not retry into a second reply");
+    assert.equal(msg.calls.ack, 1, finalStage);
+    assert.equal(db.processed.get(9001).status, "done", finalStage);
+    assert.equal(db.processed.get(9001).reply_stage, finalStage);
+  }
+});
+
+test("pre-send handler error (stage generated) retries once, then succeeds", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let calls = 0;
+  const deps = {
+    handleMessage: async () => {
+      calls++;
+      await markChatReplyStage(db, 9001, "generated", 70_000);
+      if (calls === 1) throw new Error("provider failed before sending");
+      await markChatReplyStage(db, 9001, "sending", 70_000);
+      await markChatReplyStage(db, 9001, "sent", 70_000);
+    },
+    createTelegram: () => ({}),
+    now: () => 70_000
+  };
+  const first = makeQueueMessage(makePayload(), { attempts: 1 });
+  await withSilencedConsole(() => processChatQueueBatch({ messages: [first] }, env, {}, deps));
+  assert.equal(first.calls.retry, 1);
+  assert.equal(first.calls.ack, 0);
+  assert.equal(db.processed.get(9001).status, "failed");
+  assert.equal(db.processed.get(9001).reply_stage, "generated");
+
+  const second = makeQueueMessage(makePayload(), { attempts: 2 });
+  const summary = await processChatQueueBatch({ messages: [second] }, env, {}, deps);
+  assert.deepEqual(summary, { processed: 1, duplicates: 0, failed: 0, dropped: 0 });
+  assert.equal(calls, 2);
+  assert.equal(second.calls.ack, 1);
+  assert.equal(db.processed.get(9001).status, "done");
+  assert.equal(db.processed.get(9001).reply_stage, "sent");
+});
+
+test("done-write failure after success retries; redelivery finishes as stage-sent no-op", async () => {
+  const db = createFakeDb();
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let clock = 80_000;
+  let calls = 0;
+  const deps = {
+    handleMessage: async () => {
+      calls++;
+      await markChatReplyStage(db, 9001, "generated", clock);
+      await markChatReplyStage(db, 9001, "sending", clock);
+      await markChatReplyStage(db, 9001, "sent", clock);
+    },
+    createTelegram: () => ({}),
+    now: () => clock
+  };
+
+  db.failWhen("status='processing' AND lease_token=?");
+  const first = makeQueueMessage(makePayload(), { attempts: 1 });
+  const firstSummary = await withSilencedConsole(() =>
+    processChatQueueBatch({ messages: [first] }, env, {}, deps));
+  assert.deepEqual(firstSummary, { processed: 0, duplicates: 0, failed: 1, dropped: 0 });
+  assert.equal(first.calls.ack, 0, "must not blindly ack when done was not recorded");
+  assert.equal(first.calls.retry, 1);
+  assert.equal(db.processed.get(9001).status, "processing");
+  assert.equal(db.processed.get(9001).reply_stage, "sent");
+
+  // Redelivery after the heartbeat goes stale: reclaim + stage-sent no-op.
+  clock += CHAT_UPDATE_STALE_PROCESSING_MS + 1;
+  const second = makeQueueMessage(makePayload(), { attempts: 2 });
+  const secondSummary = await withSilencedConsole(() =>
+    processChatQueueBatch({ messages: [second] }, env, {}, deps));
+  assert.deepEqual(secondSummary, { processed: 0, duplicates: 1, failed: 0, dropped: 0 });
+  assert.equal(calls, 1, "handler must not run again after stage sent");
+  assert.equal(second.calls.ack, 1);
+  assert.equal(second.calls.retry, 0);
+  assert.equal(db.processed.get(9001).status, "done");
+});
+
+test("stale redelivery with stage sending finishes as no-op without a second reply", async () => {
+  const db = createFakeDb();
+  db.processed.set(9001, {
+    chat_id: 777, status: "processing", lease_token: "dead-owner",
+    reply_stage: "sending", created_at: 1, updated_at: 1
+  });
+  const env = { DB: db, TELEGRAM_BOT_TOKEN: "token" };
+  let calls = 0;
+  const msg = makeQueueMessage(makePayload(), { attempts: 3 });
+  const summary = await withSilencedConsole(() => processChatQueueBatch(
+    { messages: [msg] }, env, {},
+    {
+      handleMessage: async () => { calls++; },
+      createTelegram: () => ({}),
+      now: () => 1 + CHAT_UPDATE_STALE_PROCESSING_MS + 1
+    }
+  ));
+  assert.deepEqual(summary, { processed: 0, duplicates: 1, failed: 0, dropped: 0 });
+  assert.equal(calls, 0);
+  assert.equal(msg.calls.ack, 1);
+  assert.equal(db.processed.get(9001).status, "done");
+  assert.notEqual(db.processed.get(9001).lease_token, "dead-owner");
+});
+
+test("routeIncomingMessage hands the synchronous lease token to the runner", async () => {
+  // Synchronous command claim.
+  const commandDb = createFakeDb({ activeUsers: ["777"] });
+  const commandTokens = [];
+  const commandRoute = await routeIncomingMessage(
+    { DB: commandDb, TELEGRAM_BOT_TOKEN: "token", CHAT_QUEUE: { send: async () => {} } },
+    updateWithId(20011, { text: "/start" }),
+    (update, leaseToken) => { commandTokens.push(leaseToken); },
+    { now: () => 90_000 }
+  );
+  assert.equal(commandRoute, "synchronous");
+  assert.equal(typeof commandTokens[0], "string");
+  assert.equal(commandDb.processed.get(20011).lease_token, commandTokens[0]);
+  // The runner's token is what closes the row out.
+  assert.equal(
+    await markChatUpdateStatus(commandDb, 20011, "done", 91_000, commandTokens[0]), true);
+
+  // Queue-send failure: the queued reservation is promoted under a token.
+  const fallbackDb = createFakeDb({ activeUsers: ["777"] });
+  const fallbackTokens = [];
+  const fallbackRoute = await withSilencedConsole(() => routeIncomingMessage(
+    {
+      DB: fallbackDb,
+      TELEGRAM_BOT_TOKEN: "token",
+      CHAT_QUEUE: { send: async () => { throw new Error("queue unavailable"); } }
+    },
+    updateWithId(20012, { text: "سلام" }),
+    (update, leaseToken) => { fallbackTokens.push(leaseToken); },
+    { now: () => 92_000 }
+  ));
+  assert.equal(fallbackRoute, "synchronous");
+  assert.equal(typeof fallbackTokens[0], "string");
+  assert.equal(fallbackDb.processed.get(20012).status, "processing");
+  assert.equal(fallbackDb.processed.get(20012).lease_token, fallbackTokens[0]);
 });

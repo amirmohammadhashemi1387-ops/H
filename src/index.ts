@@ -8,12 +8,16 @@ import { decryptSecret, encryptSecret, validateBaseUrl } from "./security";
 import { checkCustomProviderAndDiscoverModels, checkProviderAndDiscoverModels, checkCloudflareProviderAndDiscoverModels, type ModelCapabilities } from "./providers";
 import { generateImage, ImageGenerationError } from "./image-generation";
 import { filterVerifiedImageModels, isVerifiedImageModel, probeImageModel, sanitizeErrorDetail, selectVerifiedImageModel, IMAGE_PROBE_PROMPT } from "./image-verification";
-import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, STREAM_IDLE_TIMEOUT_MS, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, withRateLimitRetries, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
+import { generateTextReply, CHAT_TOTAL_TIMEOUT_MS, CHAT_REPLY_BUDGET_MS, MIN_CHAT_ATTEMPT_MS, STREAM_IDLE_TIMEOUT_MS, remainingAttemptTimeoutMs, resolveChatMaxOutputTokens, resolveReasoningEffort, shouldTryFallback, withRateLimitRetries, type ChatAttachment, type ChatStreamOptions, type ChatTurn } from "./chat";
 import {
   processChatQueueBatch, routeIncomingMessage, INTERNAL_QUEUE_ORIGIN,
-  claimWebhookUpdate, markChatUpdateStatus,
+  claimWebhookUpdate, markChatReplyStage, markChatUpdateStatus,
   CHAT_UPDATE_STATUS_DONE, CHAT_UPDATE_STATUS_FAILED
 } from "./chat-queue";
+import {
+  DIRECT_RESPONSES_SQL, LITELLM_RESPONSES_SQL, litellmChatEndpoint,
+  persistChatApiPreference
+} from "./chat-api-preferences";
 import { resolveUserSetupSession } from "./session";
 import { disableImageMode, enableImageMode, isImageModeActiveForUser, isImageModePromptText } from "./image-mode";
 import { attachmentKindForMime, decodeTextFile, evaluateAttachment, isPlainTextFile, ATTACHMENT_CPU_MAX_BYTES, TEXT_FILE_MAX_BYTES, type AttachmentKind } from "./attachments";
@@ -31,7 +35,9 @@ import {
   joinLabels, featureLabel, MODEL_PAGE_SIZE, type StoredModelRow
 } from "./model-labels";
 import {
-  scoreChatModel, estimateModelCost, type ChatModelRecord, type RankedChatModel
+  scoreChatModel, estimateModelCost, modelSupportsRequiredAttachments,
+  orderReadyFallbacks, type ChatModelRecord, type RankedChatModel,
+  type RequiredAttachment
 } from "./model-ranking";
 import { safeEqual } from "./text-utils";
 import {
@@ -428,7 +434,7 @@ interface ModelSmokeTestRow {
   status: string;
   capabilities_json: string | null;
   image_verified: number;
-  chat_api: string | null;
+  chat_api_direct: number;
 }
 
 interface ModelSmokeTestSummary {
@@ -463,8 +469,8 @@ async function testDiscoveredModels(
   options: { allowImageProbe: boolean }
 ): Promise<ModelSmokeTestSummary> {
   const result = await env.DB.prepare(
-    "SELECT m.id, m.model_id, m.status, m.chat_api, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
-    " FROM models m " +
+    "SELECT m.id, m.model_id, m.status, " + DIRECT_RESPONSES_SQL + " AS chat_api_direct, c.capabilities_json, " + IMAGE_VERIFIED_SQL +
+    " FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id WHERE m.provider_key_id=?"
   ).bind(keyId).all<ModelSmokeTestRow>();
 
@@ -571,10 +577,14 @@ async function testDiscoveredModels(
         undefined,
         undefined,
         {
-          apiFormat: model.chat_api === "responses" ? "responses" : null,
+          // Model tests call the provider directly, so only a direct-route
+          // preference for this exact endpoint applies here.
+          apiFormat: model.chat_api_direct === 1 ? "responses" : null,
           onApiFormatDetected: async () => {
-            await env.DB.prepare("UPDATE models SET chat_api='responses' WHERE id=?")
-              .bind(model.id).run();
+            await persistChatApiPreference(env.DB, {
+              providerKeyId: keyId, modelId: model.model_id,
+              route: "direct", endpoint: baseUrl
+            });
           }
         }
       );
@@ -1633,11 +1643,12 @@ async function rankChatModels(
   userId: number,
   excludedProviderKeyId?: string,
   excludedModelId?: string,
-  requiredImageCount = 0
+  requiredAttachments: readonly RequiredAttachment[] = []
 ): Promise<RankedChatModel[]> {
   const result = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
-    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, m.litellm_model_alias, m.chat_api, c.capabilities_json, " +
+    "k.base_url, k.status AS key_status, k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, m.litellm_model_alias, " +
+    DIRECT_RESPONSES_SQL + " AS chat_api_direct, " + LITELLM_RESPONSES_SQL + " AS chat_api_litellm, c.capabilities_json, " +
     "(SELECT AVG(ul.latency_ms) FROM usage_logs ul WHERE ul.provider_key_id=k.id AND ul.model_id=m.model_id " +
     "AND ul.request_status='success' AND ul.latency_ms IS NOT NULL) AS avg_latency_ms, " +
     "(SELECT AVG(CASE WHEN ul.request_status='success' THEN 1.0 ELSE 0.0 END) FROM usage_logs ul " +
@@ -1650,6 +1661,7 @@ async function rankChatModels(
     "AND (? IS NULL OR NOT (k.id=? AND m.model_id=?)) " +
     "ORDER BY m.id DESC LIMIT 150"
   ).bind(
+    litellmChatEndpoint(env.LITELLM_BASE_URL),
     userId,
     excludedProviderKeyId ?? null,
     excludedProviderKeyId ?? null,
@@ -1667,7 +1679,8 @@ async function rankChatModels(
     litellm_key_ciphertext: string | null;
     litellm_key_iv: string | null;
     litellm_model_alias: string | null;
-    chat_api: string | null;
+    chat_api_direct: number;
+    chat_api_litellm: number;
     capabilities_json: string | null;
     avg_latency_ms: number | null;
     usage_reliability: number | null;
@@ -1676,14 +1689,15 @@ async function rankChatModels(
   }>();
 
   return result.results
-    .filter((row) => {
-      const caps = readCapabilities(row.capabilities_json);
-      return caps.canChat &&
-        (requiredImageCount === 0 || (
-          caps.inputModalities.includes("image") &&
-          requiredImageCount <= (caps.maxImagesPerRequest ?? 3)
-        ));
-    })
+    .filter((row) => modelSupportsRequiredAttachments(
+      row.capabilities_json,
+      // Fallbacks normally travel the OpenAI-compatible LiteLLM hop; only
+      // Anthropic/Cloudflare have narrower attachment formats of their own.
+      row.provider_name === "anthropic" || row.provider_name === "cloudflare"
+        ? row.provider_name
+        : "litellm",
+      requiredAttachments
+    ))
     .map((row) => {
       const candidate = { ...row, route_score: 0 };
       candidate.route_score = scoreChatModel(candidate);
@@ -1747,7 +1761,7 @@ async function startModelChat(
   const model = await env.DB.prepare(
     "SELECT m.id, m.model_id, m.display_name, m.provider_key_id, k.provider_name, " +
     "k.base_url, k.status AS key_status, k.litellm_key_ciphertext, k.litellm_key_iv, " +
-    "m.litellm_model_alias, m.chat_api, c.capabilities_json " +
+    "m.litellm_model_alias, " + DIRECT_RESPONSES_SQL + " AS chat_api_direct, c.capabilities_json " +
     "FROM models m INNER JOIN user_api_keys k ON k.id=m.provider_key_id " +
     "LEFT JOIN model_capabilities c ON c.model_id=m.id " +
     "WHERE m.id=? AND k.user_id=?"
@@ -1780,7 +1794,7 @@ async function startModelChat(
     return;
   }
 
-  if (model.provider_name !== "cloudflare" && model.chat_api !== "responses" &&
+  if (model.provider_name !== "cloudflare" && model.chat_api_direct !== 1 &&
       (!model.litellm_model_alias || !model.litellm_key_ciphertext || !model.litellm_key_iv)) {
     const routing = await ensureLiteLLMModelsProvisioned(
       env, userId, model.provider_key_id, [model.model_id], 1
@@ -1887,12 +1901,13 @@ async function handleActiveChatMessage(
   const conversation = await env.DB.prepare(
     "SELECT c.id, c.model_id, c.provider_name, c.provider_key_id, c.thinking_level, k.base_url, " +
     "k.api_key_ciphertext, k.api_key_iv, k.litellm_key_ciphertext, k.litellm_key_iv, " +
-    "m.display_name, m.litellm_model_alias, m.chat_api, k.status AS key_status, mc.capabilities_json " +
+    "m.display_name, m.litellm_model_alias, " + DIRECT_RESPONSES_SQL + " AS chat_api_direct, " +
+    LITELLM_RESPONSES_SQL + " AS chat_api_litellm, k.status AS key_status, mc.capabilities_json " +
     "FROM conversations c INNER JOIN user_api_keys k ON k.id=c.provider_key_id " +
     "LEFT JOIN models m ON m.provider_key_id=c.provider_key_id AND m.model_id=c.model_id " +
     "LEFT JOIN model_capabilities mc ON mc.model_id=m.id " +
     "WHERE c.user_id=? AND c.status='active' ORDER BY c.updated_at DESC LIMIT 1"
-  ).bind(userId).first<{
+  ).bind(litellmChatEndpoint(env.LITELLM_BASE_URL), userId).first<{
     id: string;
     model_id: string;
     display_name: string | null;
@@ -1904,7 +1919,8 @@ async function handleActiveChatMessage(
     litellm_key_ciphertext: string | null;
     litellm_key_iv: string | null;
     litellm_model_alias: string | null;
-    chat_api: string | null;
+    chat_api_direct: number;
+    chat_api_litellm: number;
     key_status: string;
     capabilities_json: string | null;
     thinking_level: "low" | "normal" | "high" | null;
@@ -1921,8 +1937,43 @@ async function handleActiveChatMessage(
     return true;
   }
 
-  const capabilities = readCapabilities(conversation.capabilities_json);
   const fa = language === "fa";
+  const assistantMessageId = updateId !== undefined
+    ? "tg-update-" + updateId + "-assistant"
+    : crypto.randomUUID();
+  if (updateId !== undefined) {
+    // Replay after a killed invocation: a generated reply is resumed from
+    // storage instead of calling the model again, and a reply that was
+    // already sending/sent is never delivered twice.
+    const existingReply = await env.DB.prepare(
+      "SELECT a.content, p.reply_stage FROM messages a " +
+      "LEFT JOIN processed_chat_updates p ON p.update_id=? " +
+      "WHERE a.id=? AND a.conversation_id=? AND a.role='assistant' LIMIT 1"
+    ).bind(updateId, assistantMessageId, conversation.id)
+      .first<{ content: string; reply_stage: string | null }>();
+    if (existingReply) {
+      if (existingReply.reply_stage === "sending" || existingReply.reply_stage === "sent") {
+        return true;
+      }
+      await markChatReplyStage(env.DB, updateId, "sending");
+      try {
+        for (const chunk of splitTelegramHtml(
+          markdownToTelegramHtml(existingReply.content), TELEGRAM_SAFE_MESSAGE_LENGTH
+        )) {
+          await tg.sendMessage(chatId, chunk, undefined, "HTML");
+        }
+        await markChatReplyStage(env.DB, updateId, "sent");
+      } catch (error) {
+        // Stage stays 'sending': delivery is ambiguous, so a replay must
+        // not risk a second copy.
+        console.error("Resumed chat reply delivery failed:",
+          error instanceof Error ? error.message : "unknown error");
+      }
+      return true;
+    }
+  }
+
+  const capabilities = readCapabilities(conversation.capabilities_json);
   // Telegram sends several photo sizes; the largest can be many MB and its
   // base64 + JSON encoding dominates CPU. The first size at least ~1024px
   // wide is plenty for vision models.
@@ -2019,14 +2070,7 @@ async function handleActiveChatMessage(
   const insertedUserTurn = await env.DB.prepare(
     "INSERT OR IGNORE INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'user', ?)"
   ).bind(messageId, conversation.id, storedText).run();
-  if (Number(insertedUserTurn.meta?.changes ?? 0) === 0) {
-    const alreadyAnswered = await env.DB.prepare(
-      "SELECT 1 AS answered FROM messages a " +
-      "INNER JOIN messages u ON u.id=? AND u.conversation_id=a.conversation_id " +
-      "WHERE a.role='assistant' AND a.created_at>=u.created_at LIMIT 1"
-    ).bind(messageId).first<{ answered: number }>();
-    if (alreadyAnswered) return true;
-  }
+  void insertedUserTurn;
 
   const historyResult = await env.DB.prepare(
     "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY created_at DESC LIMIT 20"
@@ -2150,11 +2194,33 @@ async function handleActiveChatMessage(
     })
   );
 
-  // Shared reply budget (primary + fallback attempts) keeps the whole run well
-  // inside the 15-minute Cloudflare Queue consumer wall clock.
+  // Absolute reply deadline (primary + one short 429 retry + fallbacks).
+  // After it passes, no attempt gets extra time and no new attempt starts.
   const replyDeadline = Date.now() + CHAT_REPLY_BUDGET_MS;
-  const remainingAttemptTimeoutMs = () =>
-    Math.max(15_000, Math.min(CHAT_TOTAL_TIMEOUT_MS, replyDeadline - Date.now()));
+  const attemptTimeoutMs = () => remainingAttemptTimeoutMs(replyDeadline);
+  const hasAttemptTime = () => attemptTimeoutMs() >= MIN_CHAT_ATTEMPT_MS;
+  const provisionWithinDeadline = async (
+    providerKeyId: string, modelIds: string[]
+  ) => {
+    const budgetMs = attemptTimeoutMs() - MIN_CHAT_ATTEMPT_MS;
+    if (budgetMs <= 0) {
+      throw new Error("The provider request timed out before the reply was complete.");
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        ensureLiteLLMModelsProvisioned(env, userId, providerKeyId, modelIds, 1),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(
+            "The provider request timed out before the reply was complete."
+          )), budgetMs);
+        })
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  let replyStage: "generated" | "sending" | "sent" | null = null;
 
   try {
     const cached = cacheKey
@@ -2201,10 +2267,12 @@ async function handleActiveChatMessage(
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
-        // Models whose provider disabled /chat/completions talk Responses
-        // directly to that provider; the central LiteLLM hop would call the
-        // upstream in chat/completions format again and hit the same 400.
-        const useDirectResponses = !isCloudflareModel && conversation.chat_api === "responses";
+        // Only a direct-route preference for this exact provider endpoint
+        // bypasses LiteLLM. A LiteLLM-route preference stays on LiteLLM and
+        // merely switches that hop to Responses format.
+        const useDirectResponses = !isCloudflareModel && conversation.chat_api_direct === 1;
+        const useLiteLLMResponses = !isCloudflareModel && !useDirectResponses &&
+          conversation.chat_api_litellm === 1;
         if (!isCloudflareModel && !useDirectResponses && !env.LITELLM_BASE_URL) {
           throw new Error("Central LiteLLM routing is not configured.");
         }
@@ -2217,8 +2285,8 @@ async function handleActiveChatMessage(
           let modelAlias = conversation.litellm_model_alias;
           let virtualKey: string | null = null;
           if (!modelAlias || !conversation.litellm_key_ciphertext || !conversation.litellm_key_iv) {
-            const routing = await ensureLiteLLMModelsProvisioned(
-              env, userId, conversation.provider_key_id, [conversation.model_id], 1
+            const routing = await provisionWithinDeadline(
+              conversation.provider_key_id, [conversation.model_id]
             );
             const provisioningError = routing.errors.get(conversation.provider_key_id);
             if (provisioningError) {
@@ -2245,7 +2313,11 @@ async function handleActiveChatMessage(
         // seconds: retry the selected model with backoff before falling
         // back to another model. Never retry once visible text streamed.
         result = await withRateLimitRetries(
-          () => generateTextReply(
+          () => {
+            if (!hasAttemptTime()) {
+              throw new Error("The provider request timed out before the reply was complete.");
+            }
+            return generateTextReply(
             isCloudflareModel ? "cloudflare" : useDirectResponses ? conversation.provider_name : "litellm",
             isCloudflareModel || useDirectResponses ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
             requestKey,
@@ -2253,27 +2325,34 @@ async function handleActiveChatMessage(
             requestHistory,
             language,
             maxOutputTokens,
-            remainingAttemptTimeoutMs(),
+            attemptTimeoutMs(),
             resolveReasoningEffort(conversation.thinking_level),
             false,
             capabilities.inputModalities.includes("image"),
             createChatStreamOptions(
-              streamEditor, language, primaryAttempt, remainingAttemptTimeoutMs()
+              streamEditor, language, primaryAttempt, attemptTimeoutMs()
             ),
             {
               displayName: conversation.display_name || conversation.model_id,
               modelId: conversation.model_id
             },
             {
-              apiFormat: useDirectResponses ? "responses" : null,
+              apiFormat: useDirectResponses || useLiteLLMResponses ? "responses" : null,
               onApiFormatDetected: async () => {
-                await env.DB.prepare(
-                  "UPDATE models SET chat_api='responses' WHERE provider_key_id=? AND model_id=?"
-                ).bind(conversation.provider_key_id, conversation.model_id).run();
+                await persistChatApiPreference(env.DB, {
+                  providerKeyId: conversation.provider_key_id,
+                  modelId: conversation.model_id,
+                  route: useDirectResponses ? "direct" : "litellm",
+                  endpoint: useDirectResponses
+                    ? conversation.base_url
+                    : litellmChatEndpoint(env.LITELLM_BASE_URL)
+                });
               }
             }
-          ),
+            );
+          },
           {
+            deadlineMs: replyDeadline,
             canRetry: () => canFallbackAfterStreaming(primaryAttempt.visibleText),
             onRetry: ({ retry, delayMs, error }) => {
               console.error("Chat rate-limit retry:", {
@@ -2333,58 +2412,63 @@ async function handleActiveChatMessage(
         streamEditor.update(escapeTelegramHtml(language === "fa"
           ? "⚠️ مدل فعلی پاسخ نداد؛ در حال امتحان مدل‌های جایگزین متصل به حساب تو..."
           : "⚠️ The selected model failed. Trying your other verified chat models..."));
-        const imageCount = requestHistory.reduce(
-          (sum, turn) => sum + (turn.attachments?.length ?? 0), 0
+        const requiredAttachments: RequiredAttachment[] = requestHistory.flatMap(
+          (turn) => (turn.attachments ?? []).map((attachment) => ({
+            kind: attachment.kind ?? "image",
+            mimeType: attachment.mimeType
+          }))
         );
         const backups = await rankChatModels(
           env,
           userId,
           conversation.provider_key_id,
           conversation.model_id,
-          imageCount
+          requiredAttachments
         );
-        const fallbackCandidates = backups.slice(0, 3);
+        const isReadyFallback = (backup: RankedChatModel) =>
+          backup.provider_name === "cloudflare" ||
+          backup.chat_api_direct === 1 ||
+          !!(backup.litellm_model_alias && backup.litellm_key_ciphertext && backup.litellm_key_iv);
+        // Ready fallbacks are attempted before any provisioning work, even
+        // when an unready model ranked slightly higher.
+        const fallbackCandidates = orderReadyFallbacks(backups, isReadyFallback).slice(0, 3);
         const preparedFallbacks = new Map<number, { alias: string; virtualKey: string }>();
-        const missingByKey = new Map<string, string[]>();
         for (const backup of fallbackCandidates) {
-          if (backup.provider_name === "cloudflare" || backup.chat_api === "responses") continue;
-          if (!backup.litellm_key_ciphertext || !backup.litellm_key_iv || !backup.litellm_model_alias) {
-            const modelIds = missingByKey.get(backup.provider_key_id) ?? [];
-            if (!modelIds.includes(backup.model_id)) modelIds.push(backup.model_id);
-            missingByKey.set(backup.provider_key_id, modelIds);
-          }
-        }
-        for (const [providerKeyId, modelIds] of missingByKey) {
-          const routing = await ensureLiteLLMModelsProvisioned(
-            env, userId, providerKeyId, modelIds, Math.min(modelIds.length, 3)
-          );
-          const virtualKey = routing.virtualKeys.get(providerKeyId);
-          if (!virtualKey) continue;
-          for (const backup of fallbackCandidates) {
-            if (backup.provider_key_id !== providerKeyId) continue;
-            const alias = routing.aliases.get(providerKeyId + ":" + backup.model_id) ?? backup.litellm_model_alias;
-            if (alias) preparedFallbacks.set(backup.id, { alias, virtualKey });
-          }
-        }
-        for (const backup of fallbackCandidates) {
-          if (!canFallbackAfterStreaming(partialVisibleText)) break;
+          if (!canFallbackAfterStreaming(partialVisibleText) || !hasAttemptTime()) break;
           const attemptStartedAt = Date.now();
           const backupAttempt = { visibleText: "" };
-          const backupTimeoutMs = remainingAttemptTimeoutMs();
-          const backupStreamOptions = createChatStreamOptions(
-            streamEditor, language, backupAttempt, backupTimeoutMs
-          );
           try {
-            const backupDirectResponses = backup.chat_api === "responses";
-            if (!backupDirectResponses && !env.LITELLM_BASE_URL) continue;
+            const backupCloudflare = backup.provider_name === "cloudflare";
+            const backupDirectResponses = !backupCloudflare && backup.chat_api_direct === 1;
+            const backupLiteLLMResponses = !backupCloudflare && !backupDirectResponses &&
+              backup.chat_api_litellm === 1;
+            if (!backupCloudflare && !backupDirectResponses && !env.LITELLM_BASE_URL) continue;
+            // Provision only when an unready candidate is actually reached,
+            // after every ready fallback has had its chance.
+            if (!isReadyFallback(backup) && !preparedFallbacks.has(backup.id)) {
+              if (!hasAttemptTime()) break;
+              const routing = await provisionWithinDeadline(
+                backup.provider_key_id, [backup.model_id]
+              );
+              const virtualKey = routing.virtualKeys.get(backup.provider_key_id);
+              const alias = routing.aliases.get(
+                backup.provider_key_id + ":" + backup.model_id
+              ) ?? backup.litellm_model_alias;
+              if (virtualKey && alias) {
+                preparedFallbacks.set(backup.id, { alias, virtualKey });
+              }
+              if (!hasAttemptTime()) break;
+            }
             const prepared = preparedFallbacks.get(backup.id);
-            const backupAlias = backupDirectResponses
+            const backupAlias = backupCloudflare || backupDirectResponses
               ? backup.model_id
               : prepared?.alias ?? backup.litellm_model_alias;
             if (!backupAlias) continue;
-            let backupRequestKey = backupDirectResponses ? null : prepared?.virtualKey ?? null;
+            let backupRequestKey = backupCloudflare || backupDirectResponses
+              ? null
+              : prepared?.virtualKey ?? null;
             if (!backupRequestKey) {
-              if (backupDirectResponses) {
+              if (backupCloudflare || backupDirectResponses) {
                 backupRequestKey = await decryptSecret(
                   backup.api_key_ciphertext, backup.api_key_iv, env.ENCRYPTION_MASTER_KEY
                 );
@@ -2404,31 +2488,37 @@ async function handleActiveChatMessage(
             });
             const backupHistory = backupOptimized.history;
             if (!backupHistory.length) continue;
+            if (!hasAttemptTime()) break;
             const backupResult = await generateTextReply(
-              backupDirectResponses ? backup.provider_name : "litellm",
-              backupDirectResponses ? backup.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
+              backupCloudflare ? "cloudflare" : backupDirectResponses ? backup.provider_name : "litellm",
+              backupCloudflare || backupDirectResponses ? backup.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
               backupRequestKey,
               backupAlias,
               backupHistory,
               language,
               backupMaxOutput,
-              backupTimeoutMs,
+              attemptTimeoutMs(),
               backupCapabilities.supportedParameters.includes("reasoning_effort")
                 ? resolveReasoningEffort(conversation.thinking_level)
                 : undefined,
               false,
               backupCapabilities.inputModalities.includes("image"),
-              backupStreamOptions,
+              createChatStreamOptions(streamEditor, language, backupAttempt, attemptTimeoutMs()),
               {
                 displayName: backup.display_name || backup.model_id,
                 modelId: backup.model_id
               },
               {
-                apiFormat: backupDirectResponses ? "responses" : null,
+                apiFormat: backupDirectResponses || backupLiteLLMResponses ? "responses" : null,
                 onApiFormatDetected: async () => {
-                  await env.DB.prepare(
-                    "UPDATE models SET chat_api='responses' WHERE provider_key_id=? AND model_id=?"
-                  ).bind(backup.provider_key_id, backup.model_id).run();
+                  await persistChatApiPreference(env.DB, {
+                    providerKeyId: backup.provider_key_id,
+                    modelId: backup.model_id,
+                    route: backupDirectResponses ? "direct" : "litellm",
+                    endpoint: backupDirectResponses
+                      ? backup.base_url
+                      : litellmChatEndpoint(env.LITELLM_BASE_URL)
+                  });
                 }
               }
             );
@@ -2500,9 +2590,19 @@ async function handleActiveChatMessage(
       await logOptimizationMetric(env, userId, compactionModelId, "history_compaction", compactionTokensSaved);
     }
 
-    await env.DB.prepare(
-      "INSERT INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'assistant', ?)"
-    ).bind(crypto.randomUUID(), conversation.id, responseText).run();
+    const insertedReply = await env.DB.prepare(
+      "INSERT OR IGNORE INTO messages (id, conversation_id, role, content) VALUES (?, ?, 'assistant', ?)"
+    ).bind(assistantMessageId, conversation.id, responseText).run();
+    if (Number(insertedReply.meta?.changes ?? 0) === 0) {
+      // Another owner already generated this update's reply; never send a
+      // second copy. Its stage governs whether delivery already happened.
+      streamEditor.cancel();
+      return true;
+    }
+    replyStage = "generated";
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "generated");
+    }
     await env.DB.prepare(
       "UPDATE conversations SET provider_key_id=?, provider_name=?, model_id=?, " +
       "updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=? AND user_id=?"
@@ -2526,20 +2626,39 @@ async function handleActiveChatMessage(
     );
     const [firstChunk, ...remainingChunks] = finalChunks;
     if (firstChunk !== undefined) {
+      replyStage = "sending";
+      if (updateId !== undefined) {
+        await markChatReplyStage(env.DB, updateId, "sending");
+      }
       await streamEditor.flush(firstChunk);
       for (const chunk of remainingChunks) {
         await tg.sendMessage(chatId, chunk, undefined, "HTML");
+      }
+      replyStage = "sent";
+      if (updateId !== undefined) {
+        await markChatReplyStage(env.DB, updateId, "sent");
       }
     }
   } catch (error) {
     streamEditor.cancel();
     console.error("Model chat request failed:", error instanceof Error ? error.message : "unknown error");
+    if (replyStage === "sending" || replyStage === "sent") {
+      // The final reply may already be visible; overwriting it with an
+      // error (or letting the queue retry) would duplicate/corrupt it.
+      return true;
+    }
     const detail = error instanceof Error ? error.message.slice(0, 350) : "Unknown provider error";
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "sending").catch(() => undefined);
+    }
     await tg.editMessageText(
       chatId,
       progress.message_id,
       (language === "fa" ? "❌ دریافت پاسخ از مدل ناموفق بود. " : "❌ Model request failed. ") + detail
     );
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "sent").catch(() => undefined);
+    }
   }
   return true;
 }
@@ -2624,7 +2743,8 @@ async function sendImageModelCatalog(
 }
 
 async function handleImageGenerationCommand(
-  env: Env, tg: TelegramApi, chatId: number, userId: number, language: Language, prompt: string
+  env: Env, tg: TelegramApi, chatId: number, userId: number, language: Language, prompt: string,
+  updateId?: number
 ): Promise<void> {
   const fa = language === "fa";
   if (!prompt.trim()) {
@@ -2681,7 +2801,14 @@ async function handleImageGenerationCommand(
     if (!generated.bytes.length || generated.bytes.byteLength > 9 * 1024 * 1024) {
       throw new Error(fa ? "حجم تصویر خروجی برای ارسال در تلگرام مناسب نیست." : "The generated image is too large to send through Telegram.");
     }
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "generated");
+      await markChatReplyStage(env.DB, updateId, "sending");
+    }
     await tg.sendPhoto(chatId, generated.bytes, generated.contentType, prompt.trim());
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "sent");
+    }
     await tg.deleteMessage(chatId, progress.message_id).catch(() => undefined);
   } catch (error) {
     const detail = error instanceof ImageGenerationError && error.code === "billing"
@@ -2693,8 +2820,14 @@ async function handleImageGenerationCommand(
           ? "برای این ارائه‌دهنده/مدل مسیر ساخت تصویر پشتیبانی نمی‌شود. یک مدل تصویرساز از Cloudflare، Gemini/Imagen، OpenAI، OpenRouter یا ارائه‌دهنده سازگار با OpenAI انتخاب کن."
           : "No supported image route for this provider/model. Choose an image model from Cloudflare, Gemini/Imagen, OpenAI, OpenRouter, or an OpenAI-compatible provider.")
         : error instanceof Error ? error.message.slice(0, 300) : "Unknown image generation error.";
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "sending").catch(() => undefined);
+    }
     await tg.editMessageText(chatId, progress.message_id,
       (fa ? "❌ ساخت تصویر ناموفق بود: " : "❌ Image generation failed: ") + detail);
+    if (updateId !== undefined) {
+      await markChatReplyStage(env.DB, updateId, "sent").catch(() => undefined);
+    }
   }
 }
 
@@ -3203,10 +3336,10 @@ async function notifyCallbackFailure(tg: TelegramApi, update: TelegramUpdate, er
   }
 }
 
-async function finishWebhookUpdate(env: Env, updateId: number, status: string): Promise<void> {
+async function finishWebhookUpdate(env: Env, updateId: number, status: string, leaseToken?: string | null): Promise<void> {
   if (!Number.isSafeInteger(updateId)) return;
   try {
-    await markChatUpdateStatus(env.DB, updateId, status, Date.now());
+    await markChatUpdateStatus(env.DB, updateId, status, Date.now(), leaseToken);
   } catch (error) {
     console.error("Could not update webhook update status:", error instanceof Error ? error.message : "unknown error");
   }
@@ -3650,7 +3783,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
 
   if (messageText.trim().toLowerCase().startsWith("/image")) {
     const prompt = messageText.trim().replace(/^\/image(?:@\w+)?\s*/i, "");
-    await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, prompt);
+    await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, prompt, update.update_id);
     return;
   }
 
@@ -3658,7 +3791,7 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
       !message.voice && !message.audio && !message.video_note && !message.animation &&
       isImageModePromptText(messageText) &&
       await isImageModeActiveForUser(env.DB, user!.id)) {
-    await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, messageText.trim());
+    await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, messageText.trim(), update.update_id);
     return;
   }
 
@@ -3751,10 +3884,12 @@ export default {
     const telegram = new TelegramApi(env.TELEGRAM_BOT_TOKEN);
     if (update.callback_query) {
       const callbackChatId = update.callback_query.message?.chat.id ?? update.callback_query.from?.id;
+      let leaseToken: string | null = null;
       if (Number.isSafeInteger(update.update_id) && Number.isSafeInteger(callbackChatId)) {
         let claimed = true;
         try {
-          claimed = await claimWebhookUpdate(env.DB, update.update_id, callbackChatId as number);
+          leaseToken = await claimWebhookUpdate(env.DB, update.update_id, callbackChatId as number);
+          claimed = leaseToken !== null;
         } catch (error) {
           console.error("Could not claim callback update:", error instanceof Error ? error.message : "unknown error");
         }
@@ -3768,9 +3903,9 @@ export default {
       await answerCallbackSafely(telegram, update.callback_query.id);
       ctx.waitUntil(
         handleCallback(update, env, telegram, ctx, url.origin)
-          .then(() => finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_DONE))
+          .then(() => finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_DONE, leaseToken))
           .catch(async (error) => {
-            await finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_FAILED);
+            await finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_FAILED, leaseToken);
             await notifyCallbackFailure(telegram, update, error);
           })
       );
@@ -3786,13 +3921,13 @@ export default {
     await routeIncomingMessage(
       env,
       update,
-      () => {
+      (_routedUpdate, leaseToken) => {
         ctx.waitUntil(
           handleMessage(update, env, telegram, ctx, url.origin)
-            .then(() => finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_DONE))
+            .then(() => finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_DONE, leaseToken))
             .catch(async (error) => {
               console.error("Webhook processing failed:", error instanceof Error ? error.message : "unknown error");
-              await finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_FAILED);
+              await finishWebhookUpdate(env, update.update_id, CHAT_UPDATE_STATUS_FAILED, leaseToken);
             })
         );
       },
