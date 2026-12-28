@@ -34,6 +34,14 @@ export interface TelegramDocument {
   file_size?: number;
 }
 
+export interface TelegramMediaFile {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+  duration?: number;
+}
+
 export interface TelegramMessage {
   message_id: number;
   from?: TelegramUser;
@@ -42,6 +50,11 @@ export interface TelegramMessage {
   caption?: string;
   photo?: TelegramPhotoSize[];
   document?: TelegramDocument;
+  video?: TelegramMediaFile;
+  voice?: TelegramMediaFile;
+  audio?: TelegramMediaFile;
+  video_note?: TelegramMediaFile;
+  animation?: TelegramMediaFile;
 }
 
 export interface TelegramUpdate {

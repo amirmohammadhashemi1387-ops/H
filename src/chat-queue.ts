@@ -1,4 +1,4 @@
-import type { ChatQueuePayload, Env, TelegramDocument, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser } from "./types.ts";
+import type { ChatQueuePayload, Env, TelegramDocument, TelegramMediaFile, TelegramMessage, TelegramPhotoSize, TelegramUpdate, TelegramUser } from "./types.ts";
 import type { TelegramApi } from "./telegram.ts";
 import {
   buildRateLimitNotice,
@@ -69,12 +69,12 @@ export async function shouldEnqueueChatMessage(
   if (!message.from || !Number.isSafeInteger(message.from.id)) return false;
   if (message.chat?.type !== "private" || !Number.isSafeInteger(message.chat?.id)) return false;
   const textValue = message.text ?? message.caption ?? "";
-  if (!textValue && !message.photo?.length && !message.document) return false;
+  if (!textValue && !messageHasMedia(message)) return false;
   if (isSynchronousOnlyText(textValue) || isImageCommandText(textValue)) return false;
 
   const telegramId = String(message.from.id);
   if (await isInSetupFlow(env, telegramId)) return false;
-  if (message.text && !message.photo?.length && !message.document &&
+  if (message.text && !messageHasMedia(message) &&
       isImageModePromptText(textValue) &&
       await isImageModeActiveForTelegramId(env.DB, telegramId)) return false;
 
@@ -122,9 +122,15 @@ export async function shouldEnqueueImageMessage(
   // Image mode (image model button tapped): a plain text message is an
   // image prompt and takes the same queue + image rate limit as /image.
   // Commands and setup-flow text (keys / base URLs) never reach here.
-  if (!message.text || message.photo?.length || message.document) return false;
+  if (!message.text || messageHasMedia(message)) return false;
   if (!isImageModePromptText(textValue)) return false;
   return isImageModeActiveForTelegramId(env.DB, String(message.from.id));
+}
+
+/** Any Telegram media attachment the chat handler can forward. */
+export function messageHasMedia(message: TelegramMessage): boolean {
+  return !!(message.photo?.length || message.document || message.video ||
+    message.voice || message.audio || message.video_note || message.animation);
 }
 
 function sanitizeSender(from: TelegramUser): TelegramUser | null {
@@ -189,6 +195,7 @@ export function buildChatQueuePayload(update: TelegramUpdate, now = Date.now()):
 
   const photo = sanitizePhotoSizes(message.photo);
   const document = sanitizeDocument(message.document);
+  const media = (file: TelegramMediaFile | undefined) => sanitizeDocument(file);
   const sanitizedMessage: TelegramMessage = {
     message_id: message.message_id,
     from: sender,
@@ -196,7 +203,12 @@ export function buildChatQueuePayload(update: TelegramUpdate, now = Date.now()):
     ...(typeof message.text === "string" ? { text: message.text } : {}),
     ...(typeof message.caption === "string" ? { caption: message.caption } : {}),
     ...(photo ? { photo } : {}),
-    ...(document ? { document } : {})
+    ...(document ? { document } : {}),
+    ...(media(message.video) ? { video: media(message.video) } : {}),
+    ...(media(message.voice) ? { voice: media(message.voice) } : {}),
+    ...(media(message.audio) ? { audio: media(message.audio) } : {}),
+    ...(media(message.video_note) ? { video_note: media(message.video_note) } : {}),
+    ...(media(message.animation) ? { animation: media(message.animation) } : {})
   };
 
   return {
@@ -241,7 +253,10 @@ export function isValidChatQueuePayload(value: unknown): value is ChatQueuePaylo
     message.photo.some((size) => isRecord(size) && typeof size.file_id === "string" && size.file_id.length > 0);
   const hasDocument = isRecord(message.document) &&
     typeof message.document.file_id === "string" && message.document.file_id.length > 0;
-  if (!hasText && !hasPhoto && !hasDocument) return false;
+  const hasMedia = ["video", "voice", "audio", "video_note", "animation"].some((key) =>
+    isRecord(message[key]) && typeof message[key].file_id === "string" &&
+    message[key].file_id.length > 0);
+  if (!hasText && !hasPhoto && !hasDocument && !hasMedia) return false;
 
   try {
     return new TextEncoder().encode(JSON.stringify(value)).length < 128 * 1024;

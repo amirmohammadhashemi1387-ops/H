@@ -1,8 +1,11 @@
 import { validateBaseUrl } from "./security.ts";
 import { languageName, type Language } from "./i18n.ts";
+import { anthropicAttachmentPart, openAiAttachmentPart } from "./attachments.ts";
 export interface ChatAttachment {
+  kind?: "image" | "video" | "audio" | "file";
   mimeType: string;
   dataBase64: string;
+  fileName?: string;
 }
 
 export interface ChatTurn {
@@ -627,13 +630,11 @@ export async function generateTextReply(
         content: turn.attachments?.length
           ? [
               ...(turn.content ? [{ type: "text", text: turn.content }] : []),
-              ...turn.attachments.map((attachment) => ({
-                type: "image",
-                source: {
-                  type: "base64",
-                  media_type: attachment.mimeType,
-                  data: attachment.dataBase64
-                }
+              ...turn.attachments.map((attachment) => anthropicAttachmentPart({
+                kind: attachment.kind ?? "image",
+                mimeType: attachment.mimeType,
+                dataBase64: attachment.dataBase64,
+                fileName: attachment.fileName
               }))
             ]
           : turn.content
@@ -677,11 +678,11 @@ export async function generateTextReply(
         content: turn.attachments?.length
           ? [
               ...(turn.content ? [{ type: "text", text: turn.content }] : []),
-              ...turn.attachments.map((attachment) => ({
-                type: "image_url",
-                image_url: {
-                  url: "data:" + attachment.mimeType + ";base64," + attachment.dataBase64
-                }
+              ...turn.attachments.map((attachment) => openAiAttachmentPart({
+                kind: attachment.kind ?? "image",
+                mimeType: attachment.mimeType,
+                dataBase64: attachment.dataBase64,
+                fileName: attachment.fileName
               }))
             ]
           : turn.content

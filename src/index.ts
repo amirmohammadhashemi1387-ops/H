@@ -16,6 +16,7 @@ import {
 } from "./chat-queue";
 import { resolveUserSetupSession } from "./session";
 import { disableImageMode, enableImageMode, isImageModeActiveForUser, isImageModePromptText } from "./image-mode";
+import { attachmentKindForMime, decodeTextFile, evaluateAttachment, isPlainTextFile, TELEGRAM_DOWNLOAD_MAX_BYTES, TEXT_FILE_MAX_BYTES, type AttachmentKind } from "./attachments";
 import { cleanupStaleState } from "./cleanup";
 import { ThrottledMessageEditor, canFallbackAfterStreaming, buildStreamInterruptedText, reasoningStatusText } from "./streaming";
 import {
@@ -1878,69 +1879,85 @@ async function handleActiveChatMessage(
   }
 
   const capabilities = readCapabilities(conversation.capabilities_json);
+  const fa = language === "fa";
   const photo = message.photo?.length ? message.photo[message.photo.length - 1] : undefined;
-  const document = message.document;
-  const documentMime = (document?.mime_type ?? "").toLowerCase();
-  const documentName = (document?.file_name ?? "").toLowerCase();
-  const imageDocument = !!document && (
-    documentMime.startsWith("image/") ||
-    /\.(png|jpe?g|webp)$/i.test(documentName)
-  );
-  const hasImage = !!photo || imageDocument;
+  const mediaFile = message.document ?? message.video ?? message.voice ??
+    message.audio ?? message.video_note ?? message.animation;
   const attachments: ChatAttachment[] = [];
   let imageReference: { fileId: string; mimeType: string } | undefined;
+  let attachmentNote = "";
 
-  if (hasImage) {
-    if (!capabilities.inputModalities.includes("image")) {
-      await tg.sendMessage(chatId, language === "fa"
-        ? "این مدل ورودی تصویر را پشتیبانی نمی‌کند. قابلیت‌های ورودی آن را در جدول مدل‌ها ببین."
-        : "This model does not support image input. Check its input modalities in the model table.");
-      return true;
+  if (photo || mediaFile) {
+    const fileId = photo?.file_id ?? mediaFile!.file_id;
+    const fileName = mediaFile?.file_name;
+    let mimeType = photo ? "image/jpeg" : (mediaFile?.mime_type ?? "").toLowerCase();
+    if (!mimeType) {
+      mimeType = message.voice ? "audio/ogg"
+        : message.video_note || message.video || message.animation ? "video/mp4"
+        : message.audio ? "audio/mpeg" : "application/octet-stream";
     }
-
-    const fileId = photo?.file_id ?? document?.file_id;
-    const mimeType = photo
-      ? "image/jpeg"
-      : documentMime.startsWith("image/")
-        ? documentMime
-        : documentName.endsWith(".png") ? "image/png"
-          : documentName.endsWith(".webp") ? "image/webp" : "image/jpeg";
-    if (!fileId || !["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
-      await tg.sendMessage(chatId, language === "fa"
-        ? "فرمت تصویر پشتیبانی نمی‌شود. تصویر را با فرمت JPG، PNG یا WebP بفرست."
-        : "Unsupported image format. Send a JPG, PNG, or WebP image.");
-      return true;
+    const kind: AttachmentKind = photo ? "image"
+      : message.video || message.video_note || message.animation ? "video"
+      : message.voice || message.audio ? "audio"
+      : attachmentKindForMime(mimeType, fileName);
+    if (kind === "image" && !["image/jpeg", "image/png", "image/webp", "image/gif"].includes(mimeType)) {
+      mimeType = /\.png$/i.test(fileName ?? "") ? "image/png"
+        : /\.webp$/i.test(fileName ?? "") ? "image/webp"
+        : /\.gif$/i.test(fileName ?? "") ? "image/gif" : "image/jpeg";
     }
-
-    const maxBytes = Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), 19 * 1024 * 1024);
-    const declaredSize = photo?.file_size ?? document?.file_size;
-    if (typeof declaredSize === "number" && declaredSize > maxBytes) {
-      await tg.sendMessage(chatId, language === "fa"
-        ? "حجم تصویر از حد مجاز این مدل بیشتر است."
-        : "The image exceeds this model's upload size limit.");
+    const plainText = kind === "file" && isPlainTextFile(mimeType, fileName);
+    const maxBytes = plainText ? TEXT_FILE_MAX_BYTES
+      : kind === "image"
+        ? Math.min(capabilities.maxImageBytes ?? (10 * 1024 * 1024), TELEGRAM_DOWNLOAD_MAX_BYTES)
+        : TELEGRAM_DOWNLOAD_MAX_BYTES;
+    const decision = evaluateAttachment({
+      kind, mimeType, fileName,
+      provider: conversation.provider_name,
+      inputModalities: capabilities.inputModalities,
+      declaredSize: photo?.file_size ?? mediaFile?.file_size,
+      maxBytes
+    });
+    if (!decision.ok) {
+      await tg.sendMessage(chatId, fa ? decision.errorFa! : decision.errorEn!);
       return true;
     }
     try {
       const file = await tg.downloadFileAsBase64(fileId, maxBytes);
-      attachments.push({ mimeType, dataBase64: file.dataBase64 });
-      imageReference = { fileId, mimeType };
-      if (!textValue.trim()) {
-        textValue = language === "fa" ? "لطفاً این تصویر را بررسی و توصیف کن." : "Please inspect and describe this image.";
+      if (plainText) {
+        const decoded = decodeTextFile(file.dataBase64);
+        const label = fileName || "file.txt";
+        textValue = (textValue ? textValue + "\n\n" : "") +
+          (fa ? "محتوای فایل «" + label + "»:\n" : "Contents of file \"" + label + "\":\n") +
+          decoded.text +
+          (decoded.truncated ? (fa ? "\n[فایل طولانی بود و بریده شد]" : "\n[file truncated]") : "");
+        attachmentNote = "[فایل متنی: " + label + "]";
+      } else {
+        attachments.push({ kind, mimeType, dataBase64: file.dataBase64, fileName });
+        if (kind === "image") imageReference = { fileId, mimeType };
+        attachmentNote = "[پیوست: " + (fileName || kind) + "]";
+        if (!textValue.trim()) {
+          textValue = fa
+            ? (kind === "video" ? "لطفاً این ویدیو را بررسی و توصیف کن."
+              : kind === "audio" ? "لطفاً این صدا را بررسی و متن/خلاصه‌اش را بگو."
+              : kind === "file" ? "لطفاً این فایل را بررسی و خلاصه کن."
+              : "لطفاً این تصویر را بررسی و توصیف کن.")
+            : (kind === "video" ? "Please inspect and describe this video."
+              : kind === "audio" ? "Please inspect this audio and transcribe/summarize it."
+              : kind === "file" ? "Please inspect and summarize this file."
+              : "Please inspect and describe this image.");
+        }
       }
     } catch (error) {
-      await tg.sendMessage(chatId, language === "fa"
-        ? "دریافت تصویر از تلگرام ناموفق بود: " + (error instanceof Error ? error.message : "خطای ناشناخته")
-        : "Could not retrieve the image from Telegram: " + (error instanceof Error ? error.message : "Unknown error"));
+      await tg.sendMessage(chatId, fa
+        ? "دریافت فایل از تلگرام ناموفق بود: " + (error instanceof Error ? error.message : "خطای ناشناخته")
+        : "Could not retrieve the file from Telegram: " + (error instanceof Error ? error.message : "Unknown error"));
       return true;
     }
-  } else if (document) {
-    await tg.sendMessage(chatId, language === "fa"
-      ? "در حال حاضر در این گفتگو فقط فایل‌های تصویری پشتیبانی‌شده توسط مدل قابل ارسال هستند."
-      : "This chat currently forwards only image files supported by the selected model.");
-    return true;
   }
 
-  const storedText = textValue + (imageReference
+  const storedText = (attachmentNote && !imageReference
+    ? textValue.slice(0, 2000) + "\n" + attachmentNote
+    : textValue) + (imageReference
     ? (textValue ? "\n" : "") + "[TG_IMAGE|" + imageReference.mimeType + "|" + encodeURIComponent(imageReference.fileId) + "]"
     : "");
   const messageId = crypto.randomUUID();
@@ -1959,6 +1976,14 @@ async function handleActiveChatMessage(
       return "";
     }).trim()
   }));
+
+  // The current turn carries the full inlined text / attachment even though
+  // only a short note is stored in D1 history.
+  const currentTurn = history[history.length - 1];
+  if (currentTurn && attachmentNote) {
+    currentTurn.content = textValue;
+    if (attachments.length && !imageReference) currentTurn.attachments = attachments;
+  }
 
   // Keep the most recent images in context for follow-up questions without storing binary files in D1.
   let remainingImages = capabilities.maxImagesPerRequest ?? 3;
@@ -3401,7 +3426,8 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
   const message = update.message;
   if (!message?.from) return;
   const messageText = message.text ?? message.caption ?? "";
-  if (!messageText && !message.photo?.length && !message.document) return;
+  if (!messageText && !message.photo?.length && !message.document && !message.video &&
+      !message.voice && !message.audio && !message.video_note && !message.animation) return;
 
   if (message.chat.type !== "private") {
     await tg.sendMessage(message.chat.id, "Please use this bot in a private chat.");
@@ -3530,7 +3556,8 @@ async function handleMessage(update: TelegramUpdate, env: Env, tg: TelegramApi, 
     return;
   }
 
-  if (message.text && !message.photo?.length && !message.document &&
+  if (message.text && !message.photo?.length && !message.document && !message.video &&
+      !message.voice && !message.audio && !message.video_note && !message.animation &&
       isImageModePromptText(messageText) &&
       await isImageModeActiveForUser(env.DB, user!.id)) {
     await handleImageGenerationCommand(env, tg, message.chat.id, user!.id, lang, messageText.trim());
