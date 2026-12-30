@@ -1,4 +1,4 @@
-import { validateBaseUrl } from "./security";
+import { validateBaseUrl } from "./security.ts";
 
 type LiteLLMModel = { id: string; displayName?: string };
 
@@ -6,6 +6,51 @@ type LiteLLMConfig = {
   baseUrl: string;
   masterKey: string;
 };
+
+export interface ChatRouteInput {
+  provider_name: string;
+  chat_api_direct?: number | null;
+  chat_api_litellm?: number | null;
+}
+
+export interface ChatRouteDecision {
+  /** Call the provider itself with its stored base_url, decrypted API key and raw model_id. */
+  useDirectProvider: boolean;
+  /** A direct-route Responses API preference applies to this request. */
+  useDirectResponses: boolean;
+  /** A central LiteLLM-route Responses API preference applies to this request. */
+  useLiteLLMResponses: boolean;
+}
+
+/**
+ * Central LiteLLM routing is opt-in. By default every non-Cloudflare provider
+ * is called directly with its stored API key and base_url, so the bot does not
+ * depend on the central proxy at runtime. Set USE_CENTRAL_LITELLM="true"
+ * (together with LITELLM_BASE_URL and LITELLM_MASTER_KEY) to route through it.
+ */
+export function shouldUseCentralLiteLLM(env: { USE_CENTRAL_LITELLM?: string }): boolean {
+  return env.USE_CENTRAL_LITELLM === "true";
+}
+
+/**
+ * Decides how one chat request is sent. Cloudflare Workers AI is always called
+ * directly. Every other provider is called directly unless central LiteLLM is
+ * explicitly enabled and the model has no direct-route preference.
+ */
+export function resolveChatRoute(
+  env: { USE_CENTRAL_LITELLM?: string },
+  conversation: ChatRouteInput
+): ChatRouteDecision {
+  const isCloudflare = conversation.provider_name === "cloudflare";
+  const centralEnabled = shouldUseCentralLiteLLM(env);
+  const useDirectProvider = isCloudflare || !centralEnabled || conversation.chat_api_direct === 1;
+  return {
+    useDirectProvider,
+    useDirectResponses: !isCloudflare && conversation.chat_api_direct === 1,
+    useLiteLLMResponses: centralEnabled && !isCloudflare && !useDirectProvider &&
+      conversation.chat_api_litellm === 1
+  };
+}
 
 export interface LiteLLMProvisionOptions {
   teamId?: string;

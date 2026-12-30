@@ -14,14 +14,14 @@ This repository contains a Telegram-based model manager and chat gateway built o
 - Smart model selection using observed reliability, latency, declared capabilities and catalogue pricing when available.
 - Automatic fallback to up to three other verified chat models after retryable provider failures.
 - Per-request token, latency, status and estimated-cost telemetry.
-- Central LiteLLM Proxy routing for every provider except Cloudflare Workers AI: the Worker automatically creates a per-connection team, registers model aliases and issues a scoped 30-day virtual key.
+- Direct provider routing: every non-Cloudflare provider is called with the user's stored API key, `base_url` and raw model ID. Central LiteLLM Proxy routing is opt-in via `USE_CENTRAL_LITELLM="true"`: the Worker then creates a per-connection team, registers model aliases and issues a scoped 30-day virtual key.
 
 ## Requirements
 
 - Node.js 20+
 - Cloudflare account with Workers and D1
 - Telegram bot created through BotFather
-- A running LiteLLM Proxy (with PostgreSQL and a master key) reachable over public HTTPS
+- A running LiteLLM Proxy reachable over public HTTPS (only when `USE_CENTRAL_LITELLM="true"`)
 - A public HTTPS endpoint for any custom provider
 
 ## 1. Create a D1 database
@@ -55,8 +55,9 @@ Set these variables in `.dev.vars`:
 - `TELEGRAM_WEBHOOK_SECRET`
 - `ENCRYPTION_MASTER_KEY`
 - `ADMIN_TELEGRAM_IDS`
-- `LITELLM_BASE_URL` — public HTTPS URL of your LiteLLM Proxy, for example `https://gateway.example.com` (a trailing `/v1` is also accepted)
-- `LITELLM_MASTER_KEY` — the LiteLLM Proxy master/admin key, kept only on the Worker
+- `LITELLM_BASE_URL` — optional, public HTTPS URL of your LiteLLM Proxy, for example `https://gateway.example.com` (a trailing `/v1` is also accepted); used only when `USE_CENTRAL_LITELLM="true"`
+- `LITELLM_MASTER_KEY` — optional, the LiteLLM Proxy master/admin key, kept only on the Worker; used only when `USE_CENTRAL_LITELLM="true"`
+- `USE_CENTRAL_LITELLM` — set to `true` to route non-Cloudflare providers through the central LiteLLM Proxy; omitted or any other value calls providers directly (default)
 
 Never commit `.dev.vars` or real keys.
 
@@ -73,9 +74,9 @@ In Cloudflare Workers, add the following as encrypted secrets:
 
 `ADMIN_TELEGRAM_IDS` is a comma-separated list of numeric Telegram IDs.
 
-## 5. Configure the central LiteLLM Proxy
+## 5. Configure the central LiteLLM Proxy (optional, opt-in)
 
-LiteLLM Proxy is a separate service. Cloudflare Workers do not run the Python LiteLLM server themselves. Host LiteLLM on a VPS or another server, then give the Worker its URL and master key through `LITELLM_BASE_URL` and `LITELLM_MASTER_KEY`.
+By default the Worker calls each non-Cloudflare provider directly with the stored API key, `base_url` and raw model ID, so no LiteLLM Proxy is needed. To route through a central LiteLLM Proxy instead, set `USE_CENTRAL_LITELLM="true"` and configure LiteLLM Proxy as a separate service. Cloudflare Workers do not run the Python LiteLLM server themselves. Host LiteLLM on a VPS or another server, then give the Worker its URL and master key through `LITELLM_BASE_URL` and `LITELLM_MASTER_KEY`.
 
 1. Configure and start your LiteLLM Proxy using the official LiteLLM deployment guide (a database and a master key are required for virtual keys and teams).
 2. Set `LITELLM_BASE_URL` to the public HTTPS base URL of the proxy, for example `https://gateway.example.com` or `https://gateway.example.com/v1`.
@@ -83,7 +84,7 @@ LiteLLM Proxy is a separate service. Cloudflare Workers do not run the Python Li
 4. When a user connects OpenAI, Gemini, Anthropic, DeepSeek, OpenRouter, Groq or a custom HTTPS endpoint, the bot verifies the provider key, registers the discovered chat models in LiteLLM, creates a per-connection team and issues a 30-day scoped virtual key. Model aliases and the virtual key are reused on later verifications instead of being recreated.
 5. When a user deletes a saved API key, the bot makes a best-effort attempt to revoke its LiteLLM virtual key and team.
 
-Cloudflare Workers AI is the exception: users connect it directly with their 32-character Cloudflare Account ID and Workers AI API token, and chat/image calls go to the Cloudflare REST API. No Workers AI (`AI`) binding is required for the `/image` command.
+Cloudflare Workers AI is the exception: users connect it directly with their 32-character Cloudflare Account ID and Workers AI API token, and chat/image calls go to the Cloudflare REST API. No Workers AI (`AI`) binding is required for the `/image` command. The LiteLLM-routing database columns (`litellm_team_id`, `litellm_key_ciphertext`, `litellm_key_iv`, `litellm_model_alias`) are kept for backward compatibility and are only written when central LiteLLM is enabled.
 
 Official references:
 - LiteLLM Proxy quickstart: https://docs.litellm.ai/docs/proxy/docker_quick_start
