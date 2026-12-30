@@ -8,6 +8,8 @@ export interface Env {
   ENCRYPTION_MASTER_KEY: string;
   LITELLM_BASE_URL?: string;
   LITELLM_MASTER_KEY?: string;
+  /** Central LiteLLM routing is opt-in; set to "true" to re-enable it. */
+  USE_CENTRAL_LITELLM?: string;
   ADMIN_TELEGRAM_IDS?: string;
   APP_NAME?: string;
   DEFAULT_LANGUAGE?: string;

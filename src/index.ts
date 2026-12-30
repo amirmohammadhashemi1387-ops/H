@@ -29,7 +29,7 @@ import {
   renderStreamingTelegramHtml, splitTelegramHtml
 } from "./telegram-format";
 import { compactChatHistory, createChatCacheKey, readChatResponseCache, summarizeTokenSavings, writeChatResponseCache } from "./optimization";
-import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey } from "./litellm";
+import { LiteLLMProvisionError, provisionLiteLLMModels, revokeLiteLLMKey, resolveChatRoute, shouldUseCentralLiteLLM } from "./litellm";
 import { buildLiveReport, type ReportStatus } from "./live-report";
 import {
   readCapabilities, modelCategoryLabel, modalityLabel, useCaseLabel,
@@ -1279,7 +1279,9 @@ async function verifyKeyAndReport(
   }
 
   let centralRouting: Awaited<ReturnType<typeof provisionLiteLLMModels>> | null = null;
-  if (provider !== "cloudflare") {
+  // Central LiteLLM is opt-in. By default the provider key is verified and
+  // stored as-is, and chat/test requests call the provider directly.
+  if (provider !== "cloudflare" && shouldUseCentralLiteLLM(env)) {
     if (!env.LITELLM_BASE_URL || !env.LITELLM_MASTER_KEY) {
       await updateLiveReport(
         tg, chatId, progressMessageId, language,
@@ -1504,6 +1506,9 @@ async function ensureLiteLLMModelsProvisioned(
     virtualKeys: new Map(),
     errors: new Map()
   };
+  // When central LiteLLM is disabled (the default), no model has to be
+  // provisioned: callers use the stored provider key and base_url directly.
+  if (!shouldUseCentralLiteLLM(env)) return result;
   if (!env.LITELLM_BASE_URL || !env.LITELLM_MASTER_KEY) {
     result.errors.set(providerKeyId, "Central LiteLLM routing is not configured.");
     return result;
@@ -1794,7 +1799,8 @@ async function startModelChat(
     return;
   }
 
-  if (model.provider_name !== "cloudflare" && model.chat_api_direct !== 1 &&
+  if (shouldUseCentralLiteLLM(env) && model.provider_name !== "cloudflare" &&
+      model.chat_api_direct !== 1 &&
       (!model.litellm_model_alias || !model.litellm_key_ciphertext || !model.litellm_key_iv)) {
     const routing = await ensureLiteLLMModelsProvisioned(
       env, userId, model.provider_key_id, [model.model_id], 1
@@ -2266,18 +2272,22 @@ async function handleActiveChatMessage(
       const primaryStartedAt = Date.now();
       try {
         const isCloudflareModel = conversation.provider_name === "cloudflare";
-        // Only a direct-route preference for this exact provider endpoint
-        // bypasses LiteLLM. A LiteLLM-route preference stays on LiteLLM and
+        // Central LiteLLM is opt-in (USE_CENTRAL_LITELLM="true"). By default
+        // every non-Cloudflare provider is called directly with its stored
+        // base_url, decrypted API key and raw model_id. When central routing
+        // is enabled, only a direct-route preference for this exact endpoint
+        // bypasses LiteLLM; a LiteLLM-route preference stays on LiteLLM and
         // merely switches that hop to Responses format.
-        const useDirectResponses = !isCloudflareModel && conversation.chat_api_direct === 1;
-        const useLiteLLMResponses = !isCloudflareModel && !useDirectResponses &&
-          conversation.chat_api_litellm === 1;
-        if (!isCloudflareModel && !useDirectResponses && !env.LITELLM_BASE_URL) {
+        const route = resolveChatRoute(env, conversation);
+        const useDirectProvider = route.useDirectProvider;
+        const useDirectResponses = route.useDirectResponses;
+        const useLiteLLMResponses = route.useLiteLLMResponses;
+        if (!isCloudflareModel && !useDirectProvider && !env.LITELLM_BASE_URL) {
           throw new Error("Central LiteLLM routing is not configured.");
         }
         let requestKey: string;
         let requestModelId: string;
-        if (isCloudflareModel || useDirectResponses) {
+        if (useDirectProvider) {
           requestKey = await decryptSecret(conversation.api_key_ciphertext, conversation.api_key_iv, env.ENCRYPTION_MASTER_KEY);
           requestModelId = conversation.model_id;
         } else {
@@ -2318,8 +2328,8 @@ async function handleActiveChatMessage(
               throw new Error("The provider request timed out before the reply was complete.");
             }
             return generateTextReply(
-            isCloudflareModel ? "cloudflare" : useDirectResponses ? conversation.provider_name : "litellm",
-            isCloudflareModel || useDirectResponses ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
+            useDirectProvider ? conversation.provider_name : "litellm",
+            useDirectProvider ? conversation.base_url : env.LITELLM_BASE_URL!.replace(/\/+$/, "") + "/v1",
             requestKey,
             requestModelId,
             requestHistory,
@@ -2342,8 +2352,8 @@ async function handleActiveChatMessage(
                 await persistChatApiPreference(env.DB, {
                   providerKeyId: conversation.provider_key_id,
                   modelId: conversation.model_id,
-                  route: useDirectResponses ? "direct" : "litellm",
-                  endpoint: useDirectResponses
+                  route: useDirectProvider ? "direct" : "litellm",
+                  endpoint: useDirectProvider
                     ? conversation.base_url
                     : litellmChatEndpoint(env.LITELLM_BASE_URL)
                 });
@@ -3320,7 +3330,7 @@ async function handleCallback(update: TelegramUpdate, env: Env, tg: TelegramApi,
     const proxyCiphertext = savedProxy?.litellm_key_ciphertext;
     const proxyIv = savedProxy?.litellm_key_iv;
     const proxyTeamId = savedProxy?.litellm_team_id ?? undefined;
-    if (proxyCiphertext && proxyIv && env.LITELLM_BASE_URL && env.LITELLM_MASTER_KEY) {
+    if (shouldUseCentralLiteLLM(env) && proxyCiphertext && proxyIv && env.LITELLM_BASE_URL && env.LITELLM_MASTER_KEY) {
       ctx.waitUntil((async () => {
         try {
           const virtualKey = await decryptSecret(proxyCiphertext, proxyIv, env.ENCRYPTION_MASTER_KEY);
